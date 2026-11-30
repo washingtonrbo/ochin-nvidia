@@ -12,7 +12,7 @@ param(
     [string]$Cache = "$env:LOCALAPPDATA\ochin-nvidia\cache-opt",
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
-    [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
+    [ValidateSet("series-s", "series-x")][string]$Console = "series-x",
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
@@ -211,6 +211,7 @@ VICTORY_WINDOWS_BAR_MB=4096
 VICTORY_CARD_ROOM_FOR_BUFFERS=1
 VICTORY_CARD_BUFFERS_MB=1536
 VICTORY_DYNAMIC_SLOTS=524288
+VICTORY_MAP_ONCE=1
 VICTORY_AMBIENT=0.85
 VICTORY_AMBIENT_SPECULAR=0.5,0.0
 VICTORY_AMBIENT_AIR=1.5
@@ -222,6 +223,7 @@ VICTORY_BVH_BUILDER=0
 VICTORY_BVH_MISS=1
 VICTORY_SKIP_PIPELINES_FILE=$rtList
 VICTORY_MFG_UNLOCKER=0
+VICTORY_DLSS_PRESET=k
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
@@ -231,13 +233,18 @@ $Game = (Resolve-Path $Game).Path
 # Auto-maintain and run native victory.exe
 $targetExe = $Exe
 
-Write-Host "Iniciando ochin-nvidia (Series S preset, Executable: $(Split-Path -Leaf $targetExe), ReBAR Windows: ${WindowsBarMB}MB, Card Steps: 2, Relay: 2)..."
+Write-Host "Iniciando ochin-nvidia ($Console preset, Executable: $(Split-Path -Leaf $targetExe), ReBAR Windows: ${WindowsBarMB}MB, Card Steps: 2, Relay: 2)..."
 Push-Location (Split-Path $targetExe)
 try {
     # Check if executable supports upstream play subcommand (with native FSR 3 Frame Generation + DLSS)
     $hasPlay = & "$targetExe" --help 2>&1 | Select-String "play\s+Play:" -Quiet
     if ($hasPlay) {
-        & "$targetExe" play --series-s --res 1080to1440 --dlss quality --framegen 2 --fg-type fsr --fps 1000 "$Game"
+        $playArgs = @("play", "--res", "1080to1440", "--dlss", "quality", "--framegen", "2", "--fg-type", "fsr", "--fps", "1000")
+        if ($Console -eq "series-s") {
+            $playArgs += "--series-s"
+        }
+        $playArgs += "`"$Game`""
+        & "$targetExe" @playArgs
     } else {
         cmd.exe /c "`"$targetExe`" run `"$Game`" --console $Console --execute > `"$Log`" 2>&1"
     }

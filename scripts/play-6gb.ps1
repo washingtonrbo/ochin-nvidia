@@ -12,7 +12,7 @@ param(
     [string]$Cache = "$env:LOCALAPPDATA\ochin-nvidia\cache-opt",
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
-    [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
+    [ValidateSet("series-s", "series-x")][string]$Console = "series-x",
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
@@ -217,9 +217,11 @@ VICTORY_TEXTURE_STAGE_MS=600
 VICTORY_TEXTURE_STAGE_MB=2048
 VICTORY_TEXTURE_HOT=1
 VICTORY_TEXTURE_FILL=1
+VICTORY_TEXTURE_ROOM_PERCENT=75
+VICTORY_TEXTURE_SOFT_MB=2500
 VICTORY_WINDOWS_BAR_MB=4096
 VICTORY_CARD_ROOM_FOR_BUFFERS=1
-VICTORY_CARD_BUFFERS_MB=1536
+VICTORY_CARD_BUFFERS_MB=1024
 VICTORY_DYNAMIC_SLOTS=524288
 VICTORY_MAP_ONCE=1
 VICTORY_AMBIENT=0.85
@@ -234,6 +236,12 @@ VICTORY_BVH_MISS=1
 VICTORY_SKIP_PIPELINES_FILE=$rtList
 VICTORY_MFG_UNLOCKER=0
 VICTORY_DLSS_PRESET=k
+VICTORY_MENU_CONSOLE=$Console
+VICTORY_MENU_RES=1080to1440
+VICTORY_MENU_DLSS=quality
+VICTORY_MENU_FRAMEGEN=2
+VICTORY_MENU_FG_TYPE=fsr
+VICTORY_MENU_FPS=1000
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 

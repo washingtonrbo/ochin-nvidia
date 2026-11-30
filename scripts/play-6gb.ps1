@@ -12,7 +12,7 @@ param(
     [string]$Cache = "$env:LOCALAPPDATA\ochin-nvidia\cache-opt",
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
-    [ValidateSet("series-s", "series-x")][string]$Console = "series-x",
+    [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
@@ -201,6 +201,16 @@ if (-not (Test-Path $settingsDir)) {
 }
 $settingsFile = Join-Path $settingsDir "victory-settings.txt"
 $settingsContent = @"
+VICTORY_PIPELINE_WAIT_ALL=0
+VICTORY_PIPELINE_WAIT_MS=50
+VICTORY_PIPELINE_COMPUTE_WAIT=0
+VICTORY_PIPELINE_COMPUTE_WAIT_MS=0
+VICTORY_SCREEN_WAIT_MS=100
+VICTORY_SCREEN_WAIT_ONCE=1
+VICTORY_CARD_ALL=0
+VICTORY_SLOT_EVICT=0
+VICTORY_ALLOCATOR_TRIM=0
+VICTORY_BUDGET_PACK=0
 VICTORY_KEEP_SHOWN=1
 VICTORY_TEXTURE_CATCHUP=1
 VICTORY_TEXTURE_STAGE_MS=600

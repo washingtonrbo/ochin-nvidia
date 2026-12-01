@@ -172,12 +172,8 @@ $env:VICTORY_SUBMIT_FRAMES = "2"
 $env:VICTORY_COMPOSE = "1"
 $env:VICTORY_NO_WATCHDOG = "1"
 
-# Skip ray-tracing resolve shaders
-$rtList = Join-Path $PSScriptRoot "rt_off_hashes.txt"
-if (Test-Path $rtList) {
-    $env:VICTORY_SKIP_PIPELINES_FILE = $rtList
-    $env:VICTORY_SKIP_PIPELINES = (Get-Content $rtList -Raw).Trim()
-}
+# Optional custom shader skip list (opt-in only; VICTORY_BVH_BUILDER=0 + VICTORY_BVH_MISS=1 already skips RT passes cleanly without blackening lighting/post-process)
+Remove-Item "Env:VICTORY_SKIP_PIPELINES_FILE", "Env:VICTORY_SKIP_PIPELINES", "Env:VICTORY_DENY_PIPELINES_FILE" -ErrorAction SilentlyContinue
 
 # Streamline (DLSS) and FidelityFX (FSR 3 Frame Generation) SDK folders
 $streamlineDir = Join-Path (Split-Path $Exe) "Streamline\bin\x64"
@@ -204,10 +200,11 @@ if (-not (Test-Path $settingsDir)) {
 $settingsFile = Join-Path $settingsDir "victory-settings.txt"
 $settingsContent = @"
 VICTORY_PIPELINE_WAIT_ALL=0
-VICTORY_PIPELINE_WAIT_MS=50
-VICTORY_PIPELINE_COMPUTE_WAIT=0
-VICTORY_PIPELINE_COMPUTE_WAIT_MS=0
-VICTORY_SCREEN_WAIT_MS=100
+VICTORY_PIPELINE_WAIT_MS=100
+VICTORY_PIPELINE_COMPUTE_WAIT=1
+VICTORY_PIPELINE_COMPUTE_WAIT_MS=500
+VICTORY_COMPUTE_FIRST=1
+VICTORY_SCREEN_WAIT_MS=500
 VICTORY_SCREEN_WAIT_ONCE=1
 VICTORY_CARD_ALL=0
 VICTORY_CARD_STEPS=2
@@ -246,7 +243,6 @@ VICTORY_WATER_TILE_SLOTS=1
 VICTORY_NAN_SCRUB=1
 VICTORY_BVH_BUILDER=0
 VICTORY_BVH_MISS=1
-VICTORY_SKIP_PIPELINES_FILE=$rtList
 VICTORY_MFG_UNLOCKER=0
 VICTORY_MENU_CONSOLE=$Console
 VICTORY_MENU_RES=1080to1440

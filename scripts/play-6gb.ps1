@@ -45,32 +45,35 @@ $totalRamGb = [Math]::Round((Get-CimInstance Win32_OperatingSystem).TotalVisible
 
 # 16 GB vs 32 GB RAM optimization (VRAM protection on RTX 3050 6GB)
 if ($totalRamGb -ge 24) {
-    if (-not $PSBoundParameters.ContainsKey('WindowsBarMB')) { $WindowsBarMB = 4096 }
-    if (-not $PSBoundParameters.ContainsKey('CardBuffersMb')) { $CardBuffersMb = 1536 }
+    # 32 GB RAM + 6 GB VRAM: keep CPU-written windows in 15.4 GB shared RAM (WINDOWS_BAR_MB=0)
+    # so 100% of the 6 GB local GDDR6 stays dedicated to render targets, active textures, and FSR 3 FG!
+    if (-not $PSBoundParameters.ContainsKey('WindowsBarMB')) { $WindowsBarMB = 0 }
+    if (-not $PSBoundParameters.ContainsKey('CardBuffersMb')) { $CardBuffersMb = 1024 }
     $env:VICTORY_TEXTURE_STAGE_MB = "256"
     $env:VICTORY_TEXTURE_STAGE_MS = "200"
-    $env:VICTORY_TEXTURE_KEEP = "0"
-    $env:VICTORY_TEXTURE_SWEEP = "whole"
-    $env:VICTORY_TEXTURE_BUDGET_MB = "3500"
+    Remove-Item "Env:VICTORY_TEXTURE_KEEP", "Env:VICTORY_TEXTURE_BUDGET_MB", "Env:VICTORY_TEXTURE_SWEEP" -ErrorAction SilentlyContinue
+    $env:VICTORY_TEXTURE_SOFT_MB = "2400"
+    $env:VICTORY_SPARE_SCALE = "1"
+    $env:VICTORY_SPARE_BLOCKS = "2"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "92"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "80"
     $env:VICTORY_PASSES_HOT = "1"
     $env:VICTORY_TEXSPK_PASS_MS = "8"
     $env:VICTORY_SLOT_EVICT = "0"
     $env:VICTORY_ALLOCATOR_TRIM = "0"
     $env:VICTORY_BUDGET_PACK = "0"
 } else {
-    # 16 GB RAM Mode: Flat ~4.4 GB memory cap
+    # 16 GB RAM Mode: offload windows to ReBAR to avoid 7.2 GB shared RAM cap
+    if (-not $PSBoundParameters.ContainsKey('WindowsBarMB')) { $WindowsBarMB = 3072 }
+    if (-not $PSBoundParameters.ContainsKey('CardBuffersMb')) { $CardBuffersMb = 896 }
     $env:VICTORY_TEXTURE_STAGE_MB = "256"
     $env:VICTORY_TEXTURE_STAGE_MS = "200"
-    $env:VICTORY_TEXTURE_KEEP = "0"
-    $env:VICTORY_TEXTURE_SWEEP = "whole"
-    $env:VICTORY_TEXTURE_BUDGET_MB = "2500"
+    Remove-Item "Env:VICTORY_TEXTURE_KEEP", "Env:VICTORY_TEXTURE_BUDGET_MB", "Env:VICTORY_TEXTURE_SWEEP" -ErrorAction SilentlyContinue
+    $env:VICTORY_TEXTURE_SOFT_MB = "2000"
+    $env:VICTORY_SPARE_SCALE = "1"
+    $env:VICTORY_SPARE_BLOCKS = "2"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "450"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "90"
-    $env:VICTORY_EVICT_COLD = "1"
-    $env:VICTORY_EVICT_SPAN_MS = "1000"
-    $env:VICTORY_EVICT_BYTES_MB = "128"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "80"
 }
 
 $env:VICTORY_WINDOWS_BAR_MB = "$WindowsBarMB"
@@ -222,14 +225,14 @@ VICTORY_TEXTURE_STAGE_MB=256
 VICTORY_TEXTURE_HOT=1
 VICTORY_TEXTURE_FILL=1
 VICTORY_TEXTURE_NO_WAIT=1
-VICTORY_TEXTURE_ROOM_PERCENT=92
-VICTORY_TEXTURE_KEEP=0
-VICTORY_TEXTURE_SWEEP=whole
-VICTORY_TEXTURE_BUDGET_MB=3500
-VICTORY_CARD_ROOM_FOR_TARGETS_MB=512
-VICTORY_WINDOWS_BAR_MB=4096
+VICTORY_TEXTURE_ROOM_PERCENT=80
+VICTORY_TEXTURE_SOFT_MB=$($env:VICTORY_TEXTURE_SOFT_MB)
+VICTORY_SPARE_SCALE=1
+VICTORY_SPARE_BLOCKS=2
+VICTORY_CARD_ROOM_FOR_TARGETS_MB=$($env:VICTORY_CARD_ROOM_FOR_TARGETS_MB)
+VICTORY_WINDOWS_BAR_MB=$WindowsBarMB
 VICTORY_CARD_ROOM_FOR_BUFFERS=1
-VICTORY_CARD_BUFFERS_MB=1536
+VICTORY_CARD_BUFFERS_MB=$CardBuffersMb
 VICTORY_CARD_BUFFERS_MIN_KB=64
 VICTORY_CARD_BUFFERS_MIN_MB=1
 VICTORY_DYNAMIC_SLOTS=524288

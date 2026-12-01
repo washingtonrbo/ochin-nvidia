@@ -193,6 +193,7 @@ static DEVICE_FUNCTIONS: Table<32> = {
     f[7] = device_adapter as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&DEVICE_FUNCTIONS) >= object::console_slots::DXGI_DEVICE);
 
 /// IUnknown 3, object 4, adapter 3 + 1 + 1.
 static ADAPTER_FUNCTIONS: Table<24> = {
@@ -203,15 +204,17 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[8] = adapter_description as *const (); // 0x40
     Table(f)
 };
+const _: () = assert!(object::slots(&ADAPTER_FUNCTIONS) >= object::console_slots::ADAPTER);
 
 /// IUnknown 3, object 4, factory 5 + 2 + 11.
-static FACTORY_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<FACTORY, 32>();
+static FACTORY_FUNCTIONS: Table<40> = {
+    let mut f = object::missing_table::<FACTORY, 40>();
     f[0] = factory_query as *const ();
     f[7] = factory_adapters as *const (); // 0x38
     f[12] = factory_adapters as *const (); // 0x60, the same for version 1
     Table(f)
 };
+const _: () = assert!(object::slots(&FACTORY_FUNCTIONS) >= object::console_slots::FACTORY);
 
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
@@ -248,9 +251,29 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// The refresh rates the mode list offers: 60 Hz, and with
+/// `VICTORY_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120) that rate too, as a
+/// console on a television with a faster mode lists it. The title looks for
+/// a 120 Hz mode to allow 120 Hz frame intervals.
+fn refresh_rates() -> &'static [u32] {
+    static RATES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    RATES.get_or_init(|| {
+        let mut rates = vec![60];
+        if let Some(hz) = std::env::var("VICTORY_DISPLAY_REFRESH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            if (61..=240).contains(&hz) {
+                rates.push(hz);
+            } else {
+                tracing::warn!(hz, "VICTORY_DISPLAY_REFRESH outside 61..=240: ignored");
+            }
+        }
+        tracing::info!(?rates, "display refresh rates reported to the title");
+        rates
+    })
+}
+
+/// The console's mode list: the display size at each rate of
+/// [`refresh_rates`] (by default one mode at 60 Hz).
+/// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
@@ -263,26 +286,32 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let rates = refresh_rates();
+    let n = rates.len() as u32;
     if out.is_null() {
-        *count = 1;
+        *count = n;
         return S_OK;
     }
-    if *count < 1 {
+    // As DXGI: what fits is written; a short buffer says so and keeps its count.
+    let fits = (*count).min(n) as usize;
+    let (width, height) = display_size();
+    for (i, &hz) in rates.iter().take(fits).enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; `i` < the title's `count`.
+        unsafe { out.add(i).write(mode) };
+    }
+    if *count < n {
         return MORE_DATA;
     }
-    *count = 1;
-    let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    *count = n;
     S_OK
 }
 
@@ -294,11 +323,17 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+const _: () = assert!(object::slots(&OUTPUT_FUNCTIONS) >= object::console_slots::OUTPUT);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{E_NOINTERFACE, slot};
+
+    #[test]
+    fn the_factory_table_has_room_after_its_last_method() {
+        crate::object::assert_room::<{ crate::object::FACTORY }, 40>(&super::FACTORY_FUNCTIONS, 32);
+    }
 
     type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
     type Get = extern "system" fn(This, *mut This) -> HRESULT;

@@ -40,34 +40,12 @@ fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
 }
 
-/// A switch that is off unless its variable is `1` (or `VICTORY_AB` names it:
-/// on and off while the title runs).
-macro_rules! asked_for {
-    ($name:literal) => {{
-        static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            #[cfg(feature = "diagnostics")]
-            if let Some(bit) = crate::ab::bit($name) {
-                return Err(bit);
-            }
-            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
-        });
-        match *asked {
-            Ok(on) => on,
-            #[cfg(feature = "diagnostics")]
-            Err(bit) => crate::ab::on(bit),
-            #[cfg(not(feature = "diagnostics"))]
-            Err(_) => false,
-        }
-    }};
-}
-
 fn copies_on() -> bool {
     #[cfg(test)]
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("VICTORY_COPY_BESIDE")
+    crate::asked_for!("VICTORY_COPY_BESIDE")
 }
 
 fn stores_on() -> bool {
@@ -75,7 +53,7 @@ fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("VICTORY_STORE_BESIDE")
+    crate::asked_for!("VICTORY_STORE_BESIDE")
 }
 
 #[cfg(test)]
@@ -99,9 +77,9 @@ pub fn import(name: &str, address: usize) -> usize {
         "memset" => (2, set as *const () as usize),
         _ => return address,
     };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     let on = crate::ab::bit("VICTORY_COPY_BESIDE").is_some() || copies_on();
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
     let on = copies_on();
     if !on {
         return address;
@@ -292,7 +270,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
 }
 
 /// The file name of the image `address` is in, and where in it.
-fn place(address: usize) -> Option<(String, usize)> {
+pub(crate) fn place(address: usize) -> Option<(String, usize)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };

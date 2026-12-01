@@ -97,6 +97,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
     lower::TEST_HOST_WAVE.set(was);
     let result = result?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: result.dxil,
         user_data: result.user_data,
@@ -106,7 +107,6 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         root_srvs: result.root_srvs,
         root_uavs: result.root_uavs,
         root_indexed_views: res.root_indexed_views,
-        half_views: Vec::new(),
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {

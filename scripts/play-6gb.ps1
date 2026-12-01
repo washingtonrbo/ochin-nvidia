@@ -13,6 +13,7 @@ param(
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
     [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
+    [ValidateSet("quality", "balanced", "performance", "ultraperformance")][string]$DlssMode = "balanced",
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
@@ -50,9 +51,9 @@ if ($totalRamGb -ge 24) {
     if (-not $PSBoundParameters.ContainsKey('WindowsBarMB')) { $WindowsBarMB = 0 }
     if (-not $PSBoundParameters.ContainsKey('CardBuffersMb')) { $CardBuffersMb = 1024 }
     $env:VICTORY_TEXTURE_STAGE_MB = "256"
-    $env:VICTORY_TEXTURE_STAGE_MS = "200"
+    $env:VICTORY_TEXTURE_STAGE_MS = "24"
     Remove-Item "Env:VICTORY_TEXTURE_KEEP", "Env:VICTORY_TEXTURE_BUDGET_MB", "Env:VICTORY_TEXTURE_SWEEP" -ErrorAction SilentlyContinue
-    $env:VICTORY_TEXTURE_SOFT_MB = "2400"
+    $env:VICTORY_TEXTURE_SOFT_MB = "1800"
     $env:VICTORY_SPARE_SCALE = "1"
     $env:VICTORY_SPARE_BLOCKS = "2"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
@@ -67,9 +68,9 @@ if ($totalRamGb -ge 24) {
     if (-not $PSBoundParameters.ContainsKey('WindowsBarMB')) { $WindowsBarMB = 3072 }
     if (-not $PSBoundParameters.ContainsKey('CardBuffersMb')) { $CardBuffersMb = 896 }
     $env:VICTORY_TEXTURE_STAGE_MB = "256"
-    $env:VICTORY_TEXTURE_STAGE_MS = "200"
+    $env:VICTORY_TEXTURE_STAGE_MS = "24"
     Remove-Item "Env:VICTORY_TEXTURE_KEEP", "Env:VICTORY_TEXTURE_BUDGET_MB", "Env:VICTORY_TEXTURE_SWEEP" -ErrorAction SilentlyContinue
-    $env:VICTORY_TEXTURE_SOFT_MB = "2000"
+    $env:VICTORY_TEXTURE_SOFT_MB = "1600"
     $env:VICTORY_SPARE_SCALE = "1"
     $env:VICTORY_SPARE_BLOCKS = "2"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "450"
@@ -200,6 +201,12 @@ $settingsDir = "$env:LOCALAPPDATA\victory"
 if (-not (Test-Path $settingsDir)) {
     New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
 }
+$sResMap = @{ "quality" = "720"; "balanced" = "626"; "performance" = "540"; "ultraperformance" = "360" }
+$seriesSRes = $sResMap[$DlssMode]
+$landThreads = [Math]::Max(4, [Math]::Min(8, [int]($logicalCores / 2)))
+$thinThreads = [Math]::Max(4, [Math]::Min(8, [int]($logicalCores / 2)))
+$mapThreads  = [Math]::Max(2, [Math]::Min(6, [int]($logicalCores / 2) - 2))
+
 $settingsFile = Join-Path $settingsDir "victory-settings.txt"
 $settingsContent = @"
 VICTORY_PIPELINE_WAIT_ALL=0
@@ -213,14 +220,21 @@ VICTORY_CARD_ALL=0
 VICTORY_CARD_STEPS=2
 VICTORY_RELAY=2
 VICTORY_RELAY_COPY=1
+VICTORY_LAND=1
+VICTORY_LAND_THREADS=$landThreads
+VICTORY_LAND_SKIP=1
 VICTORY_THIN=1
+VICTORY_THIN_THREADS=$thinThreads
+VICTORY_MAP_THREADS=$mapThreads
+VICTORY_INDIRECT_MERGE=1
+VICTORY_HEAP_BUFFER_INTERVAL=2
 VICTORY_JOIN_PARTS=8
 VICTORY_SLOT_EVICT=0
 VICTORY_ALLOCATOR_TRIM=0
 VICTORY_BUDGET_PACK=0
 VICTORY_KEEP_SHOWN=1
 VICTORY_TEXTURE_CATCHUP=1
-VICTORY_TEXTURE_STAGE_MS=200
+VICTORY_TEXTURE_STAGE_MS=24
 VICTORY_TEXTURE_STAGE_MB=256
 VICTORY_TEXTURE_HOT=1
 VICTORY_TEXTURE_FILL=1
@@ -238,18 +252,17 @@ VICTORY_CARD_BUFFERS_MIN_MB=1
 VICTORY_DYNAMIC_SLOTS=524288
 VICTORY_MAP_ONCE=1
 VICTORY_AMBIENT=0.85
-VICTORY_AMBIENT_SPECULAR=0.5,0.0
-VICTORY_AMBIENT_AIR=1.5
-VICTORY_AMBIENT_MOST=2
+VICTORY_AMBIENT_SPECULAR=0
+VICTORY_AMBIENT_AIR=1.2
 VICTORY_WATER_LIGHT=1
-VICTORY_WATER_TILE_SLOTS=1
 VICTORY_NAN_SCRUB=1
 VICTORY_BVH_BUILDER=0
 VICTORY_BVH_MISS=1
 VICTORY_MFG_UNLOCKER=0
 VICTORY_MENU_CONSOLE=$Console
 VICTORY_MENU_RES=1080to1440
-VICTORY_MENU_DLSS=quality
+VICTORY_MENU_S_RES=$seriesSRes
+VICTORY_MENU_DLSS=$DlssMode
 VICTORY_MENU_FRAMEGEN=2
 VICTORY_MENU_FG_TYPE=fsr
 VICTORY_MENU_FPS=1000
@@ -268,7 +281,7 @@ try {
     # Check if executable supports upstream play subcommand (with native FSR 3 Frame Generation + DLSS)
     $hasPlay = & "$targetExe" --help 2>&1 | Select-String "play\s+Play:" -Quiet
     if ($hasPlay) {
-        $playArgs = @("play", "--res", "1080to1440", "--dlss", "quality", "--framegen", "2", "--fg-type", "fsr", "--fps", "1000")
+        $playArgs = @("play", "--res", "1080to1440", "--dlss", $DlssMode, "--framegen", "2", "--fg-type", "fsr", "--fps", "1000")
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }

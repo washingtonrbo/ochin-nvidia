@@ -195,88 +195,22 @@ if (Test-Path $fidelityfxDir) {
     $env:OCHIN_FIDELITYFX_DIR = $fidelityfxDir
 }
 
-# Persist 6GB VRAM tuning and anti-black controls to ochin-settings.txt
+# Persist player-owned 6GB VRAM visual & menu settings to ochin-settings.txt
+# (Engine switches are passed via `--set` below so play.rs v2 settings sanitizer preserves everything cleanly)
 $settingsDir = "$env:LOCALAPPDATA\ochin-nvidia"
 if (-not (Test-Path $settingsDir)) {
     New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
 }
 $sResMap = @{ "quality" = "720"; "balanced" = "626"; "performance" = "540"; "ultraperformance" = "360" }
 $seriesSRes = $sResMap[$DlssMode]
-$landThreads = [Math]::Max(2, [Math]::Min(4, [int]($logicalCores / 4)))
-$thinThreads = [Math]::Max(4, [Math]::Min(6, [int]($logicalCores / 3)))
-$mapThreads  = [Math]::Max(2, [Math]::Min(3, [int]($logicalCores / 6)))
-$cardBufMb   = [Math]::Min($CardBuffersMb, 384)
 
 $settingsFile = Join-Path $settingsDir "ochin-settings.txt"
 $settingsContent = @"
-OCHIN_LOG=warn
-OCHIN_PROCESS_MEMORY=0
-OCHIN_PIPELINE_WAIT_ALL=0
-OCHIN_PIPELINE_WAIT_MS=100
-OCHIN_PIPELINE_COMPUTE_WAIT=1
-OCHIN_PIPELINE_COMPUTE_WAIT_MS=500
-OCHIN_COMPUTE_FIRST=1
-OCHIN_SCREEN_WAIT_MS=500
-OCHIN_SCREEN_WAIT_ONCE=1
-OCHIN_CARD_ALL=0
-OCHIN_CARD_STEPS=2
-OCHIN_RELAY=2
-OCHIN_RELAY_COPY=1
-OCHIN_INDIRECT_BATCH=3
-OCHIN_NARROW_BARRIERS=1
-OCHIN_PAGE_BUFFERS=3
-OCHIN_ASK_JOIN_COST=1
-OCHIN_HEAP_TWIN=1
-OCHIN_CBV_ALIGN=1
-OCHIN_WRITE_SITES=auto
-OCHIN_ALIAS_SHARE=1
-OCHIN_TITLE_AFFINITY=free
-OCHIN_NONCOHERENT_NO_BACK=1
-OCHIN_EXACT64=1
-OCHIN_WAIT_SHARE=1
-OCHIN_QUIET_WAITS=1
-OCHIN_LAZY_COMPARE_MB=64
-OCHIN_LAZY_NARROW=1
-OCHIN_TABLE_SAME=1
-OCHIN_CARD_CPU_FILE=1
-OCHIN_LAND=1
-OCHIN_LAND_THREADS=$landThreads
-OCHIN_LAND_SKIP=1
-OCHIN_THIN=1
-OCHIN_THIN_THREADS=$thinThreads
-OCHIN_MAP_THREADS=$mapThreads
-OCHIN_JOIN_PARTS=8
-OCHIN_SLOT_EVICT=1
-OCHIN_SAMPLED_MARKS=0
-OCHIN_SAMPLED_EVICT=0
-OCHIN_ALLOCATOR_TRIM=1
-OCHIN_BUDGET_PACK=1
-OCHIN_KEEP_SHOWN=1
-OCHIN_TEXTURE_CATCHUP=1
-OCHIN_TEXTURE_STAGE_MS=24
-OCHIN_TEXTURE_STAGE_MB=256
-OCHIN_TEXTURE_HOT=1
-OCHIN_TEXTURE_FILL=1
-OCHIN_TEXTURE_NO_WAIT=1
-OCHIN_TEXTURE_ROOM_PERCENT=85
-OCHIN_TEXTURE_SOFT_MB=$($env:OCHIN_TEXTURE_SOFT_MB)
-OCHIN_SPARE_SCALE=1
-OCHIN_SPARE_BLOCKS=1
-OCHIN_CARD_ROOM_FOR_TARGETS_MB=$($env:OCHIN_CARD_ROOM_FOR_TARGETS_MB)
-OCHIN_WINDOWS_BAR_MB=$WindowsBarMB
-OCHIN_CARD_ROOM_FOR_BUFFERS=1
-OCHIN_CARD_BUFFERS_MB=$cardBufMb
-OCHIN_CARD_BUFFERS_MIN_KB=1024
-OCHIN_CARD_BUFFERS_MIN_MB=1
-OCHIN_DYNAMIC_SLOTS=524288
-OCHIN_MAP_ONCE=1
+OCHIN_SHARPEN=0.35
 OCHIN_AMBIENT=0.85
 OCHIN_AMBIENT_SPECULAR=0
 OCHIN_AMBIENT_AIR=1.2
 OCHIN_WATER_LIGHT=1
-OCHIN_NAN_SCRUB=1
-OCHIN_BVH_BUILDER=0
-OCHIN_BVH_MISS=1
 OCHIN_MFG_UNLOCKER=0
 OCHIN_MENU_CONSOLE=$Console
 OCHIN_MENU_RES=1080to1440
@@ -285,24 +219,38 @@ OCHIN_MENU_DLSS=$DlssMode
 OCHIN_MENU_FRAMEGEN=2
 OCHIN_MENU_FG_TYPE=fsr
 OCHIN_MENU_FPS=1000
+OCHIN_MENU_SETTINGS_VERSION=2
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
 $env:OCHIN_LOG = "warn"
-$env:OCHIN_PROCESS_MEMORY = "0"
 $Exe = (Resolve-Path $Exe).Path
 $Game = (Resolve-Path $Game).Path
 
 # Auto-maintain and run native ochin-nvidia.exe
 $targetExe = $Exe
 
-Write-Host "Iniciando ochin-nvidia ($Console preset, Executable: $(Split-Path -Leaf $targetExe), ReBAR Windows: ${WindowsBarMB}MB, Card Steps: 2, Relay: 2)..."
+Write-Host "Iniciando ochin-nvidia ($Console preset, DLSS: $DlssMode, Sharpen: 0.35, Executable: $(Split-Path -Leaf $targetExe))..."
 Push-Location (Split-Path $targetExe)
 try {
-    # Check if executable supports upstream play subcommand (with native FSR 3 Frame Generation + DLSS)
+    # Check if executable supports play subcommand (with native FSR 3 Frame Generation + DLSS)
     $hasPlay = & "$targetExe" --help 2>&1 | Select-String "play\s+Play:" -Quiet
     if ($hasPlay) {
-        $playArgs = @("play", "--res", "1080to1440", "--dlss", $DlssMode, "--framegen", "2", "--fg-type", "fsr", "--fps", "1000")
+        $playArgs = @(
+            "play",
+            "--res", "1080to1440",
+            "--dlss", $DlssMode,
+            "--framegen", "2",
+            "--fg-type", "fsr",
+            "--fps", "1000",
+            "--set", "OCHIN_PRESENT_RELEASE=2",
+            "--set", "OCHIN_FFX_RENDER_ALIGN=8",
+            "--set", "OCHIN_SUBMIT_SPLIT=2",
+            "--set", "OCHIN_PACK_SMALL=1",
+            "--set", "OCHIN_INDIRECT_BATCH=3",
+            "--set", "OCHIN_NARROW_BARRIERS=1",
+            "--set", "OCHIN_PROCESS_MEMORY=0"
+        )
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }

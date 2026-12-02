@@ -90,7 +90,20 @@ impl Mode {
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|v| (v as f32 * self.scale()) as u32)
+        sizes(self.scale(), output)
+    }
+
+    /// The scale the title is given for an output of `output`: [`Mode::scale`],
+    /// or with `OCHIN_FFX_RENDER_ALIGN` ([`render_align`]) the nearest under
+    /// it whose scene has both sides multiples of that alignment
+    /// ([`aligned_scale`]). Ported from Androtim/MiniVI #332.
+    pub fn scale_for(self, output: [u32; 2]) -> f32 {
+        aligned_scale(self.scale(), output, render_align())
+    }
+
+    /// The render size the title makes of `output` at [`Mode::scale_for`].
+    pub fn render_size_for(self, output: [u32; 2]) -> [u32; 2] {
+        sizes(self.scale_for(output), output)
     }
 
     /// The mode whose scene for `output` is `size` (within a pixel), if one is.
@@ -112,6 +125,60 @@ impl Mode {
     pub fn on_console(self, series_s: bool) -> Self {
         if series_s && self == Mode::Dlaa { Mode::Quality } else { self }
     }
+}
+
+/// `OCHIN_FFX_RENDER_ALIGN=<n>` (2 to 64; unset: 8; `1`: off): aligns render
+/// sides behind DLSS or FSR to multiples of `n` so volumetric cloud passes bind
+/// at Balanced/Performance/1440p Quality scales. Ported from Androtim/MiniVI #332.
+pub fn render_align() -> u32 {
+    static ALIGN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| match std::env::var("OCHIN_FFX_RENDER_ALIGN") {
+        Ok(v) => v.trim().parse::<u32>().ok().filter(|n| (2..=64).contains(n)).unwrap_or(1),
+        Err(_) => 8,
+    })
+}
+
+/// The title's sizes at `scale`: each side of the output times the scale in
+/// single precision, truncated.
+pub fn sizes(scale: f32, output: [u32; 2]) -> [u32; 2] {
+    output.map(|side| (side as f32 * scale) as u32)
+}
+
+/// Largest scale at most `scale` (and >= 85% of it) whose sizes are both
+/// multiples of `align`; falls back to `scale` when already aligned or off.
+pub fn aligned_scale(scale: f32, output: [u32; 2], align: u32) -> f32 {
+    let [w, h] = output;
+    if align <= 1 || w == 0 || h == 0 || sizes(scale, output).iter().all(|s| s % align == 0) {
+        return scale;
+    }
+    let lowest = (h as f32 * scale * 0.85) as u32;
+    let mut height = sizes(scale, output)[1] / align * align;
+    while height >= lowest.max(align) {
+        let low = f64::from(height) / f64::from(h);
+        let high = f64::from(height + 1) / f64::from(h);
+        let first = (low * f64::from(w)).floor() as u32;
+        let last = (high * f64::from(w)).ceil() as u32;
+        for width in (first.div_ceil(align) * align..last).step_by(align as usize) {
+            let from = low.max(f64::from(width) / f64::from(w));
+            let to = high.min(f64::from(width + 1) / f64::from(w));
+            if from >= to {
+                continue;
+            }
+            let mut candidate = from as f32;
+            for _ in 0..4096 {
+                let got = sizes(candidate, output);
+                if got == [width, height] && candidate <= scale {
+                    return candidate;
+                }
+                if f64::from(candidate) >= to || got[0] > width || got[1] > height {
+                    break;
+                }
+                candidate = f32::from_bits(candidate.to_bits() + 1);
+            }
+        }
+        height -= align;
+    }
+    scale
 }
 
 /// The one render size DLSS answered for every mode, if it answered the same for all.

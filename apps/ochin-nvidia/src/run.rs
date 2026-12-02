@@ -333,6 +333,21 @@ fn upscaler_mode(
     }
 }
 
+/// Output size the title's FidelityFX path scales from without the 1440p patch.
+#[cfg(windows)]
+fn title_output(console: Console) -> [u32; 2] {
+    if matches!(console, Console::SeriesS) {
+        return [1920, 1080];
+    }
+    std::env::var("OCHIN_DISPLAY_MODE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        })
+        .unwrap_or([3840, 2160])
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -496,9 +511,10 @@ pub fn run(
         unsafe {
             std::env::set_var("OCHIN_NATIVE_1440P", "1");
         }
-        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
+        let output = [native_1440p::width(), native_1440p::height()];
+        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode, output))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                let [rw, rh] = mode.render_size_for(output);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::width(),
@@ -516,9 +532,17 @@ pub fn run(
             }
         }
     } else if let Some(mode) = upscaler {
-        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+        let output = title_output(console);
+        match native_1440p::prepare_upscaler(&mut prepared, mode, output) {
             Ok(()) => {
-                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                let [rw, rh] = mode.render_size_for(output);
+                println!(
+                    "display        the title's output, scene at {} of it ({rw}x{rh} of {}x{}) through its FidelityFX path ({})",
+                    mode.scale_for(output),
+                    output[0],
+                    output[1],
+                    mode.name()
+                );
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {

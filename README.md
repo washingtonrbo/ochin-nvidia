@@ -28,7 +28,9 @@ Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and 
 | **Batched Indirect Clamp Fast-Path** | `crates/ochin-gpu/src/indirect/batch.rs` | Coalesces initial job/count/budget reads and uses a lock-free single-group `InterlockedAdd` fast path when jobs fit in the remaining frame budget. |
 | **Compact Open-Addressing Shader BDD** | `crates/ochin-shader/src/structure.rs` | Replaces `HashMap` unique table in lane-mask structurization with 4-byte open-addressing slots for lower memory usage and faster multi-threaded shader translation. |
 | **Thin-List Arena Leak & Cap Fix** | `crates/ochin-gpu/src/list/thin.rs` | Immediately reclaims untranslated `UPLOAD`/`EXTERNAL` arena slots from abandoned command recordings and caps idle list retention at 256. |
-| **Release Pipeline Deny-List & 6 GB Preset** | `crates/ochin-gpu/src/pipeline.rs`, `scripts/play-6gb.ps1` | Optional $O(1)$ `HashSet` pipeline skip list, compute-first pipeline compilation (`OCHIN_COMPUTE_FIRST=1`), adaptive 16 GB vs 32 GB RAM memory routing (`OCHIN_WINDOWS_BAR_MB`), and active texture recycling (`OCHIN_TEXTURE_SOFT_MB=1800`, `OCHIN_SPARE_BLOCKS=2`). |
+| **Present-Wait Early Release & Cloud-Safe Render Align** | `crates/ochin-gpu/src/queue/behind.rs`, `crates/ochin-gpu/src/streamline/plan.rs` | `OCHIN_PRESENT_RELEASE=2` releases the title's present wait when ≤2 submissions remain ahead (-4.2 ms p90), and `OCHIN_FFX_RENDER_ALIGN=8` aligns DLSS Balanced (`1112×624`) / Performance (`952×536`) render sides to 8-pixel multiples so volumetric clouds render cleanly (credited to `Androtim/MiniVI`). |
+| **Async Submit Split, Small-Buffer Pack & NIS Sharpening** | `scripts/play-6gb.ps1`, `apps/ochin-nvidia/src/play.rs` | Passes `--set OCHIN_SUBMIT_SPLIT=2` (safe mode-2 async submission thread, -5.5 to -7.5 ms CPU), `--set OCHIN_PACK_SMALL=1` (196 MB → 4 MB small card-hash buffers), `--set OCHIN_INDIRECT_BATCH=3`, `--set OCHIN_NARROW_BARRIERS=1`, `--set OCHIN_PROCESS_MEMORY=0`, and `OCHIN_SHARPEN=0.35` with `DLSS Balanced` + FSR 3 FG 2X. |
+| **Release Pipeline Deny-List & 6 GB Preset** | `crates/ochin-gpu/src/pipeline.rs`, `scripts/play-6gb.ps1` | Optional $O(1)$ `HashSet` pipeline skip list, compute-first pipeline compilation (`OCHIN_COMPUTE_FIRST=1`), and clean `play` subcommand integration without overriding verified VRAM defaults. |
 
 ---
 
@@ -38,10 +40,10 @@ Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and 
 
 | Metric | Uncalibrated 6 GB Run | Ochin-NVIDIA (`scripts/play-6gb.ps1`) |
 | :--- | :--- | :--- |
-| **Gameplay Base FPS (Series S)** | 4.4 – 6.6 FPS (stuttering) | **13 – 24 FPS native** (**26 – 48 FPS** with FSR 3 FG 2X) |
+| **Gameplay Base FPS (Series S)** | 4.4 – 6.6 FPS (stuttering) | **12 – 24 FPS native** (**23 – 48 FPS** with FSR 3 FG 2X) |
 | **Textures Held Back for Room** | 27,368+ (gray/untextured surfaces) | **0** |
-| **Multi-Second Shader Freezes** | Frequent (up to 20s stalls) | **Eliminated** (async compute-first compile + shader cache) |
-| **Memory Residency** | 6.8 GB local + heavy shared spill | Bounded within ~5.1–5.2 GB DXGI budget |
+| **Multi-Second Shader Freezes** | Frequent (up to 20s stalls) | **Eliminated** (precompiled pipeline library + shader cache) |
+| **Memory Residency** | 6.8 GB local + heavy shared spill | **4,514 / 6,144 MiB local VRAM** (~1.6 GB headroom) |
 
 ---
 

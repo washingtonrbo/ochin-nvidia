@@ -2,11 +2,11 @@
 
 Two switches, both off by default:
 
-- `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
+- `OCHIN_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
-- `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
+- `OCHIN_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
@@ -28,7 +28,7 @@ own upscaling and our plain present run as before.
      Frame Generation).
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
-2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
+2. `OCHIN_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
    `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
 3. Check the PC without the title (a few seconds):
    - `victory upscaler-check`: Streamline loads, and what this GPU supports.
@@ -41,9 +41,9 @@ own upscaling and our plain present run as before.
      many frames frame generation showed and how many presents were tagged
      with that colour. With a device, the check ends by switching frame
      generation off, letting the swap chain go and calling `slShutdown`
-     (`VICTORY_CHECK_TEARDOWN=0`: not; the process then fails fast at its
+     (`OCHIN_CHECK_TEARDOWN=0`: not; the process then fails fast at its
      exit, code 0xC0000409, which some shells show as 9).
-   - `VICTORY_STREAMLINE_PRESENT=1` with `--present`: DLSS alone, 120
+   - `OCHIN_STREAMLINE_PRESENT=1` with `--present`: DLSS alone, 120
      upscalings with a present after each through Streamline's proxy of our
      swap chain (no "presentCommon() was not observed" may follow).
 
@@ -56,13 +56,13 @@ The first launch after precompilation or an update can take a few minutes.
 If the screen stays black after three minutes, try these checks one at a time.
 
 1. In the NVIDIA App, open **Graphics → Program Settings**, then select or
-   add `victory.exe`. Set its **DLSS Override** options to **Off** or
+   add `ochin-nvidia.exe`. Set its **DLSS Override** options to **Off** or
    **Use the 3D application setting**, then launch again.
 2. If the screen is still black, open PowerShell in the folder containing
-   `victory.exe`. Launch once with DLSS off to see whether the picture returns.
+   `ochin-nvidia.exe`. Launch once with DLSS off to see whether the picture returns.
 
    ```powershell
-   .\victory.exe play --dlss off
+   .\ochin-nvidia.exe play --dlss off
    ```
 
 If the problem persists, include the play log from a run of at least three
@@ -73,18 +73,18 @@ the logs and what to include.
 
 | Variable | Values | Default | What |
 |---|---|---|---|
-| `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
-| `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
-| `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
-| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
-| `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
-| `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
-| `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
-| `VICTORY_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
-| `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
-| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
-| `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
-| `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+| `OCHIN_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
+| `OCHIN_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `OCHIN_THIN=1` or `OCHIN_ASYNC_SUBMIT=1` (the line of submissions) |
+| `OCHIN_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
+| `OCHIN_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `OCHIN_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
+| `OCHIN_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
+| `OCHIN_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
+| `OCHIN_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
+| `OCHIN_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
+| `OCHIN_FSR_PATH` | `1` | off | the title's FidelityFX path at `OCHIN_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
+| `OCHIN_FRAMEGEN_HUDLESS` | `0` | on (with `OCHIN_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
+| `OCHIN_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
 ## How it works
 
@@ -92,7 +92,7 @@ the logs and what to include.
 `ffxDestroyContext`, `ffxQuery` and `ffxDispatch` from
 `amd_fidelityfx_loader_xbox.dll`, which loads `amd_fidelityfx_upscaler_xbox.dll`
 itself. With a switch on, the executable's imports of the loader are bound to
-ours (`victory_hle::modules::fidelityfx::Interpose`), which call the title's own
+ours (`ochin_hle::modules::fidelityfx::Interpose`), which call the title's own
 DLL for everything; only an upscale `ffxDispatch` (type `0x10001`) is taken. The
 title's upscaler context stays the title's own, so its upscaling runs again on
 any frame DLSS does not take.
@@ -105,7 +105,7 @@ only when the console is a Series S (title+0x75140 tests the device type for
 title's own temporal pass. So with DLSS or frame generation available, the app
 patches the image (`native_1440p::prepare_upscaler`, from DexNom's
 `prepare_fsr_4k`): renderer 7 always, and the FidelityFX path's render size
-code at title+0x28ef69a notes the FidelityFX quality mode of `VICTORY_DLSS_MODE`
+code at title+0x28ef69a notes the FidelityFX quality mode of `OCHIN_DLSS_MODE`
 and takes its scaled branch, whose scale is the mode's. The title computes the
 render size itself there (scale times the output size, truncated); it does not
 ask `ffxQuery` for it, so a query answer cannot change it. The temporal scene
@@ -113,11 +113,11 @@ scale (title+0x28f1e7e) is set to the same scale, as the stock Series X image
 pairs them (2/3 each). Every patched instruction is checked against the stock
 bytes first (the test `patches_the_upscaler_path` does so with the retail
 executable). Image caches: `images\native-1440p-upscaler-<mode>-sdr` (with
-`VICTORY_NATIVE_1440P=1`), `images\upscaler-<mode>` (otherwise).
+`OCHIN_NATIVE_1440P=1`), `images\upscaler-<mode>` (otherwise).
 
 **At the dispatch.** On the title's thread the dispatch's textures are checked
 (host copies, states a shader can read or write); then a step is put into the
-title's list (`crate::list::external`): run at once, or with `VICTORY_THIN=1`
+title's list (`crate::list::external`): run at once, or with `OCHIN_THIN=1`
 written into the list's stream and run where it is translated, in order. The
 step prepares the inputs as a compute shader's would be prepared (aliased
 views, uploads of title-written textures, depth twins), moves each into the
@@ -142,7 +142,7 @@ the direct queue is made through Streamline's device proxy (the native queue
 behind it runs everything); our swap chain is made through its factory proxy
 on the queue proxy. A list that recorded an upscaling is noted; when it is
 submitted, its depth and motion vectors become the latest. Each present (on
-the line's thread, `VICTORY_THIN=1`) then gets a frame token of the title's
+the line's thread, `OCHIN_THIN=1`) then gets a frame token of the title's
 frame number, the latency markers (simulation, render submit, present), the
 constants and the depth and motion-vector tags in the states the submissions
 left them in (viewport 0), and frame generation is switched on; a present
@@ -190,7 +190,7 @@ keeps its size and the system scales it to the window. When the presented size o
 changes, frame generation is switched off before the swap chain's buffers are
 made again, and on again at the next present with an upscaling.
 
-**Frame generation alone** (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`)
+**Frame generation alone** (`OCHIN_FRAMEGEN=1` without `OCHIN_DLSS=1`)
 leaves the upscaling to the title's own FidelityFX, which is made for the
 Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out); at other sizes
 its upscaler is not made and the title divides by zero at its first upscaling.
@@ -198,7 +198,7 @@ So without DLSS (asked, or available on this card) the app leaves the
 FidelityFX path out on Series X, where frame generation then gets no
 upscalings and stays off, and on Series S keeps the scene at 1280x720 unless
 the mode is `dlaa` (an `upscaling` line at the start says which). The same
-holds for `VICTORY_FSR_PATH=1`. Use both switches on Series X.
+holds for `OCHIN_FSR_PATH=1`. Use both switches on Series X.
 
 ## Log lines
 
@@ -238,8 +238,8 @@ pipelines into one`.
 
 ## The first run with frame generation in the title
 
-Switches: `VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_FRAMEGEN=1
-VICTORY_THIN=1 VICTORY_NATIVE_1440P=1`, Series X (the launcher: `-FrameGen`).
+Switches: `OCHIN_DLSS=1 OCHIN_DLSS_MODE=quality OCHIN_FRAMEGEN=1
+OCHIN_THIN=1 OCHIN_NATIVE_1440P=1`, Series X (the launcher: `-FrameGen`).
 Before it, once: `victory upscaler-check --present` (below, line 1).
 
 1. Without the title: `frame generation: 180 presents, 180 with it on, 360
@@ -277,9 +277,9 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    sharp while the camera turns. `this pipeline draws into the texture the
    title presents` should name one pipeline, the scene's composite (blend
    false); any other with `blend true` is an interface element drawn outside
-   the interface target. Compare with `VICTORY_FRAMEGEN_HUDLESS=0`: the
+   the interface target. Compare with `OCHIN_FRAMEGEN_HUDLESS=0`: the
    interface wobbles at the edges of moving things behind it.
-8. Motion vectors (`VICTORY_DLSS_MV`, default `1,1`): turn the camera slowly
+8. Motion vectors (`OCHIN_DLSS_MV`, default `1,1`): turn the camera slowly
    and evenly past upright edges (poles, door frames) and look at a still
    interface element's neighbourhood and at the edges. Right: edges stay
    single in every frame. Wrong sign or scale: every other frame shows the
@@ -289,7 +289,7 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    `0.5,0.5` (scale): if `1,1` is right, each of them is visibly worse. The
    `DLSS: upscaling recorded` line has `mvec_scale` (1/1706, 1/960 at Quality:
    the title's vectors are in render pixels).
-9. Jitter (`VICTORY_DLSS_JITTER`, default `1,1`): stand still and look at fine
+9. Jitter (`OCHIN_DLSS_JITTER`, default `1,1`): stand still and look at fine
    detail (wire, lettering on signs, distant railings). Right: it settles
    within a second to a sharp, steady picture. Wrong sign: it stays soft and
    crawls. Try `-1,1`, `1,-1`, `-1,-1`; take the sharpest steady one. The
@@ -303,7 +303,7 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
 11. A removed device: `host GPU device removed after …`, `; device removed:
    …`, `DLSS Frame Generation: a present failed hresult=0x887a0005` (removed),
    `0x887a0006` (hung) or `0x887a0007` (reset), the window gone with exit code
-   0x887a0005. With `VICTORY_STREAMLINE_LOG=<folder>` Streamline's own log has
+   0x887a0005. With `OCHIN_STREAMLINE_LOG=<folder>` Streamline's own log has
    the plugin's last words.
 
 For initialized synthetic inputs, output readback, nonzero failure exits and
@@ -319,12 +319,12 @@ on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
 an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
 (`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
 
-1. Its `version.dll` goes beside `target\release\victory.exe` as `winmm.dll`:
-   victory.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there
+1. Its `version.dll` goes beside `target\release\ochin-nvidia.exe` as `winmm.dll`:
+   ochin-nvidia.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there
    is never loaded. The mod writes its settings and logs beside it.
 2. F1, FRAME GEN TYPE, DLSS (AUTO loads AMD's FSR 3 files into the process as
    well).
-3. In `OptiScaler.ini`, written beside victory.exe at the first start:
+3. In `OptiScaler.ini`, written beside ochin-nvidia.exe at the first start:
    - `Dx12Upscaler=dlss` and
      `NvngxDlssPath=<repository>\nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll`.
      Without them it does not find NVIDIA's DLSS and puts another upscaler in
@@ -340,8 +340,8 @@ an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
 
 The mod stays off in a process with a console window or console output, so the
 launcher starts the layer without a window and reads its output through a pipe
-(closing the launcher's window no longer ends the game). victory.exe started
-on its own (`victory.exe play`, a double click) has a console window, and the
+(closing the launcher's window no longer ends the game). ochin-nvidia.exe started
+on its own (`ochin-nvidia.exe play`, a double click) has a console window, and the
 mod does not run there.
 
 By Streamline's own count, frames shown for each one rendered: 2.00, 3.00,
@@ -351,8 +351,8 @@ frames a second rendered, 45.6 shown (306 s). Series X at 1080p upscaled: 9 to
 
 Known: the process crashes when it ends (0xC0000005, after Streamline has shut
 down); one start in nine stopped during the device hand-over (an access
-violation in victory.exe) and the next one ran. The runs without a freeze also
-had `VICTORY_TEXTURE_ROOM_PERCENT=65`, which was not tested apart from flip
+violation in ochin-nvidia.exe) and the next one ran. The runs without a freeze also
+had `OCHIN_TEXTURE_ROOM_PERCENT=65`, which was not tested apart from flip
 metering. As with NVIDIA's, frames are generated only while the window has the
 focus.
 
@@ -371,7 +371,7 @@ focus.
   frame generation): our swap chain is not Streamline's then, so its common
   plugin sees no present; it frees nothing it retired (what DLSS let go of when
   the title's upscaler is destroyed stays allocated until the process ends).
-  `VICTORY_STREAMLINE_PRESENT=1` gives it the presents.
+  `OCHIN_STREAMLINE_PRESENT=1` gives it the presents.
 - HDR output (a 16-bit float swap chain) is not supported by frame generation
   (status 4).
 - Video memory: the title's FidelityFX context stays allocated beside DLSS's;

@@ -190,7 +190,7 @@ public static class VictoryPreloadNative {
             if ($answer -ne 'Yes' -or $sync.Phase -ne 'preload') { return }
             $sync.Skipped = $true
             # `victory preload` is the launcher's child; /T takes the pipeline processes it started with it.
-            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($sync.HostPid) AND Name='victory.exe'" -ErrorAction SilentlyContinue |
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($sync.HostPid) AND Name='ochin-nvidia.exe'" -ErrorAction SilentlyContinue |
                 ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
             $form.Invalidate()
         }
@@ -370,7 +370,7 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
     }
 }
 
-# Reads one line of `victory preload` (apps/victory/src/translate.rs `precompile`, warm.rs `run` and
+# Reads one line of `victory preload` (apps/ochin-nvidia/src/translate.rs `precompile`, warm.rs `run` and
 # `into_library` print them).
 function Update-PreloadWindow($sync, [string]$Line) {
     if (-not $sync) { return }

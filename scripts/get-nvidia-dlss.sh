@@ -2,19 +2,19 @@
 # Linux stand-in for Get-NVIDIA-DLSS.cmd (scripts/get-nvidia-sdks.ps1), which needs Windows PowerShell.
 # Downloads NVIDIA's Streamline SDK release from NVIDIA's own GitHub and puts the
 # files the layer loads (and NVIDIA's licence files) into a Wine/Proton prefix,
-# where victory.exe looks for them: %LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64.
+# where ochin-nvidia.exe looks for them: %LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64.
 # NVIDIA's files stay under NVIDIA's licences; read the licence files it saves.
 #
 #   get-nvidia-dlss.sh <wine prefix> [streamline tag]
 #
-# The prefix is the one you run victory.exe in (with umu-run or Proton, the "pfx"
+# The prefix is the one you run ochin-nvidia.exe in (with umu-run or Proton, the "pfx"
 # folder). Needs curl and python3. Nothing is run from the download.
 set -euo pipefail
 
 prefix=${1:?usage: get-nvidia-dlss.sh <wine prefix> [streamline tag]}
 tag=${2:-v2.14.16}
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $tag" >&2; exit 2; }
-[[ -d $prefix/drive_c ]] || { echo "$prefix has no drive_c: start victory.exe in it once, or make it with wineboot" >&2; exit 2; }
+[[ -d $prefix/drive_c ]] || { echo "$prefix has no drive_c: start ochin-nvidia.exe in it once, or make it with wineboot" >&2; exit 2; }
 
 user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)

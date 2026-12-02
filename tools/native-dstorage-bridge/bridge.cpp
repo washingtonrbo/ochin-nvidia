@@ -27,7 +27,7 @@ static std::atomic<unsigned> active_reads{0};
 static std::atomic<unsigned long long> active_bytes{0};
 static constexpr unsigned MAX_REQUEST_BYTES = 16u * 1024u * 1024u;
 static constexpr unsigned long long MAX_STAGING_BYTES = 64ull * 1024ull * 1024ull;
-#ifdef VICTORY_DS_TEST_OBSERVE
+#ifdef OCHIN_DS_TEST_OBSERVE
 static std::atomic<unsigned long long> peak_bytes{0};
 static std::atomic<unsigned> peak_slots{0};
 template<class T> static void mark_peak(std::atomic<T>& peak, T value) {
@@ -50,15 +50,15 @@ static unsigned env_unsigned(const wchar_t* name, unsigned fallback, unsigned lo
     }
     return number >= low && number <= high ? number : fallback;
 }
-static unsigned slot_limit() { static const unsigned value = env_unsigned(L"VICTORY_DSTORAGE_NATIVE_SLOTS", 4, 1, 16); return value; }
-static unsigned slot_wait_ms() { static const unsigned value = env_unsigned(L"VICTORY_DSTORAGE_NATIVE_WAIT_MS", 0, 0, 20); return value; }
+static unsigned slot_limit() { static const unsigned value = env_unsigned(L"OCHIN_DSTORAGE_NATIVE_SLOTS", 4, 1, 16); return value; }
+static unsigned slot_wait_ms() { static const unsigned value = env_unsigned(L"OCHIN_DSTORAGE_NATIVE_WAIT_MS", 0, 0, 20); return value; }
 // Optional runtime diagnostic ABI. Old callers can ignore this export.
 extern "C" __declspec(dllexport) void __stdcall victory_ds_get_limits(UINT32* slots, UINT32* wait_ms, UINT64* staging_bytes) noexcept {
     if (slots) *slots = slot_limit();
     if (wait_ms) *wait_ms = slot_wait_ms();
     if (staging_bytes) *staging_bytes = MAX_STAGING_BYTES;
 }
-#ifdef VICTORY_DS_TEST_OBSERVE
+#ifdef OCHIN_DS_TEST_OBSERVE
 extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_slot_limit() { return slot_limit(); }
 extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_wait_ms() { return slot_wait_ms(); }
 extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_peak_slots() { return peak_slots.load(); }
@@ -75,7 +75,7 @@ static bool try_acquire(unsigned size) {
             return false;
         }
     } while (!active_bytes.compare_exchange_weak(bytes, bytes + size, std::memory_order_acq_rel));
-#ifdef VICTORY_DS_TEST_OBSERVE
+#ifdef OCHIN_DS_TEST_OBSERVE
     mark_peak(peak_bytes, bytes + size);
     mark_peak(peak_slots, active_reads.load(std::memory_order_relaxed));
 #endif
@@ -135,13 +135,13 @@ struct Pending {
     ComPtr<IDStorageFile> file;
     std::vector<unsigned char> bytes;
 };
-#ifndef VICTORY_DS_TIMEOUT_MS
-#define VICTORY_DS_TIMEOUT_MS 5000
+#ifndef OCHIN_DS_TIMEOUT_MS
+#define OCHIN_DS_TIMEOUT_MS 5000
 #endif
 extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context, void* out, UINT32 size, UINT64 offset) noexcept {
     if (!context || (!out && size)) return E_INVALIDARG;
     if (!size) return S_OK;
-#ifdef VICTORY_DS_TEST_BUSY_THEN_FAILURES
+#ifdef OCHIN_DS_TEST_BUSY_THEN_FAILURES
     // Test-only deterministic failure sequence; never compile this into a shipped bridge.
     static std::atomic<unsigned> injection_step{0};
     switch (injection_step.fetch_add(1, std::memory_order_relaxed)) {
@@ -179,11 +179,11 @@ extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context
     t->queue->EnqueueStatus(t->status.Get(), 0);
     t->queue->EnqueueSetEvent(t->completion);
     t->queue->Submit();
-#if defined(VICTORY_DS_TEST_STALL)
-    Sleep(VICTORY_DS_TIMEOUT_MS);
+#if defined(OCHIN_DS_TEST_STALL)
+    Sleep(OCHIN_DS_TIMEOUT_MS);
     const DWORD result = WAIT_TIMEOUT;
 #else
-    const DWORD result = WaitForSingleObject(t->completion, VICTORY_DS_TIMEOUT_MS);
+    const DWORD result = WaitForSingleObject(t->completion, OCHIN_DS_TIMEOUT_MS);
 #endif
     HRESULT hr = result == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError())
                                       : HRESULT_FROM_WIN32(ERROR_TIMEOUT);

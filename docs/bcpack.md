@@ -1,7 +1,7 @@
 # BCPack BC1-BC7 decoding
 
-`victory_formats::bcpack::decode` reconstructs BC1, BC2, BC3, BC4, BC5,
-BC6H and BC7 blocks. The DirectStorage path in `victory-hle` already routes
+`ochin_formats::bcpack::decode` reconstructs BC1, BC2, BC3, BC4, BC5,
+BC6H and BC7 blocks. The DirectStorage path in `ochin-hle` already routes
 the BC format option to this function, including zlib followed by BCPack.
 No developer SDK, runtime calibration or fitted predictor profile is needed.
 
@@ -87,9 +87,9 @@ finished lane now stops requesting bytes.
 Run the SDK-free checks with:
 
 ```powershell
-cargo test -p victory-formats --locked
-cargo test -p victory-hle --locked modules::dstorage::tests -- --test-threads=1
-cargo clippy -p victory-formats --all-targets --locked -- -D warnings
+cargo test -p ochin-formats --locked
+cargo test -p ochin-hle --locked modules::dstorage::tests -- --test-threads=1
+cargo clippy -p ochin-formats --all-targets --locked -- -D warnings
 ```
 
 To reproduce the generated cases, obtain `tests/fixtures/bcpack-standalone.txt`

@@ -72,8 +72,8 @@ card tens of milliseconds a pass (`shadow.rs:180-187`).
 
 ## 1. Method and limits
 
-- **Read.** `crates/victory-gpu/src` (118,000 lines by `wc`), the parts of
-  `victory-hle`, `victory-shader` and `apps/victory` that bear on it, and
+- **Read.** `crates/ochin-gpu/src` (118,000 lines by `wc`), the parts of
+  `ochin-hle`, `ochin-shader` and `apps/ochin-nvidia` that bear on it, and
   every file in `docs/`. Six parallel read passes by area, then the
   findings that carry a recommendation were checked against the code by
   hand. Statements below are from the code unless marked *inferred*.
@@ -85,9 +85,9 @@ card tens of milliseconds a pass (`shadow.rs:180-187`).
   quoted from this repository's documents and comments, or from upstream
   threads, each with its source. Upstream figures are of other trees and
   are marked so.
-- **`victory.exe` does not start on this PC.** Windows answers "An
+- **`ochin-nvidia.exe` does not start on this PC.** Windows answers "An
   Application Control policy has blocked this file" (error 4551) for the
-  built `victory.exe`, and for the test programs of `victory-loader` and
+  built `ochin-nvidia.exe`, and for the test programs of `ochin-loader` and
   `xtask`. That is a security setting of the PC and was left alone. It
   rules out `victory replay`, `victory upscaler-check` and the in-place
   probe here until the program is allowed or signed.
@@ -116,13 +116,13 @@ says the same of a similar tree: "the per-submission wait isn't the limit
 any more. The submit thread stands idle for 0.3-3 ms a frame indoors"
 (3703, Ym1r1710).
 
-`docs/findings.md:174` still says `VICTORY_LATE_WAIT` is off by default, and
+`docs/findings.md:174` still says `OCHIN_LATE_WAIT` is off by default, and
 so do the comments at `host.rs:2974` and `shadow.rs:968`. They are stale
 (section 9).
 
 **"Dirty-mark atomics are injected into shaders."** Upstream marks pages in
 a bitmap from inside translated shaders (pull request 2958 there). This
-tree does not. Nothing in `crates/victory-shader` emits write tracking; the
+tree does not. Nothing in `crates/ochin-shader` emits write tracking; the
 only mention is a comment that names the idea as not built
 (`shadow.rs:3553`). Here a range is declared when a draw binds a writable
 view (`Shadow::gpu_writes`, `shadow.rs:3556`), and a compute pass of the
@@ -139,7 +139,7 @@ section 7; none of it is write tracking.
 buffer's copy starts in system memory (`shared_buffer`: a custom heap,
 write-back pages, pool L0, `host.rs:11083-11121`), and gets a second side
 in the card's memory when there is room (`card_for`, `shadow.rs:386-474`).
-`VICTORY_CARD_BUFFERS` is on by default and both launchers lower the floor
+`OCHIN_CARD_BUFFERS` is on by default and both launchers lower the floor
 to 64 KiB, "every title buffer" (`shadow.rs:242`). What stays in system
 memory is what does not fit the card's share (3.2), and the 4 MiB windows
 over title memory that is no buffer.
@@ -210,10 +210,10 @@ dispatches are declared to write across 174 MB
 |---|---|---|---|---|
 | A buffer, room on the card | Two sides | Card memory | System memory, same size | Hash pass, fetch, merge |
 | A buffer, no room | One side | System memory, across the bus | The same buffer | Snapshot, compare, merge |
-| Write-combined, 1 MiB or more (launchers) | Two sides | Card memory | System memory | Never (`VICTORY_WC_NO_BACK`) |
+| Write-combined, 1 MiB or more (launchers) | Two sides | Card memory | System memory | Never (`OCHIN_WC_NO_BACK`) |
 | Outside any buffer | A 4 MiB window, L0; a card side within 9 % of the budget | System memory mostly | The same buffer | Shaders write none |
 | Structure-builder arenas | 64 MiB title + 64 MiB L0 + 64 MiB card | Card memory | System memory | "stay on the card" (`memory.rs:45-48`) |
-| In place (`VICTORY_INPLACE`, off) | None: title memory opened as a heap | System memory, across the bus | Title memory itself | Nothing to move |
+| In place (`OCHIN_INPLACE`, off) | None: title memory opened as a heap | System memory, across the bus | Title memory itself | Nothing to move |
 
 The card's share for buffers is set from the DXGI budget
 (`default_card_limits_mb`, `shadow.rs:193-207`): up to 12 GiB, copies of
@@ -293,7 +293,7 @@ is the translated shader or what it indexes, not where its buffers lie.
   conclusion: "the next submission would have to drop armed pages it is
   about to overwrite instead of servicing all of them, which is a
   different design".
-- fever308/victory-corgi carries `VICTORY_LAZY_BACK=1` with a batched fetch
+- fever308/victory-corgi carries `OCHIN_LAZY_BACK=1` with a batched fetch
   on the copy queue. Its history is a list of what the idea runs into: a
   self-deadlock in `merge_under_writes`, a deadlock with fills ahead, fence
   stalls, a pin on the card's sent list. Its README gives no frame times.
@@ -334,7 +334,7 @@ title refreshes one 174 MB view about 20 times a frame.
 |---|---|---|---|---|
 | A. Title memory opened in place | Copies, snapshots, compares, landing for that memory | Every shader access crosses the bus; pages locked; the title cannot free or protect them (error 87); section pool is `SEC_RESERVE` and refused | 43.7 ms against 29 to 39 (3102) | Hosts with one pool; memory that would stay in system memory anyway |
 | B. An image in video memory, kept coherent | The bus on the card's side | Two or three copies; the bridge itself stays | The base of this tree; 3102; `shadow.rs:180-187` | Discrete NVIDIA cards with room |
-| C. One side, in card memory the CPU maps (`GPU_UPLOAD`) | The system-memory side and the send | CPU reads of it cross the bus a few bytes at a time; needs a resizable BAR and driver support | Written here (`VICTORY_WC_BAR`, `VICTORY_WINDOWS_BAR_MB`), both off, no result recorded | What the CPU writes and does not read |
+| C. One side, in card memory the CPU maps (`GPU_UPLOAD`) | The system-memory side and the send | CPU reads of it cross the bus a few bytes at a time; needs a resizable BAR and driver support | Written here (`OCHIN_WC_BAR`, `OCHIN_WINDOWS_BAR_MB`), both off, no result recorded | What the CPU writes and does not read |
 | D. One 4 GiB tiled buffer per window, tiles given as the title commits | Per-buffer copies and their bookkeeping | Tiled buffers cannot be mapped; uploads through a staging ring; aliasing needs tile sharing | Another layer's design, menus only on this title (407, itsRevela) | A rewrite, not a step |
 | E. Never bring back, or bring back on touch | Fetch, merge, their threads | Stale reads where the guess is wrong; faults where it is right | 3118 (null), 2583 (counts), `shadow.rs:2507` (near-black cutscenes) | By class first, by fault where measured |
 
@@ -374,7 +374,7 @@ the soft-view branch and before the exit for the layer's own copies
    lazy form and must land eagerly.
 4. **Private memory has no second view.** Landing into a view goes through
    a view of the layer's own, beside the guards, with no protection change
-   (`VICTORY_LAND_BESIDE`, `land.rs:60`). Write-watched private memory has
+   (`OCHIN_LAND_BESIDE`, `land.rs:60`). Write-watched private memory has
    no such second view (`inplace::beside` is for views,
    `inplace.rs:580`), so a lazy landing there would open the page while
    other title threads read it half landed. *Inferred:* keep it eager.
@@ -410,7 +410,7 @@ each names how it is checked without the title.
   (`Notes::flush`, `land.rs:537`, is where they are known); in `on_write`,
   reopen and count by code address through the fault book, the title's
   code apart from the layer's. This is the 2583 count for this tree, per
-  copy and per frame. `VICTORY_READ_WATCH` is named in `texback.rs:7` as if
+  copy and per frame. `OCHIN_READ_WATCH` is named in `texback.rs:7` as if
   it existed; it does not. Risk is low if ranges the kernel is known to
   touch are left out. Check: tests in the style of `watch.rs` `mod tests`
   and `land/tests.rs:259`.
@@ -426,7 +426,7 @@ each names how it is checked without the title.
   in 3.3.
 
 **U1. The layer's readers read the card.** This is where the frame time is.
-`VICTORY_CARD_STEPS` already does a fill or a copy on the card, behind the
+`OCHIN_CARD_STEPS` already does a fill or a copy on the card, behind the
 flights in their order, instead of on the CPU after a wait
 (`host/card_steps.rs:1-45`). It refuses, and the wait comes back, for:
 
@@ -446,7 +446,7 @@ Risk: stale constants (`card_steps.rs:184-190`). Check: `plan` unit tests
 (`card_steps.rs:1065`), and the ignored
 `a_copy_behind_a_flight_reads_what_the_flight_wrote`.
 
-**U2. Ownership by class, then by fault.** `VICTORY_WC_NO_BACK` is a class
+**U2. Ownership by class, then by fault.** `OCHIN_WC_NO_BACK` is a class
 rule: what shaders write into write-combined memory stays on the card. It
 ships with a 1 MiB floor because without one "the 4070 SUPER's cutscenes
 went near black ... small results the title reads back, such as exposure,
@@ -465,13 +465,13 @@ into a table: per copy, how many landed blocks the title read.
   design 3118's author said was missing.
 
 Risk: high for the third class (3.5); low for the first two. Check:
-`VICTORY_UPCOPY_CHECK` at rest (`host/upcheck.rs`), and an extension of
+`OCHIN_UPCOPY_CHECK` at rest (`host/upcheck.rs`), and an extension of
 `land/tests.rs:259`.
 
-**U3. One side for what the CPU only writes.** `VICTORY_WC_BAR=1` gives a
+**U3. One side for what the CPU only writes.** `OCHIN_WC_BAR=1` gives a
 write-combined buffer one copy in card memory the CPU maps: "no CPU's
 side, no send of what changed ... no hashes and no compare"
-(`shadow.rs:2521-2543`). `VICTORY_WINDOWS_BAR_MB` does the same for
+(`shadow.rs:2521-2543`). `OCHIN_WINDOWS_BAR_MB` does the same for
 windows, of which "Shaders write none" (`shadow.rs:482`, `551`). Together
 they remove the system-memory side of the 2.2 and 3.2 GB write-combined
 regions (`shadow.rs:2486`) and of 3.3 GB of windows of which 1.6 GB was
@@ -484,14 +484,14 @@ heap type.
 **U4. Promote and retry.** Let a refused copy ask again when room appears,
 and move a copy that many passes read from system memory to the card
 (`card_room_for`, `lookup`). A finer grid for windows and tails
-(`VICTORY_WINDOW_KB`, `VICTORY_WINDOW_TAILS`, `shadow.rs:5672`, `5702`):
+(`OCHIN_WINDOW_KB`, `OCHIN_WINDOW_TAILS`, `shadow.rs:5672`, `5702`):
 "782 windows ... 3,236 MB, 1,988 MB were ever copied" (`shadow.rs:5690`).
 Risk: contention with textures on a full card. Check: tests at
 `shadow.rs:6080-6207`.
 
 **U5. In place where it cannot lose.** Windows that stay in system memory
 today gain nothing from a copy; opened in place they lose the copy and its
-commit and read at the same speed (`VICTORY_INPLACE=1`, `loose`,
+commit and read at the same speed (`OCHIN_INPLACE=1`, `loose`,
 `shadow.rs:5896`). Before that: the title's `VirtualFree` reaches
 `title_memory_freed` (`xmem.rs:2798`, `watch.rs:2962`), which does not tell
 `inplace` that the memory is going; only remaps do (`watch.rs:3023`). With
@@ -505,9 +505,9 @@ Radeon 680M) wants a host check that this tree does not make: nothing reads
 4 KiB sub-hashes would fetch what changed. It costs card time in a pass
 whose time is "the time of one piece however few its pieces are"
 (`host.rs:2659`), so it wants `victory replay --skip-hash-passes` as the
-judge. While there: both launchers set `VICTORY_RELAY_COPY=1`, and
+judge. While there: both launchers set `OCHIN_RELAY_COPY=1`, and
 `host/torn.rs:9-13` describes a piece fetched on the copy queue keeping
-"the bytes from in between"; `VICTORY_FETCH_CHECK` is off. Either the
+"the bytes from in between"; `OCHIN_FETCH_CHECK` is off. Either the
 check is cheap enough to be on ("3-4 ms for 96 MB", `torn.rs:33`) or the
 window should be argued closed in a comment.
 
@@ -534,7 +534,7 @@ card steps 2, thin lists):
 | A step reads title memory flights may write | The flights that declared it | Card steps refused the step (`host.rs:6179-6188`) |
 | A title copy done by code of ours | Everything in the air | `Step::Run` (`host.rs:3550`, `6190`) |
 | A refresh under flights' writes | Declaring flights, three tries, then everything | Memory not watched, or more than 4,096 runs (`host.rs:6098-6113`, `3614`) |
-| 256 host lists in the air | Until fewer | `VICTORY_LATE_WAIT_LISTS` (`host.rs:5867`) |
+| 256 host lists in the air | Until fewer | `OCHIN_LATE_WAIT_LISTS` (`host.rs:5867`) |
 | The sweep of idle objects | Everything, every 1.5 s | `host.rs:6243` |
 | A wait for a memory value | Everything | `settle_now(WHY_VALUE)` (`host.rs:3731-3736`) |
 | The heaps' records | One thread's round, 2.7 to 5.8 ms a frame | `host.rs:6395`, `heap_marks.rs:8` |
@@ -557,7 +557,7 @@ newest frame is, in effect, waiting for the card's whole backlog
   waits for the batch (*inferred*).
 - `QUEUE_ORDER` held from the taking of dirty ranges until their list is on
   the queue, and around a fetch (`host.rs:4891-5042`, `5402-5405`).
-- One present ahead: `VICTORY_SUBMIT_FRAMES` is 1
+- One present ahead: `OCHIN_SUBMIT_FRAMES` is 1
   (`queue/behind.rs:738`).
 
 ### 4.3 Candidates
@@ -591,7 +591,7 @@ newest frame is, in effect, waiting for the card's whole backlog
    which shrink what has to be split.
 7. **Fewer fork-joins.** Refreshes, fills, textures and snapshots each wake
    the wide pool; "2 to 4 ms a frame of 'woken, not running yet'"
-   (`shadow.rs:1672`). The launcher sets `VICTORY_PASSES_HOT=1`; the relay's
+   (`shadow.rs:1672`). The launcher sets `OCHIN_PASSES_HOT=1`; the relay's
    merges share the same pool (`shadow.rs:1831`) and could have their own.
    Check: the ignored `pass_overhead` and `frame_of_refreshes`.
 8. **Per draw, on the list threads:** vertex and index buffer binds, root
@@ -615,13 +615,13 @@ the host `Present(0, ALLOW_TEARING)` happens whenever the line reaches it
 (`host.rs:10743`). Jitter in preparing therefore reaches the screen even
 when the average is over 30. For a locked 30: present on the clock, and
 cap flights by frames, not lists (*inferred* from the code; not measured).
-Check: `frame.rs` tests; `VICTORY_TIMER_LOG=1`.
+Check: `frame.rs` tests; `OCHIN_TIMER_LOG=1`.
 
 ## 5. Textures and video memory
 
 ### 5.1 Levels on demand is probably switched off by another switch
 
-`VICTORY_LEVELS_ON_DEMAND=1` makes a streamed texture a reserved resource
+`OCHIN_LEVELS_ON_DEMAND=1` makes a streamed texture a reserved resource
 that takes tiles only for the levels the title holds. Its own account:
 "2.2 to 3.0 GB of 4.3 to 5.5 GB of host copies in levels whose title memory
 was not mapped" (`tiles.rs:10-14`).
@@ -648,15 +648,15 @@ memory of its own and has `Tiled::make` cut it
 `resource.rs`). On the RTX 5080 it failed before the change, "one placed in
 a block has none", and passes with `!reserved` on the pool branch. So the
 switch has in fact never taken effect in a run with the pool on, and what
-`VICTORY_LEVELS_ON_DEMAND=1` does in the title is now, for the first time,
+`OCHIN_LEVELS_ON_DEMAND=1` does in the title is now, for the first time,
 there to be measured: the launchers still set it to 0. Check on the card:
-`cargo test -p victory-gpu --release -- --ignored levels_on_demand
---nocapture` with `VICTORY_TILES_TEST_CARD=1`, which wants the D3D12 debug
+`cargo test -p ochin-gpu --release -- --ignored levels_on_demand
+--nocapture` with `OCHIN_TILES_TEST_CARD=1`, which wants the D3D12 debug
 layer.
 
 ### 5.2 Detiling on the card does not save memory yet
 
-`VICTORY_GPU_DETILE=1` moves the address arithmetic to a compute pass and
+`OCHIN_GPU_DETILE=1` moves the address arithmetic to a compute pass and
 is exact against the CPU on the software adapter
 (`the_card_detiles_as_the_cpu_does`, `gpudetile.rs:598`). As written:
 
@@ -716,7 +716,7 @@ Commit, by pool:
 
 | Pool | Size | Given back |
 |---|---|---|
-| Command allocators | No formula; "never gives back the memory" (`host.rs:1449`); 512 idle lists and 256 preludes pooled; 9 GB on the 64 GB PC | Only with `VICTORY_ALLOCATOR_TRIM=1`, off in code, set by the launchers |
+| Command allocators | No formula; "never gives back the memory" (`host.rs:1449`); 512 idle lists and 256 preludes pooled; 9 GB on the 64 GB PC | Only with `OCHIN_ALLOCATOR_TRIM=1`, off in code, set by the launchers |
 | Windows over title memory | 4 MiB each; 3.3 GB held where 1.6 GB was asked for | After 2 to 300 s idle |
 | CPU sides of carded copies | The copy's size again | With the copy |
 | Snapshots of uncarded copies | The whole copy; pool to 512 MiB | Pool |
@@ -764,7 +764,7 @@ Beyond the title's own computation, always on unless noted:
   256, compute 4,096; `emit/lower.rs:13600-13641`);
 - index clamps on the view heap, samplers, raw twins and the stride table,
   the last with an extra load (`emit/lower.rs:8288`, `8512-8524`);
-- a compare and select on each LDS access (`VICTORY_LDS_BOUNDS=0` turns it
+- a compare and select on each LDS access (`OCHIN_LDS_BOUNDS=0` turns it
   off);
 - for memory by address: a directory load, a clamp, a guarded branch that
   notes a fault, and a non-uniform heap handle per access
@@ -799,7 +799,7 @@ from the code.
    pipelines again ("13.6 s the first time, 0.6 s again in the same
    order", lines 10-12). What is left is a look-up in the driver's cache
    where the library would have loaded. Letting the library keep them
-   (`VICTORY_LIBRARY_STATIC_SAMPLERS=1` exists) is only safe while the
+   (`OCHIN_LIBRARY_STATIC_SAMPLERS=1` exists) is only safe while the
    list of samplers and the library are of one age; the gain does not
    justify the posterised picture if they are not. Not recommended before
    a measurement says the driver's cache is slow.
@@ -810,29 +810,29 @@ from the code.
    passes, trades a stall for a draw that appears a frame late. Risk:
    one-off passes lost (`make.rs:15-16`).
 3. **Any change to the translator retranslates everything.** `build.rs`
-   hashes every file under `victory-shader/src`, tests included, with
+   hashes every file under `ochin-shader/src`, tests included, with
    `Cargo.lock` and `rust-toolchain.toml` (`build.rs:23-43`). A test edit
    voids every cached translation and `victory warm`'s list of what is
    done. And the list of switches in the cache's key was kept by hand and
-   omitted `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT` and
-   `VICTORY_LDS_INIT_HOIST`, so a run with one of them set was served what
+   omitted `OCHIN_LOOPS_WAVE`, `OCHIN_LDS_FIRST_INIT` and
+   `OCHIN_LDS_INIT_HOIST`, so a run with one of them set was served what
    a run without it had cached. **Fixed:** they are in the key while set,
    and a test now fails for any switch the translator reads that no list
    of the key's names (`shader_cache.rs`). Moved onto `923e38c` that test
-   failed at once, for three switches merged since: `VICTORY_HDR_CLAMP`,
-   `VICTORY_DEFRAG` and `VICTORY_SAMPLED_MARKS`. `VICTORY_DEFRAG=0` in
+   failed at once, for three switches merged since: `OCHIN_HDR_CLAMP`,
+   `OCHIN_DEFRAG` and `OCHIN_SAMPLED_MARKS`. `OCHIN_DEFRAG=0` in
    particular did nothing wherever the program it leaves out was in the
    cache already. They are keyed the same way.
 4. **Refusals are not cached.** A program the translator refuses is run
    through the whole retry cascade again on every start
-   (`shader_cache.rs`, `victory-pipeline/src/cache.rs:57-59`).
+   (`shader_cache.rs`, `ochin-pipeline/src/cache.rs:57-59`).
 
 ### 7.3 Ray tracing was served the wrong shaders
 
 Found while fixing the key, and worse than a stall. `victory play` sets
-`VICTORY_BVH_MISS=1` in every run: rays miss every node, because without
+`OCHIN_BVH_MISS=1` in every run: rays miss every node, because without
 the title's structure builder there are no structures to walk. The F1
-menu's RAY TRACING sets `VICTORY_BVH_BUILDER=1` beside it, and the
+menu's RAY TRACING sets `OCHIN_BVH_BUILDER=1` beside it, and the
 translator then turns the misses off (`emit/intersect.rs`, `bvh_miss`).
 The cache's key held the switch's value, which is `1` in both runs, and
 not what the translator makes of it. So:
@@ -845,12 +845,12 @@ not what the translator makes of it. So:
 The menu calls the option "SLOW, BROKEN", and `findings.md` describes
 "blown-out light and black patches, more broken than without the builder".
 That run used the script launcher, which does not set the switch, so this
-is not shown to be its cause; but for `victory.exe` it is a cause, and no
+is not shown to be its cause; but for `ochin-nvidia.exe` it is a cause, and no
 picture taken with the builder from that program can be trusted.
 
 **Fixed:** where the switch is set, the key says which of the two the
-translator does (`victory_shader::emit::bvh_miss`). A start of
-`victory.exe` therefore translates its shaders once more, as after any
+translator does (`ochin_shader::emit::bvh_miss`). A start of
+`ochin-nvidia.exe` therefore translates its shaders once more, as after any
 change to the translator. Test:
 `the_builder_beside_bvh_miss_changes_the_shader_cache_key`.
 
@@ -861,7 +861,7 @@ title to build and unit-test; all of them need a title run to accept.
 
 **Phase 0, instruments.** The read watch; the refusal lines read from one
 run; the bus bench; the bench that drives `Host::submit`. A fix for
-`victory.exe` on PCs with Application Control (signing, or a documented
+`ochin-nvidia.exe` on PCs with Application Control (signing, or a documented
 exception) so that replay works where the title is not.
 
 **Phase 1, what is nearly free.** The levels-on-demand guard (5.1). The
@@ -870,13 +870,13 @@ key (7.2, 7.3). The stale comments (section 9).
 
 **Done on the branch `audit/phase-0-1`** (nothing below changes what a run
 with the launchers' settings does, but for the shader cache's key under
-`VICTORY_BVH_MISS=1`):
+`OCHIN_BVH_MISS=1`):
 
 | What | Where | Shown by |
 |---|---|---|
 | A texture asked for without memory is reserved, not cut from the pool | `resource.rs` `host_texture_as` | A test that failed on the RTX 5080 before and passes after |
-| Ray tracing on and off have keys of their own in the shader cache | `shader_cache.rs` `build`; `victory_shader::emit::bvh_miss` | A test over five settings, each in a process of its own |
-| Six switches of the translator are in the key while set; a new one cannot be forgotten | `shader_cache.rs` | Two tests. The second found three of the six by itself, on `923e38c`: `VICTORY_HDR_CLAMP`, `VICTORY_DEFRAG`, `VICTORY_SAMPLED_MARKS` |
+| Ray tracing on and off have keys of their own in the shader cache | `shader_cache.rs` `build`; `ochin_shader::emit::bvh_miss` | A test over five settings, each in a process of its own |
+| Six switches of the translator are in the key while set; a new one cannot be forgotten | `shader_cache.rs` | Two tests. The second found three of the six by itself, on `923e38c`: `OCHIN_HDR_CLAMP`, `OCHIN_DEFRAG`, `OCHIN_SAMPLED_MARKS` |
 | The fallbacks of a present let go of the lock they hold | `host.rs` `present_planes` | By reading (below) |
 | A free lets go of what is in place there | `watch.rs` `title_memory_freed`; `inplace.rs`, `port.rs` | The crate's tests still pass; no test of its own (below) |
 | The bus bench | `host/bus.rs` | Its figures, 3.3 |
@@ -897,13 +897,13 @@ Left of these two phases, and why:
   on a sampled page (3.5, point 2). It wants its own change, read slowly,
   and a run of the title to accept it.
 - **The pipeline wait.** It is one number, and it changes what a player
-  sees. It should not move without a run: `VICTORY_PIPELINE_WAIT_MS` is
+  sees. It should not move without a run: `OCHIN_PIPELINE_WAIT_MS` is
   there to try.
 - **The freeing hook is half a fix.** The tables now forget what is in
   place when the title frees the memory. The heap itself goes when the
   last list and slot that hold it do, and until then the title's
   `VirtualFree` still fails as it did. Waiting for the flights there
-  belongs with turning `VICTORY_INPLACE` on, which nothing does yet.
+  belongs with turning `OCHIN_INPLACE` on, which nothing does yet.
 - **`scripts/play.ps1` was left as it is.** It holds the settings
   `findings.md` was measured with; a comment now says what the other
   launchers set beyond it.
@@ -912,7 +912,7 @@ Left of these two phases, and why:
 
 **Phase 2, unified memory.** U1, then U3 and U4, then U2's first two
 classes, each behind its switch and each judged by the frame line and by
-`VICTORY_UPCOPY_CHECK`. U2's third class and U6 only if Phase 0's counts
+`OCHIN_UPCOPY_CHECK`. U2's third class and U6 only if Phase 0's counts
 say they pay.
 
 **Phase 3, the submitting thread.** Summaries per list; the sweep and the
@@ -931,29 +931,29 @@ Line numbers are of `32ecacf`. "Fixed" means on the branch of section 8.
 - `resource.rs:3056`: the pool branch runs for reserved textures (5.1).
   Fixed.
 - `shader_cache.rs`: one key for ray tracing on and off under
-  `VICTORY_BVH_MISS=1`; three switches of the translator not in the key
+  `OCHIN_BVH_MISS=1`; three switches of the translator not in the key
   (7.2, 7.3). Fixed.
 - `watch.rs:2962`: a free does not release in-place heaps (3.6, U5). The
   tables' half fixed.
-- `texback.rs:7`: names `VICTORY_READ_WATCH`, which does not exist.
+- `texback.rs:7`: names `OCHIN_READ_WATCH`, which does not exist.
 - `findings.md:174`, `host.rs:2974`, `shadow.rs:968`: the relay and the
   late wait described as off; they are on. The two comments fixed.
-- `shadow.rs:1524` (`VICTORY_WIDE_BACK`), `watch.rs:517`
-  (`VICTORY_ASK_ONCE`): "off by default", on in code. Fixed.
+- `shadow.rs:1524` (`OCHIN_WIDE_BACK`), `watch.rs:517`
+  (`OCHIN_ASK_ONCE`): "off by default", on in code. Fixed.
 - `shadow.rs:118-121`, `191`: the card's "before" described as bytes and
   as "up to 2x"; it is 16 bytes of hash per 64 KiB. Fixed.
-- `findings.md:73`: `VICTORY_SHADER_OPT=127` given for the wide loads; 127
+- `findings.md:73`: `OCHIN_SHADER_OPT=127` given for the wide loads; 127
   now also drops two later passes. Unset is 447.
-- `findings.md:96`: `VICTORY_MEMORY_MAP=1` "lists it"; it is on by default
+- `findings.md:96`: `OCHIN_MEMORY_MAP=1` "lists it"; it is on by default
   in diagnostics builds and `=0` leaves it out (`copystat.rs:553`).
 - `findings.md:148`: a striped mapping lock; no such code is in `crates/`.
 - `README-fxceless.md:68-71` against `104`: levels on demand both has and
   has not run on a card.
 - `tiles.rs:24`: refers to `make_whole`; the function is `card_writes`
   (`texture.rs:1360`). Fixed.
-- `cores.rs:78-83` against `127`: `VICTORY_HELPER_PRIORITY` read both as
+- `cores.rs:78-83` against `127`: `OCHIN_HELPER_PRIORITY` read both as
   on/off and as a number from -2 to 2. Fixed: the on/off switch is
-  `VICTORY_HELPERS_RAISED`, and the number is what they are raised to.
+  `OCHIN_HELPERS_RAISED`, and the number is what they are raised to.
 - `cores.rs:36-40`: on a CPU whose cores are all of one class nothing is
   placed at all (*inferred*); there is no awareness of SMT or cache.
 
@@ -967,20 +967,20 @@ Windows 11 26300, RTX 5080 16 GB, driver 617.42, Rust 1.98.1, release.
 |---|---|---|---|
 | victory (unit) | 28 | 0 | 0 |
 | victory (`tests/census.rs`) | 0 | 2 | 0 |
-| victory-core | 16 | 0 | 0 |
-| victory-formats | 47 | 0 | 5 |
-| victory-game | 4 | 0 | 0 |
-| victory-gpu | 477 | 0 | 37 |
-| victory-hle | 192 | 0 | 3 |
-| victory-loader (unit) | not run | | |
-| victory-loader (integration) | 3 | 0 | 0 |
-| victory-pe | 36 | 0 | 0 |
-| victory-pipeline | 7 | 0 | 0 |
-| victory-shader | 336 | 0 | 6 |
+| ochin-core | 16 | 0 | 0 |
+| ochin-formats | 47 | 0 | 5 |
+| ochin-game | 4 | 0 | 0 |
+| ochin-gpu | 477 | 0 | 37 |
+| ochin-hle | 192 | 0 | 3 |
+| ochin-loader (unit) | not run | | |
+| ochin-loader (integration) | 3 | 0 | 0 |
+| ochin-pe | 36 | 0 | 0 |
+| ochin-pipeline | 7 | 0 | 0 |
+| ochin-shader | 336 | 0 | 6 |
 | xtask | not run | | |
 
 The two failures and the two programs not run are one cause: Windows
-refused to start `victory.exe` and the two test programs (error 4551, an
+refused to start `ochin-nvidia.exe` and the two test programs (error 4551, an
 Application Control policy). They are not failures of the code. The
 asset-policy test lives in `xtask` and so did not run.
 
@@ -989,7 +989,7 @@ The `replay` tests report 0 tests without the `diagnostics` feature.
 ### 10.1 The repository's own benches, on this PC
 
 Ryzen 9 9950X3D, 32 GB, RTX 5080. Each is an ignored test of
-`victory-gpu`, run once, by name, from the test program of the run above.
+`ochin-gpu`, run once, by name, from the test program of the run above.
 They are synthetic: none of them is the title.
 
 **Detiling against copying against hashing** (`gpudetile::tests::cpu_costs`):
@@ -1027,7 +1027,7 @@ large one: the per-submission overhead, not the bytes.
 The bench's 3,200 is the title's count of indirect executions in a
 gameplay frame (`indirect/bench.rs`). Clamped one at a time they would be
 13 ms of the card; batches (on by default) and windows
-(`VICTORY_INDIRECT_WINDOW=1`, set by the launchers) are what keep that
+(`OCHIN_INDIRECT_WINDOW=1`, set by the launchers) are what keep that
 from being paid. The last two rows are the bus again, in small: the same
 work is 18 % shorter with its arguments in the card's memory.
 
@@ -1059,7 +1059,7 @@ installed here.
 
 ### 10.2 The bus (`host::bus`, added on the branch)
 
-`cargo test -p victory-gpu --release --lib host::bus -- --ignored
+`cargo test -p ochin-gpu --release --lib host::bus -- --ignored
 --nocapture`. Each of 4,194,304 threads reads, or stores, 64 bytes of its
 own of a 256 MiB buffer, four times over, between two timestamps of the
 card; the median of seven runs; two runs of the whole agreed within 1 %.
@@ -1079,11 +1079,11 @@ the memory, may be what takes the time. The CPU's figures are one copy of
 
 ### 10.3 After the changes, still on `32ecacf`
 
-After the changes of section 8, the whole workspace again: victory-gpu 481
+After the changes of section 8, the whole workspace again: ochin-gpu 481
 passed, 0 failed, 38 ignored (four tests and one measurement more than
 before); every other crate as in the table above, and this time Windows
-let `victory.exe` and `victory-loader`'s tests start, so `tests/census.rs`
-passed 2 of 2 and `victory-loader` 46 of 46.
+let `ochin-nvidia.exe` and `ochin-loader`'s tests start, so `tests/census.rs`
+passed 2 of 2 and `ochin-loader` 46 of 46.
 
 Then, with Smart App Control turned off on this PC by its owner, the three
 steps of CI as CI runs them (`.github/workflows/ci.yml`):
@@ -1096,19 +1096,19 @@ steps of CI as CI runs them (`.github/workflows/ci.yml`):
 
 That one is not of the branch: `cargo xtask policy` names
 `bindings.ini: file type not on the allowlist`, a file of the repository's
-root that `apps/victory/src/play.rs` includes. It fails on `32ecacf` the
+root that `apps/ochin-nvidia/src/play.rs` includes. It fails on `32ecacf` the
 same way. An exception in `xtask/src/policy.rs` is the project owner's to
 enter (`docs/asset-policy.md`), so the branch leaves it.
 
 `cargo clippy --workspace --all-targets --locked -- -D warnings`, the first
 step of CI, did not pass on `32ecacf` itself with the pinned toolchain:
-`shadow.rs:1742` (`manual_is_multiple_of`), `victory-shader`
-`emit/mod.rs:2854` (`let_and_return`), `victory-hle` `gameinput.rs:1448`,
+`shadow.rs:1742` (`manual_is_multiple_of`), `ochin-shader`
+`emit/mod.rs:2854` (`let_and_return`), `ochin-hle` `gameinput.rs:1448`,
 and with all features `descriptor.rs:1234`. The branch puts the four
 right, each as the lint asks and with no change of what the code does.
 
-Not run: anything through `victory.exe` (blocked, as above), and a second
-build of the tests alone (`cargo test -p victory-gpu --lib` makes another
+Not run: anything through `ochin-nvidia.exe` (blocked, as above), and a second
+build of the tests alone (`cargo test -p ochin-gpu --lib` makes another
 program, which Windows also refused).
 
 ### 10.4 On `923e38c`, where the branch now stands
@@ -1118,19 +1118,19 @@ program, which Windows also refused).
 | Crate | Passed | Failed | Ignored |
 |---|---|---|---|
 | victory | 29 and 2 | 0 | 0 |
-| victory-core | 16 | 0 | 0 |
-| victory-formats | 57 | 0 | 5 |
-| victory-game | 4 | 0 | 0 |
-| victory-gpu | 554 | 0 | 44 |
-| victory-hle | 200 | 0 | 3 |
-| victory-loader | 46 and 3 | 0 | 0 |
-| victory-pe | 36 | 0 | 0 |
-| victory-pipeline | 7 | 0 | 0 |
-| victory-shader | 348 | 0 | 8 |
+| ochin-core | 16 | 0 | 0 |
+| ochin-formats | 57 | 0 | 5 |
+| ochin-game | 4 | 0 | 0 |
+| ochin-gpu | 554 | 0 | 44 |
+| ochin-hle | 200 | 0 | 3 |
+| ochin-loader | 46 and 3 | 0 | 0 |
+| ochin-pe | 36 | 0 | 0 |
+| ochin-pipeline | 7 | 0 | 0 |
+| ochin-shader | 348 | 0 | 8 |
 | xtask | 6 | 1 | 0 |
 
 The one failure is `repository_passes_policy`, and not of the branch:
-`crates/victory-shader/src/emit/lower.rs: 667523 bytes exceeds the
+`crates/ochin-shader/src/emit/lower.rs: 667523 bytes exceeds the
 655360-byte limit`, as on `923e38c` itself.
 
 **Where a small submission's refreshes go** (`frame_of_refreshes` again,
@@ -1138,7 +1138,7 @@ on `923e38c`, with a timer round each phase of its `submission` for the
 run and then taken out): the 29 small submissions of the frame take
 10.5 to 10.9 ms together, 0.37 ms each. Of that, 117 us is the one asking
 of the write watch and 253 us the three flushes of refreshes; adding the
-ranges is 3 us. Keeping the helpers awake (`VICTORY_PASSES_HOT=1`) changes
+ranges is 3 us. Keeping the helpers awake (`OCHIN_PASSES_HOT=1`) changes
 neither figure, and one thread in place of the pool makes the flushes
 278 us: this is work in a row, not threads waking. So the per-submission
 cost that section 4 calls the wall is, in this model of a frame, a third
@@ -1148,7 +1148,7 @@ ranges asked again by each (4.3, item 5), is what would move it.
 
 `cargo clippy --workspace --all-targets --locked -- -D warnings` does not
 pass on `923e38c`, and so not on the branch: two findings in
-`victory-shader` `emit/lower.rs` and some dozen in `victory-gpu`, all of
+`ochin-shader` `emit/lower.rs` and some dozen in `ochin-gpu`, all of
 the commits since `32ecacf`, none in a line the branch writes. The branch
 puts right the four that `32ecacf` had, and the three of `host.rs` that
 were the lock above. The others are left to whoever merged them: dead
@@ -1173,6 +1173,6 @@ Upstream, [Marvisak/VIctory](https://github.com/Marvisak/VIctory):
 [3703](https://github.com/Marvisak/VIctory/issues/3703) the five-track plan and its replies.
 
 Forks: [fever308/victory-corgi](https://github.com/fever308/victory-corgi)
-(`VICTORY_LAZY_BACK`, `VICTORY_REBAR`),
+(`OCHIN_LAZY_BACK`, `OCHIN_REBAR`),
 [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (this
 tree's base; 0.2.0-pre.5 of 2026-11-28 is newer than what is merged here).

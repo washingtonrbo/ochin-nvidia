@@ -1,8 +1,8 @@
 # Deterministic DLSS SR check
 
 `victory upscaler-check --validate --output 1920x1080` runs an original
-synthetic fixture without title files. Set `VICTORY_STREAMLINE_DIR` to an
-official, signed NVIDIA Streamline runtime and `VICTORY_DLSS_MODE` to `dlaa`,
+synthetic fixture without title files. Set `OCHIN_STREAMLINE_DIR` to an
+official, signed NVIDIA Streamline runtime and `OCHIN_DLSS_MODE` to `dlaa`,
 `quality`, `balanced`, `performance` or `ultraperformance`.
 
 Unlike the original `--device` smoke check, validation initializes all inputs
@@ -44,7 +44,7 @@ check now also calls `slShutdown`, without creating a device just to shut down.
 Use a fresh process per invocation: the underlying host/SDK globals do not
 support same-process reinitialization.
 
-For a negative control, set `VICTORY_CHECK_SKIP_EVALUATE=1` and run `--validate`.
+For a negative control, set `OCHIN_CHECK_SKIP_EVALUATE=1` and run `--validate`.
 The command still initializes the fixture but skips evaluation; the untouched
 NaN output must fail. Unset it for actual validation. CPU tests also reject flat
 output, poisoned output, wrong channel values and incomplete readbacks.
@@ -76,7 +76,7 @@ RTX 5090 (driver 621.24), Ryzen 9 9950X3D, Streamline 2.14.16 / NGX 310.9.16
   was about 9.9–10.0 seconds; first evaluation/model startup is reported separately
   and excluded from those p50s. This change amortizes setup within the probe; it
   does not claim to accelerate NVIDIA's initialization or application rendering.
-- `cargo test -p victory-gpu --lib --locked streamline:: -- --test-threads=1`:
+- `cargo test -p ochin-gpu --lib --locked streamline:: -- --test-threads=1`:
   15 passed, including two new checker tests. Scoped all-targets Clippy exited 0
   with existing warnings, none in the new probe modules. Asset policy passed.
 

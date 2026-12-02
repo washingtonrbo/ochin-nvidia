@@ -19,14 +19,14 @@ The frame rates are of frames the title renders (presents): the frame line's
 fps and the frame log's lengths count the title's own presents, so frames
 made by DLSS frame generation are not in them (the summary says how many it
 showed, and -FrameGen off, the default, keeps it off). The frame log
-(`victory_gpu::framelog: frame times`) is a line every 5 s with every frame's
+(`ochin_gpu::framelog: frame times`) is a line every 5 s with every frame's
 length in tenths of a millisecond, written by diagnostics builds only.
 
 The title is started as `victory play <exe> --dlss .. --set ..`: the
 launcher's settings (ray tracing, the pipeline book, ...) with the options
-below on top. `play` clears every other VICTORY_* variable, so the run's own
+below on top. `play` clears every other OCHIN_* variable, so the run's own
 (keys file, capture folder) go through --set. The F1 menu's saved choices
-(%LOCALAPPDATA%\victory\victory-settings.txt) would override --dlss, the
+(%LOCALAPPDATA%\victory\ochin-settings.txt) would override --dlss, the
 frame generation options and the resolution: the script stops when they
 differ from what it was asked for (-AllowMenuFile runs anyway); other saved
 switches are listed in the summary's notes. What `play` finally used (its log
@@ -47,17 +47,17 @@ profile), and its data folder then holds a save to start later runs from
 (-Seed <run folder>\data).
 
 Needs the diagnostics build (scripted keys, frame capture):
-    cargo build --profile diag -p victory --features diagnostics
+    cargo build --profile diag -p ochin-nvidia --features diagnostics
 or pass -Build.
 
 .EXAMPLE
 .\scripts\bench.ps1 -Label baseline
-.\scripts\bench.ps1 -Label no-opt -Switches @{ VICTORY_SHADER_OPT = '0' }
+.\scripts\bench.ps1 -Label no-opt -Switches @{ OCHIN_SHADER_OPT = '0' }
 .\scripts\bench.ps1 -Compare <run folder>,<run folder>
 
 .EXAMPLE
 # The same walk in every run, from the world's first frame: 5 s ahead, turn
-# right for 2 s, 6 s ahead (VICTORY_KEYS_FROM=world).
+# right for 2 s, 6 s ahead (OCHIN_KEYS_FROM=world).
 .\scripts\bench.ps1 -Label walk -Route '5-10:W,10-12:L,12-18:W'
 
 .EXAMPLE
@@ -78,13 +78,13 @@ or pass -Build.
 param(
     # A name for the run folder and the summary.
     [string]$Label = 'run',
-    # Switches for this run: @{ VICTORY_RELAY = '0' }, or 'VICTORY_RELAY=0'
+    # Switches for this run: @{ OCHIN_RELAY = '0' }, or 'OCHIN_RELAY=0'
     # (several as a list), which also passes through `powershell -File`.
     # A comma after a value, with no '=' in what follows, is part of the value ('A=1,2,3');
     # ';' always separates.
     # They go to `victory play --set`, after the options below (they win).
     [object]$Switches = @{},
-    # The title's own ray tracing (VICTORY_BVH_BUILDER=1/0); default: as
+    # The title's own ray tracing (OCHIN_BVH_BUILDER=1/0); default: as
     # `play` has it (on).
     [ValidateSet('default', 'on', 'off')][string]$RayTracing = 'default',
     # DLSS in place of the title's upscaling (`play --dlss`); off or quality
@@ -94,7 +94,7 @@ param(
     # ready (made ready, off: `play`'s own start), or 2 to 6 (frames shown for
     # each one rendered; the fps reported stay the rendered ones).
     [ValidateSet('off', 'ready', '2', '3', '4', '5', '6')][string]$FrameGen = 'off',
-    # VICTORY_PIPELINE_BOOK: write down the pipelines the title makes (for
+    # OCHIN_PIPELINE_BOOK: write down the pipelines the title makes (for
     # `victory warm`).
     [ValidateSet('on', 'off')][string]$PipelineBook = 'on',
     # Run although the F1 menu's saved choices differ from these options.
@@ -109,7 +109,7 @@ param(
     [switch]$SkipCutscenes,
     # A route walked in the world: a file of lines `<seconds>:<key>` or
     # `<from>-<to>:<key>` (`#` starts a comment), or such entries separated by
-    # commas. It goes to VICTORY_KEYS with VICTORY_KEYS_FROM=world, so the
+    # commas. It goes to OCHIN_KEYS with OCHIN_KEYS_FROM=world, so the
     # seconds count from the world's first frame (builds without that switch
     # count them from when input starts). Keys: W/A/S/D move, I/J/K/L turn the
     # camera, Enter is A. Its text's hash is in the summary.
@@ -137,7 +137,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$victory = Join-Path $root 'target\diag\victory.exe'
+$victory = Join-Path $root 'target\diag\ochin-nvidia.exe'
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 if ($Switches -isnot [hashtable]) {
     $table = @{}
@@ -168,19 +168,19 @@ $metrics = @(
     @{ key = 'making'; head = 'being made' }
 )
 $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropped', 'making'
-# The 5-second frame line (victory_gpu::host, Meter::frame; its numbers are those of the last
+# The 5-second frame line (ochin_gpu::host, Meter::frame; its numbers are those of the last
 # second's frames, and its text goes on after "being made)").
-$lineRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
+$lineRe = [regex]('^(?<ts>\S+Z)\s+INFO ochin_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
     '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
     'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
-$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
+$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO ochin_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
 # DLSS and frame generation, once a second (streamline.rs `line`): to check the run had what was asked.
-$dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
-$fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
+$dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO ochin_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
+$fgRe = [regex]('^(?<ts>\S+Z)\s+INFO ochin_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
     '(?<off>\d+) off, (?<shown>\d+) frames shown by it')
 # Frame lines are grouped by draws: scenes of different weight differ more
 # than switches do, so runs are compared band by band.
@@ -510,16 +510,16 @@ if ($From) {
 if ($Build) {
     Push-Location $root
     try {
-        cargo build --profile diag -p victory --features diagnostics
+        cargo build --profile diag -p ochin-nvidia --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     } finally { Pop-Location }
 }
 if (-not (Test-Path $victory)) {
-    throw "no diagnostics build at $victory (cargo build --profile diag -p victory --features diagnostics, or -Build)"
+    throw "no diagnostics build at $victory (cargo build --profile diag -p ochin-nvidia --features diagnostics, or -Build)"
 }
 
-# The configuration as `victory config` resolves it (victory.toml and the
-# VICTORY_*_DIR variables).
+# The configuration as `victory config` resolves it (ochin-nvidia.toml and the
+# OCHIN_*_DIR variables).
 Push-Location $root
 try { $config = & $victory config } finally { Pop-Location }
 # A configured folder inside the repository (docs/asset-policy.md): stop.
@@ -535,7 +535,7 @@ $gameDir = Get-ConfigPath 'game_dir'
 $cacheDir = Get-ConfigPath 'cache_dir'
 $dataDir = Get-ConfigPath 'data_dir'
 if (-not $Exe) {
-    if (-not $gameDir -or $gameDir -eq '(not set)') { throw 'no game_dir configured (victory.toml or VICTORY_GAME_DIR), and no -Exe' }
+    if (-not $gameDir -or $gameDir -eq '(not set)') { throw 'no game_dir configured (ochin-nvidia.toml or OCHIN_GAME_DIR), and no -Exe' }
     $exes = @(Get-ChildItem -LiteralPath $gameDir -Filter '*.exe' -File)
     if ($exes.Count -ne 1) { throw "game_dir holds $($exes.Count) executables; name one with -Exe" }
     $Exe = $exes[0].FullName
@@ -571,17 +571,17 @@ if ($FirstBoot) {
 }
 
 # What `victory play` is asked: the options, then -Switches (a later --set wins). `play` clears the other
-# VICTORY_* variables, so the run's own go here (VICTORY_DATA_DIR is one it keeps: set below).
+# OCHIN_* variables, so the run's own go here (OCHIN_DATA_DIR is one it keeps: set below).
 $playSet = [ordered]@{
-    VICTORY_KEYS_FILE     = $keys
-    VICTORY_CAPTURE       = $frames
-    VICTORY_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
+    OCHIN_KEYS_FILE     = $keys
+    OCHIN_CAPTURE       = $frames
+    OCHIN_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
 }
-if ($RayTracing -ne 'default') { $playSet['VICTORY_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
+if ($RayTracing -ne 'default') { $playSet['OCHIN_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
 if ($FrameGen -eq 'off') {
     # (Over what the F1 menu's file may hold; the file itself is checked below.)
-    $playSet['VICTORY_FRAMEGEN'] = '0'
-    $playSet['VICTORY_FRAMEGEN_X'] = '0'
+    $playSet['OCHIN_FRAMEGEN'] = '0'
+    $playSet['OCHIN_FRAMEGEN_X'] = '0'
 }
 $routeHash = $null
 if ($Route) {
@@ -591,10 +591,10 @@ if ($Route) {
     foreach ($e in $entries) {
         if ($e -notmatch '^\d+(\.\d+)?(-\d+(\.\d+)?)?:\w+$') { throw "-Route: '$e' is not <seconds>:<key> or <from>-<to>:<key>" }
     }
-    $playSet['VICTORY_KEYS'] = $entries -join ','
-    $playSet['VICTORY_KEYS_FROM'] = 'world'
+    $playSet['OCHIN_KEYS'] = $entries -join ','
+    $playSet['OCHIN_KEYS_FROM'] = 'world'
     $sha = [Security.Cryptography.SHA256]::Create()
-    $routeHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($playSet['VICTORY_KEYS'])) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
+    $routeHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($playSet['OCHIN_KEYS'])) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
 }
 foreach ($k in $Switches.Keys) { $playSet[$k] = [string]$Switches[$k] }
 $playArgs = @('play', "`"$Exe`"", '--dlss', $Dlss)
@@ -611,32 +611,32 @@ $config = [ordered]@{
 
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
+$menuFile = Join-Path $env:LOCALAPPDATA 'victory\ochin-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
         $n, $v = $l -split '=', 2
-        if ($null -ne $v -and $n.Trim() -cmatch '^VICTORY_[A-Z0-9_]+$') { $saved[$n.Trim()] = $v.Trim() }
+        if ($null -ne $v -and $n.Trim() -cmatch '^OCHIN_[A-Z0-9_]+$') { $saved[$n.Trim()] = $v.Trim() }
     }
     $wantFg = if ($FrameGen -match '^[2-6]$') { $FrameGen } else { '0' }
     $clash = New-Object System.Collections.Generic.List[string]
     $expect = @{
-        VICTORY_MENU_CONSOLE = 'series-x'; VICTORY_MENU_RES = '1440'; VICTORY_MENU_DLSS = $Dlss; VICTORY_MENU_FPS = '1000'
+        OCHIN_MENU_CONSOLE = 'series-x'; OCHIN_MENU_RES = '1440'; OCHIN_MENU_DLSS = $Dlss; OCHIN_MENU_FPS = '1000'
     }
     foreach ($k in $expect.Keys) {
         if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add("$k=$($saved[$k]) (the run wants $($expect[$k]))") }
     }
-    if ($saved.ContainsKey('VICTORY_MENU_FRAMEGEN')) {
-        $fg = $saved['VICTORY_MENU_FRAMEGEN']
+    if ($saved.ContainsKey('OCHIN_MENU_FRAMEGEN')) {
+        $fg = $saved['OCHIN_MENU_FRAMEGEN']
         if ($fg -eq '1') { $fg = '2' }
-        if ($fg -ne $wantFg) { $clash.Add("VICTORY_MENU_FRAMEGEN=$($saved['VICTORY_MENU_FRAMEGEN']) (the run wants $wantFg)") }
+        if ($fg -ne $wantFg) { $clash.Add("OCHIN_MENU_FRAMEGEN=$($saved['OCHIN_MENU_FRAMEGEN']) (the run wants $wantFg)") }
     }
     if ($clash.Count -and -not $AllowMenuFile) {
         throw ("the F1 menu's saved choices in $menuFile would override the options: " + ($clash -join '; ') +
             '. Put them back in the menu, or pass -AllowMenuFile (the summary then records what play used).')
     }
     foreach ($c in $clash) { $menuNotes.Add("the F1 menu's file overrides the options: $c") }
-    foreach ($k in $saved.Keys | Where-Object { $_ -notlike 'VICTORY_MENU_*' } | Sort-Object) {
+    foreach ($k in $saved.Keys | Where-Object { $_ -notlike 'OCHIN_MENU_*' } | Sort-Object) {
         $menuNotes.Add("the F1 menu's file sets $k=$($saved[$k]) (overridden by the run's own --set where it has one)")
     }
 }
@@ -644,7 +644,7 @@ if (Test-Path -LiteralPath $menuFile) {
 # does (streamline_dir in play.rs), so an unattended run stops with a message instead.
 if ($Dlss -ne 'off') {
     $sl = @()
-    if ($env:VICTORY_STREAMLINE_DIR) { $sl += $env:VICTORY_STREAMLINE_DIR }
+    if ($env:OCHIN_STREAMLINE_DIR) { $sl += $env:OCHIN_STREAMLINE_DIR }
     $here = Split-Path -Parent $victory
     $sl += (Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
     if (-not ($sl | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') })) {
@@ -656,7 +656,7 @@ function Send-Keys([string[]]$names) {
     # Appended through a shared stream, not Add-Content: Windows PowerShell's
     # Add-Content also opens the file to read it and fails ("stream was not
     # readable") when that lands on one of the title's reads of the file
-    # (VICTORY_KEYS_FILE, every 50 ms). A clash left is retried.
+    # (OCHIN_KEYS_FILE, every 50 ms). A clash left is retried.
     $bytes = [Text.Encoding]::ASCII.GetBytes((($names | ForEach-Object { "$_`r`n" }) -join ''))
     for ($try = 1; ; $try++) {
         try {
@@ -778,12 +778,12 @@ function Get-Frame([double]$timeout = 5) {
     return $null
 }
 
-# The variables the run sets (VICTORY_* and the switches), set inside the
+# The variables the run sets (OCHIN_* and the switches), set inside the
 # try below so its finally always puts the old values back.
 $saved = @{}
 $set = @{
     # (One of the variables `play` keeps; the others go through --set.)
-    VICTORY_DATA_DIR  = $runData
+    OCHIN_DATA_DIR  = $runData
     # A plain log, whatever started the script (the lines are matched).
     NO_COLOR          = '1'
 }
@@ -942,7 +942,7 @@ try {
         foreach ($token in ($header -split '\s+')) {
             $kv = $token -split '=', 2
             # (Names of folders and files are left out: user and machine names.)
-            if ($kv.Count -eq 2 -and $kv[0] -cmatch '^VICTORY_[A-Z0-9_]+$' -and $kv[1] -notmatch '[\\/:]' -and
+            if ($kv.Count -eq 2 -and $kv[0] -cmatch '^OCHIN_[A-Z0-9_]+$' -and $kv[1] -notmatch '[\\/:]' -and
                 $kv[0] -notmatch '_(DIR|FILE|PLAY|ARGS)$') { $effective[$kv[0]] = $kv[1] }
         }
     }
@@ -950,9 +950,9 @@ try {
 if ($effective.Count -eq 0) {
     $menuNotes.Add("play's switches could not be read from its log header")
 } else {
-    $bvh = $effective['VICTORY_BVH_BUILDER']
-    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's VICTORY_BVH_BUILDER is '$bvh'") }
-    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's VICTORY_BVH_BUILDER is 1") }
+    $bvh = $effective['OCHIN_BVH_BUILDER']
+    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's OCHIN_BVH_BUILDER is '$bvh'") }
+    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's OCHIN_BVH_BUILDER is 1") }
 }
 $cards = @(Get-CimInstance Win32_VideoController)
 # `-dirty`: the build may hold changes that are not in the commit. No git (or

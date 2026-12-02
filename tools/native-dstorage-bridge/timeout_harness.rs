@@ -1,5 +1,5 @@
 use std::{fs::File, io::Write, os::windows::fs::FileExt, time::Instant};
-#[path = "../../crates/victory-hle/src/modules/dstorage/native_dstorage.rs"]
+#[path = "../../crates/ochin-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 fn main() {
     let path=std::env::temp_dir().join(format!("victory-ds-fault-{}",std::process::id()));

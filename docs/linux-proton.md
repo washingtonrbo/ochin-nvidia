@@ -21,14 +21,14 @@ The pinned toolchain targets MSVC. With `clang`, `lld` and
 
 ```sh
 cargo install --locked cargo-xwin
-cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc
+cargo xwin build --release --locked -p ochin-nvidia --target x86_64-pc-windows-msvc
 ```
 
 `cargo-xwin` downloads Microsoft's C runtime and Windows SDK, which come under
 Microsoft's licence terms.
 
 The program is then at
-`target/x86_64-pc-windows-msvc/release/victory.exe`.
+`target/x86_64-pc-windows-msvc/release/ochin-nvidia.exe`.
 
 ## Running
 
@@ -38,7 +38,7 @@ Use your own dump. Change the three paths to yours:
 env GAMEID=umu-default \
     WINEPREFIX="$HOME/Games/victory-prefix" \
     PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
-    umu-run /path/to/victory.exe \
+    umu-run /path/to/ochin-nvidia.exe \
     play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
 ```
 
@@ -81,7 +81,7 @@ In each run, one translated compute shader had no `host pipeline` line after it
 in the layer's log, so it is the likely trigger (the driver does not name it):
 
 1. first run: `4e296b1885c37b29`;
-2. second run, with that one added to `VICTORY_LEAVE_OUT`: `8bb272e763f76148`.
+2. second run, with that one added to `OCHIN_LEAVE_OUT`: `8bb272e763f76148`.
 
 Switching to Proton Experimental avoided this without leaving either shader
 out. The two setups differ in more than the vkd3d-proton version, so which
@@ -95,7 +95,7 @@ If you have to stay on the other Proton, a shader can be skipped, at the cost
 of whatever it draws or computes. Keep the two the launcher already leaves out:
 
 ```sh
---set VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
+--set OCHIN_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
 ```
 
 This got past the first shader only to stop at the second.
@@ -113,7 +113,7 @@ This got past the first shader only to stop at the second.
 - Code that reads Linux's books from inside Wine: `Z:\proc\self` is the
   wineserver's, not the reading process's (a file opened through drive Z: is
   looked up by it). A process's own entry is `/proc/<its Linux pid>`.
-- The sampling profiler (`VICTORY_PROFILE`) stopped the title within minutes
+- The sampling profiler (`OCHIN_PROFILE`) stopped the title within minutes
   under Wine: it suspends the title's threads to read their stacks. `perf
   record -p <pid>` samples from the kernel and pauses nothing.
 
@@ -141,10 +141,10 @@ a minute sooner (RTX 3080 Ti, driver 620.73.04).
 
 ## The picture is soft unless the window is borderless
 
-Without `VICTORY_FULLSCREEN=1` the title's window is fitted to the work area
+Without `OCHIN_FULLSCREEN=1` the title's window is fitted to the work area
 (the screen less the taskbar: 2488x1400 for a 2560x1440 picture on a 1440p
 screen) and the swap chain is stretched into it, so every frame is resampled.
-`VICTORY_FULLSCREEN=1` makes it borderless at the screen's size and the
+`OCHIN_FULLSCREEN=1` makes it borderless at the screen's size and the
 picture is shown pixel for pixel.
 
 ## Wine's own HLSL compiler
@@ -163,7 +163,7 @@ these shaders.
 `Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, which
 a Proton prefix does not have. `scripts/get-nvidia-dlss.sh` does the same on
 Linux (curl and python3): it fetches NVIDIA's Streamline release from NVIDIA's
-GitHub and puts the eight files and NVIDIA's licences where `victory.exe`
+GitHub and puts the eight files and NVIDIA's licences where `ochin-nvidia.exe`
 looks, `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` in the prefix.
 With the files there the launcher does not try to download them.
 
@@ -192,8 +192,8 @@ on stand-in textures and needs no game files:
   updater), though no downloaded plugins are loaded.
 
 Run under `umu-run`, the check's own lines did not reach the terminal;
-`umu-run cmd /c "C:\victory.exe upscaler-check --device > C:\check.txt 2>&1"`
-writes them to a file. `VICTORY_STREAMLINE_DIR` takes the Windows path, for
+`umu-run cmd /c "C:\ochin-nvidia.exe upscaler-check --device > C:\check.txt 2>&1"`
+writes them to a file. `OCHIN_STREAMLINE_DIR` takes the Windows path, for
 example `C:\users\steamuser\AppData\Local\victory\nvidia-sdk\Streamline\bin\x64`.
 
 ### MFG Unlocker on an RTX 30 card
@@ -201,7 +201,7 @@ example `C:\users\steamuser\AppData\Local\victory\nvidia-sdk\Streamline\bin\x64`
 `scripts/get-mfg-unlocker.sh` fetches [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
 v1.7.2 into the prefix's `%LOCALAPPDATA%\victory\mfg-unlocker`, checked against
 the same SHA-256 values as `get-mfg-unlocker.ps1`. `upscaler-check` does not
-load the mod as `play` does, so for the check it was put beside `victory.exe`
+load the mod as `play` does, so for the check it was put beside `ochin-nvidia.exe`
 as `winmm.dll` with `WINEDLLOVERRIDES='winmm=n,b'` (same setup as above,
 2026-11-28):
 
@@ -238,7 +238,7 @@ measured headless. What helped, what did not, and what is still open.
 
 With the vkd3d-proton of Proton Experimental (3.2.0), seven compute shaders
 never became pipelines. stderr had
-`thread 'victory-pipelines-N' has overflowed its stack` (in dxil-spirv), the
+`thread 'ochin-pipelines-N' has overflowed its stack` (in dxil-spirv), the
 thread then sat without using the CPU, and the layer's log stayed at
 `(7 being made)`. In the game, people had no heads, many surfaces no texture,
 and the light was wrong. The shaders:
@@ -248,7 +248,7 @@ and the light was wrong. The shaders:
 
 A 64 MB thread stack did not help. vkd3d-proton master (`71cae091b`, the
 `d3d12.dll` and `d3d12core.dll` of its CI build) made all of them, about 1930
-pipelines, and the picture was right. The two files go beside `victory.exe`:
+pipelines, and the picture was right. The two files go beside `ochin-nvidia.exe`:
 with Proton's `d3d12=n` override, the program's own folder is searched first.
 
 ### GPU hangs: Xid 13, Xid 109, then the game's watchdog
@@ -295,7 +295,7 @@ BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
 30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
 
-Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
+Before that was known, `OCHIN_VRAM_BUDGET_MB=12000` made runs last
 longer. NVIDIA's Linux driver does not move memory out to system RAM the
 way Windows does, so a budget above what is free on the card is worse here
 than on Windows. With the extension off, 19000 on the 24 GB card held.
@@ -311,21 +311,21 @@ ENABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_ENABLE=VK_LAYER_FROG_gamescope_wsi_x86_6
 
 ### Things not to change
 
-- `VICTORY_SCREEN_WAIT_MS=0`: full-screen passes then go out without their
+- `OCHIN_SCREEN_WAIT_MS=0`: full-screen passes then go out without their
   pipelines; the picture was dark brown and the light gone.
-- `VICTORY_FAULT_UNLOCKED=1` with `VICTORY_GUARD_HOT=50`: tried because
+- `OCHIN_FAULT_UNLOCKED=1` with `OCHIN_GUARD_HOT=50`: tried because
   slow frames are mostly the write watch and the guards (below); in play the
   title died twice within a minute, writing to a guarded page.
-- The textures switches of #168 (`VICTORY_TEXTURE_CATCHUP` and the three
+- The textures switches of #168 (`OCHIN_TEXTURE_CATCHUP` and the three
   `*_MS`): a crash after one minute in the run they were tried in.
 
 ### Restart after warm-up
 
 After the first start of a new build the layer restarts the game once. The
-restart is a PowerShell command (`Start-Sleep 3; & victory.exe play ...`); here
+restart is a PowerShell command (`Start-Sleep 3; & ochin-nvidia.exe play ...`); here
 it never started the game again (Wine's `powershell.exe` is likely the reason,
 not checked), so to the player the game just ended. `--set
-VICTORY_WARMUP_RESTART=0` starts it without the restart; the frame rate after
+OCHIN_WARMUP_RESTART=0` starts it without the restart; the frame rate after
 that was the same as after one.
 
 ### Frame rate
@@ -339,7 +339,7 @@ the submitting thread asking the write watch and the guards what the title
 wrote (`GetWriteWatch`, `VirtualQuery`, `VirtualProtect` and faults all go
 through Wine's emulation and one lock). In one of four runs from the same save
 this did not recover and fell to 0.2 fps for minutes, which looks like a hang.
-`VICTORY_CARD_AWAKE=0` and `VICTORY_WIDE_THREADS=4` were on in a session that
+`OCHIN_CARD_AWAKE=0` and `OCHIN_WIDE_THREADS=4` were on in a session that
 did not do that; one session, so not shown to help.
 
 Also: #207's placeholder fix took the frame rate from 18.6 to 20.5 here;
@@ -350,16 +350,16 @@ the PlayStation prompts of #937 built and applied under Wine (2.5 s).
 ## Wine on a 16 GiB RTX 4060 Laptop host
 
 The Wine changes keep physical-page file backing opt-in. With a recent Wine,
-enable it with `VICTORY_FILE_BACKED_PAGES=1`. This uses the configured cache
+enable it with `OCHIN_FILE_BACKED_PAGES=1`. This uses the configured cache
 directory's `physical-pages` child. To choose another location, set
-`[paths].physical_pages_dir` in `victory.toml` to an absolute directory outside
+`[paths].physical_pages_dir` in `ochin-nvidia.toml` to an absolute directory outside
 the checkout. Choose a real disk filesystem, not tmpfs; leave enough disk
 headroom for several GiB of touched pages. A file creation or section-mapping
 failure is reported as an allocation failure, not silently retried in RAM.
 Windows and ordinary Wine pagefile backing remain unchanged when disabled.
 
 File-backed sections are never eligible for native GPU import. Their views
-use host copies, including when `VICTORY_PORT_CONSTANTS` is enabled. Successful
+use host copies, including when `OCHIN_PORT_CONSTANTS` is enabled. Successful
 native heap creation alone is not a coherence guarantee on Wine/NVIDIA.
 The last page token, alias or retained DirectStorage window owns the backing
 file; ordinary final release removes it. Killing the whole Wine process tree
@@ -389,9 +389,9 @@ Focused checks on Wine 11 / NVIDIA 590.48.1 / RTX 4060 Laptop:
   writes; it does not exercise title shader dispatches or automatic reclaim.
 - The file-import gate rejects ineligible and stale section generations.
 
-To run the opt-in hardware file-copy regression, set `VICTORY_TEST_PAGE_DIR`
+To run the opt-in hardware file-copy regression, set `OCHIN_TEST_PAGE_DIR`
 to a writable disk directory visible to the Windows test process, then run
-`cargo test -p victory-gpu --lib file_backed_aliases_preserve_gpu_copies_and_later_cpu_writes -- --ignored --nocapture --test-threads=1`.
+`cargo test -p ochin-gpu --lib file_backed_aliases_preserve_gpu_copies_and_later_cpu_writes -- --ignored --nocapture --test-threads=1`.
 The test requires a real D3D12 device rather than silently skipping it.
 These focused results alone do not establish completed world loading,
 correct lighting, controllable gameplay, or sustained frame rate.

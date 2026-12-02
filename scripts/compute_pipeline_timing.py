@@ -24,10 +24,10 @@ def compute_hash(value):
 
 def timing(lines, shader):
     bind_message = re.compile(
-        r"\bvictory_gpu::pipeline: first bind\s.*?\bstage=\"compute\"\s.*?\bhash="
+        r"\bochin_gpu::pipeline: first bind\s.*?\bstage=\"compute\"\s.*?\bhash="
         + shader + r"(?=\s|$)"
     )
-    host_message = "victory_gpu::pipeline::host: host pipeline shaders=[compute " + shader + "]"
+    host_message = "ochin_gpu::pipeline::host: host pipeline shaders=[compute " + shader + "]"
     binds = creates = 0
     bound_at = made_at = None
     for line in lines:

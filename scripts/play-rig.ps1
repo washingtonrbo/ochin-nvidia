@@ -1,6 +1,6 @@
 # Starts the title on VIctory-NVIDIA with settings worked out for THIS PC: the processor's fast and slow cores,
 # the card and its memory, how much memory Windows can still commit, the disk, the monitor. A wrapper around
-# `victory.exe play`; the layer and the title's files are not changed.
+# `ochin-nvidia.exe play`; the layer and the title's files are not changed.
 #
 #   .\Play-MyRig.cmd                                   double click: checks this PC, then plays
 #   .\scripts\play-rig.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'   (remembered after the first time)
@@ -8,15 +8,15 @@
 #   .\scripts\play-rig.ps1 -Summary                    what the newest run's log says (fps, stalls, memory, crash)
 #   .\scripts\play-rig.ps1 -Cores pcores               also keep the title's threads on the fast cores (try A/B)
 #   .\scripts\play-rig.ps1 -NoFrameGen -Dlss dlaa      override what it picked
-#   .\scripts\play-rig.ps1 -Set VICTORY_X=1            add or override any switch (as often as needed)
+#   .\scripts\play-rig.ps1 -Set OCHIN_X=1            add or override any switch (as often as needed)
 #
 # What it does, in order (docs/rig-launcher.md has the why of each):
 #   1. Looks at the PC: CPU fast/slow cores, GPU, VRAM, driver, RAM, commit room, page file, the game's disk,
 #      Windows build and its Direct3D 12 runtime, GPU scheduling, power plan, monitor.
 #   2. Checks what stopped earlier runs: a game process left behind without a window, and too little room
 #      to commit memory (the E_OUTOFMEMORY "no shared buffer" crash).
-#   3. Picks the options and switches for this PC and starts `victory.exe play` with them (`--set`, so the F1
-#      menu's SAVE AND RESTART keeps them). Preloads shaders the first time for this victory.exe and driver.
+#   3. Picks the options and switches for this PC and starts `ochin-nvidia.exe play` with them (`--set`, so the F1
+#      menu's SAVE AND RESTART keeps them). Preloads shaders the first time for this ochin-nvidia.exe and driver.
 #   4. While the game runs: makes its window borderless full screen at the monitor's size (one game pixel per
 #      screen pixel) and, with -Cores pcores, keeps the title's threads on the fast cores; again after a
 #      restart from the F1 menu.
@@ -26,10 +26,10 @@
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads files without a BOM as ANSI).
 [CmdletBinding()]
 param(
-    # The title's game_scarlett_master.exe. Not given: VICTORY_GAME_DIR, the last one used, victory.toml's
+    # The title's game_scarlett_master.exe. Not given: OCHIN_GAME_DIR, the last one used, ochin-nvidia.toml's
     # game_dir, else asked.
     [string]$Exe,
-    # victory.exe. Not given: the last one used, the one beside the title, else target\release here.
+    # ochin-nvidia.exe. Not given: the last one used, the one beside the title, else target\release here.
     [string]$Victory,
     # Only the checks, the settings and the command; nothing is started.
     [switch]$Check,
@@ -47,7 +47,7 @@ param(
     [switch]$SeriesS,
     # Frames a second at most (0: no cap, 1000 to the layer).
     [ValidateRange(0, 1000)][int]$Fps = 0,
-    # auto: once for each victory.exe and graphics driver (asked: yes, no this time, or skip for this version);
+    # auto: once for each ochin-nvidia.exe and graphics driver (asked: yes, no this time, or skip for this version);
     # yes: now; no: not this time.
     [ValidateSet('auto', 'yes', 'no')][string]$Preload = 'auto',
     # An A/B test: this start takes whichever variant has the fewer runs of a minute or more in rig-runs.csv.
@@ -58,14 +58,14 @@ param(
     [switch]$NoFullscreen,
     # A second window with scripts\watch-rig.ps1: fps, memory and GPU every minute, alerts at once, until the game ends.
     [switch]$Watch,
-    # Add or override a switch: -Set VICTORY_X=1,VICTORY_Y=2
+    # Add or override a switch: -Set OCHIN_X=1,OCHIN_Y=2
     [string[]]$Set = @(),
     # Take the default answer to every question.
     [switch]$Yes
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
-$vhome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+$vhome = if ($env:OCHIN_HOME) { $env:OCHIN_HOME } else { Join-Path $env:LOCALAPPDATA 'ochin-nvidia' }
 New-Item -ItemType Directory -Force $vhome | Out-Null
 $stateFile = Join-Path $vhome 'rig-launcher.json'
 $runsFile = Join-Path $vhome 'rig-runs.csv'
@@ -194,7 +194,7 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $build = [Environment]::OSVersion.Version.Build
 
-    # Fast and slow cores, as the layer sees them (crates\victory-gpu\src\cores.rs reads the same efficiency classes).
+    # Fast and slow cores, as the layer sees them (crates\ochin-gpu\src\cores.rs reads the same efficiency classes).
     $sets = @([RigNative]::CpuSets() | Where-Object { $_[1] -eq 0 })
     $best = ($sets | ForEach-Object { $_[4] } | Measure-Object -Maximum).Maximum
     $fast = @($sets | Where-Object { $_[4] -eq $best })
@@ -289,10 +289,10 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
     }
 }
 
-# Every victory.exe, what it is (game: `play` / `run`; preload; warm: a pipeline worker or a warm run; other)
+# Every ochin-nvidia.exe, what it is (game: `play` / `run`; preload; warm: a pipeline worker or a warm run; other)
 # and whether it was left behind: a game without a window, or a preload or warm process whose parent is gone.
 function Get-VictoryProcesses {
-    $all = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue)
+    $all = @(Get-CimInstance Win32_Process -Filter "Name='ochin-nvidia.exe'" -ErrorAction SilentlyContinue)
     $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
     foreach ($w in $all) {
         $cmd = [string]$w.CommandLine
@@ -326,7 +326,7 @@ function Show-Rig($rig) {
     Write-Host ("  Commit   {0:N1} GB free of {1:N1} GB ({2})" -f $rig.CommitFreeGB, $rig.CommitLimitGB, $pf)
     if ($rig.Disk) { Write-Host ("  Disk     game on {0}: {1} {2} ({3})" -f $rig.Disk.Letter, $rig.Disk.Bus, $rig.Disk.Media, $rig.Disk.Name) }
     $win = if ($rig.Windows10) { "Windows 10 build $($rig.Build)" } else { "Windows 11 build $($rig.Build)" }
-    if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside victory.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside victory.exe yet' } }
+    if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside ochin-nvidia.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside ochin-nvidia.exe yet' } }
     Write-Host ("  Windows  {0}" -f $win)
     Write-Host ("  Display  {0}x{1} at {2} Hz; GPU scheduling {3}; power plan {4}" -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $(if ($rig.Hags) { 'on' } else { 'off' }), $rig.Plan)
 }
@@ -346,7 +346,7 @@ function Test-Rig($rig, [string]$victoryExe) {
     if ($left.Count) {
         foreach ($v in $left) {
             $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
-            Write-Line $tag ("victory.exe already running: pid {0}, {1}, {2:N1} GB committed, {3}" -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
+            Write-Line $tag ("ochin-nvidia.exe already running: pid {0}, {1}, {2:N1} GB committed, {3}" -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
         }
         $stale = @($left | Where-Object LeftBehind)
         if ($stale.Count -and (Read-YesNo ("         End the {0} left behind (and anything they started)? Their memory counts against this run." -f $stale.Count) $false)) {
@@ -361,7 +361,7 @@ function Test-Rig($rig, [string]$victoryExe) {
             Write-Host '         still there); close them yourself if they are yours and not needed.'
         }
     } else {
-        Write-Line 'OK' 'no victory.exe left running'
+        Write-Line 'OK' 'no ochin-nvidia.exe left running'
     }
 
     # Room to commit memory: what ended a run on this PC (E_OUTOFMEMORY, "no shared buffer").
@@ -377,7 +377,7 @@ function Test-Rig($rig, [string]$victoryExe) {
             Write-Host ("           {0,-22} {1,5:N1} GB{2}" -f $_.Name, $_.GB, $(if ($_.Count -gt 1) { "  ($($_.Count) processes)" } else { '' }))
         }
         Write-Host  '         Closing browsers and chat apps before playing gives it back. This launcher also'
-        Write-Host  '         makes fewer pipelines at a time (VICTORY_PIPELINE_WORKERS) while room is short.'
+        Write-Host  '         makes fewer pipelines at a time (OCHIN_PIPELINE_WORKERS) while room is short.'
     }
     $wantLimit = $rig.RamGB + 32
     if ($rig.CommitLimitGB -lt $wantLimit) {
@@ -397,10 +397,10 @@ function Test-Rig($rig, [string]$victoryExe) {
         Write-Line 'OK' ("RTX {0}: DLSS; frame generation only through FSR 3 or the MFG Unlocker mod (README)" -f $rig.RtxGeneration)
     }
 
-    # Windows 10's own Direct3D 12 stops at shader model 6.5; victory.exe offers Microsoft's newer one when it is missing.
+    # Windows 10's own Direct3D 12 stops at shader model 6.5; ochin-nvidia.exe offers Microsoft's newer one when it is missing.
     if ($rig.Windows10) {
-        if ($rig.Agility) { Write-Line 'OK' "Windows 10: Microsoft's D3D12 Agility runtime is beside victory.exe ($($rig.Agility)), for shader model 6.6" }
-        else { Write-Line 'WARN' "Windows 10 without D3D12\D3D12Core.dll beside victory.exe: victory.exe will offer to fetch it (victory.exe get-d3d12)" }
+        if ($rig.Agility) { Write-Line 'OK' "Windows 10: Microsoft's D3D12 Agility runtime is beside ochin-nvidia.exe ($($rig.Agility)), for shader model 6.6" }
+        else { Write-Line 'WARN' "Windows 10 without D3D12\D3D12Core.dll beside ochin-nvidia.exe: ochin-nvidia.exe will offer to fetch it (ochin-nvidia.exe get-d3d12)" }
     }
 
     # The disk: the title streams from it all the time.
@@ -458,8 +458,8 @@ function Get-RigSettings($rig) {
             $percent = [math]::Floor(100 * ($budget - $FrameGenVramMB) / $budget)
             $percent = [math]::Max(80, [math]::Min(90, $percent))
             if ($percent -gt 80) {
-                $switchSet.VICTORY_TEXTURE_ROOM_PERCENT = [string]$percent
-                $why.Add(("VICTORY_TEXTURE_ROOM_PERCENT=$percent : {0:N0} GB card, about {1:N1} GB kept for frame generation instead of the 12 GB card's fifth" -f ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
+                $switchSet.OCHIN_TEXTURE_ROOM_PERCENT = [string]$percent
+                $why.Add(("OCHIN_TEXTURE_ROOM_PERCENT=$percent : {0:N0} GB card, about {1:N1} GB kept for frame generation instead of the 12 GB card's fifth" -f ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
             }
         }
     }
@@ -471,11 +471,11 @@ function Get-RigSettings($rig) {
     # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
     # choice on a 32 GB PC is 8. A preload makes most of them before the game, so few are left to make in play.
     if ($rig.CommitFreeGB -lt $CommitTightGB) {
-        $switchSet.VICTORY_PIPELINE_WORKERS = '2'
-        $why.Add(("VICTORY_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
+        $switchSet.OCHIN_PIPELINE_WORKERS = '2'
+        $why.Add(("OCHIN_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
     } elseif ($rig.CommitFreeGB -lt $CommitComfortGB) {
-        $switchSet.VICTORY_PIPELINE_WORKERS = '4'
-        $why.Add(("VICTORY_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
+        $switchSet.OCHIN_PIPELINE_WORKERS = '4'
+        $why.Add(("OCHIN_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
     }
 
     if ($Cores -eq 'pcores' -and $rig.Hybrid) {
@@ -483,10 +483,10 @@ function Get-RigSettings($rig) {
     }
 
     foreach ($pair in $Set) {
-        # Split before each further VICTORY_ name only: a value can hold commas (VICTORY_LEAVE_OUT).
-        foreach ($item in ($pair -split ',(?=\s*VICTORY_)')) {
-            if ($item -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
-            elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not VICTORY_NAME=value; left out" }
+        # Split before each further OCHIN_ name only: a value can hold commas (OCHIN_LEAVE_OUT).
+        foreach ($item in ($pair -split ',(?=\s*OCHIN_)')) {
+            if ($item -match '^\s*(OCHIN_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
+            elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not OCHIN_NAME=value; left out" }
         }
     }
     [pscustomobject]@{ Options = $o; Set = $switchSet; Why = $why }
@@ -510,7 +510,7 @@ function Get-RunSummary([string]$path) {
     $lines = [IO.File]::ReadAllLines($path)
     $header = $lines | Select-Object -First 1
     $switches = @{}
-    foreach ($m in [regex]::Matches([string]$header, '(VICTORY_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
+    foreach ($m in [regex]::Matches([string]$header, '(OCHIN_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
     $windows = New-Object System.Collections.Generic.List[double]
     $first = $null; $last = $null; $minCommit = $null; $pressure = 0; $oom = 0; $errors = 0; $firstError = $null; $ended = $false
     foreach ($line in $lines) {
@@ -545,12 +545,12 @@ function Get-RunSummary([string]$path) {
     [pscustomobject]@{
         Log = Split-Path $path -Leaf
         Seconds = if ($first -and $last) { [int]($last - $first).TotalSeconds } else { 0 }
-        Console = $switches['VICTORY_MENU_CONSOLE']
-        Res = $switches['VICTORY_MENU_RES']
-        Dlss = $switches['VICTORY_MENU_DLSS']
-        FrameGen = $switches['VICTORY_MENU_FRAMEGEN']
-        Workers = $switches['VICTORY_PIPELINE_WORKERS']
-        Room = $switches['VICTORY_TEXTURE_ROOM_PERCENT']
+        Console = $switches['OCHIN_MENU_CONSOLE']
+        Res = $switches['OCHIN_MENU_RES']
+        Dlss = $switches['OCHIN_MENU_DLSS']
+        FrameGen = $switches['OCHIN_MENU_FRAMEGEN']
+        Workers = $switches['OCHIN_PIPELINE_WORKERS']
+        Room = $switches['OCHIN_TEXTURE_ROOM_PERCENT']
         GameSeconds = $sorted.Count
         FpsMedian = & $pick 0.5
         FpsLow = & $pick 0.05
@@ -678,9 +678,9 @@ function Show-Compare {
     }
 }
 
-# What the preload has finished so far, by victory.exe's own list (one line per pipeline made).
+# What the preload has finished so far, by ochin-nvidia.exe's own list (one line per pipeline made).
 function Get-PreloadDoneCount {
-    $cache = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $vhome 'cache' }
+    $cache = if ($env:OCHIN_CACHE_DIR) { $env:OCHIN_CACHE_DIR } else { Join-Path $vhome 'cache' }
     $file = Join-Path $cache 'pipelines\warm-done.txt'
     if (-not (Test-Path -LiteralPath $file)) { return 0 }
     $n = 0
@@ -707,15 +707,15 @@ if ($Summary) {
 if ($Compare) { Show-Compare; return }
 
 # ---------------------------------------------------------------------------------------------------------------
-# The title and victory.exe
+# The title and ochin-nvidia.exe
 # ---------------------------------------------------------------------------------------------------------------
 $state = Read-State
 $game = $null
 $candidates = @()
 if ($Exe) { $candidates += $Exe }
-if ($env:VICTORY_GAME_DIR) { $candidates += (Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe') }
+if ($env:OCHIN_GAME_DIR) { $candidates += (Join-Path $env:OCHIN_GAME_DIR 'game_scarlett_master.exe') }
 if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
-$toml = Join-Path $repo 'victory.toml'
+$toml = Join-Path $repo 'ochin-nvidia.toml'
 if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += (Join-Path $Matches[1] 'game_scarlett_master.exe') }
 foreach ($c in $candidates) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c = Join-Path $c 'game_scarlett_master.exe' }
@@ -726,13 +726,13 @@ if (-not $game -and $interactive) {
     if ($typed -and (Test-Path -LiteralPath $typed -PathType Container)) { $typed = Join-Path $typed 'game_scarlett_master.exe' }
     if ($typed -and (Test-Path -LiteralPath $typed -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $typed).Path }
 }
-if (-not $game) { Write-Host 'No game_scarlett_master.exe: give it with -Exe (it is remembered), or set VICTORY_GAME_DIR.'; exit 2 }
+if (-not $game) { Write-Host 'No game_scarlett_master.exe: give it with -Exe (it is remembered), or set OCHIN_GAME_DIR.'; exit 2 }
 
 $runner = $null
-foreach ($c in @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path (Split-Path $game -Parent) 'victory.exe'), (Join-Path $repo 'target\release\victory.exe'))) {
+foreach ($c in @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path (Split-Path $game -Parent) 'ochin-nvidia.exe'), (Join-Path $repo 'target\release\ochin-nvidia.exe'))) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $runner = (Resolve-Path -LiteralPath $c).Path; break }
 }
-if (-not $runner) { Write-Host "No victory.exe: put the release's victory.exe beside $game, or build it (cargo build --release --locked -p victory)."; exit 2 }
+if (-not $runner) { Write-Host "No ochin-nvidia.exe: put the release's ochin-nvidia.exe beside $game, or build it (cargo build --release --locked -p ochin-nvidia)."; exit 2 }
 Set-StateValue $state 'exe' $game
 Set-StateValue $state 'victory' $runner
 
@@ -753,17 +753,17 @@ if ($Try -eq 'cores') {
 }
 $settings = Get-RigSettings $rig
 if ($Try -eq 'room') {
-    $ours = $settings.Set['VICTORY_TEXTURE_ROOM_PERCENT']
+    $ours = $settings.Set['OCHIN_TEXTURE_ROOM_PERCENT']
     if ($settings.Options.FrameGen -ge 2 -and $ours) {
         $t = Get-TryVariant 'room' @('80', [string]$ours)
-        $settings.Set['VICTORY_TEXTURE_ROOM_PERCENT'] = $t.Pick; $variant = "room=$($t.Pick)"
+        $settings.Set['OCHIN_TEXTURE_ROOM_PERCENT'] = $t.Pick; $variant = "room=$($t.Pick)"
     } else { Write-Line 'WARN' '-Try room: needs frame generation on and a card with more than 12 GB; nothing to compare' }
 }
 if ($variant) {
     $settings.Why.Add(("A/B test {0} this start (long runs so far: {1}); play the same part of the game as in the other runs" -f $variant, (($t.Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')))
 }
 
-# A preload for each victory.exe (its bytes) and graphics driver: both change what the pipelines are.
+# A preload for each ochin-nvidia.exe (its bytes) and graphics driver: both change what the pipelines are.
 $hash = (Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash.Substring(0, 16)
 $preloadKey = "$hash|$($rig.Gpu.Driver)"
 $done = $state.PSObject.Properties['preloaded'] -and $state.preloaded -eq $preloadKey
@@ -775,10 +775,10 @@ Write-Host ''
 Write-Host 'Settings for this PC' -ForegroundColor Cyan
 foreach ($w in $settings.Why) { Write-Host "  - $w" }
 if ($Preload -eq 'auto') {
-    if ($done) { Write-Host '  - shaders already preloaded for this victory.exe and driver' }
-    elseif ($skipped) { Write-Host '  - shader preload skipped for this victory.exe and driver, as you chose (-Preload yes runs it)' }
+    if ($done) { Write-Host '  - shaders already preloaded for this ochin-nvidia.exe and driver' }
+    elseif ($skipped) { Write-Host '  - shader preload skipped for this ochin-nvidia.exe and driver, as you chose (-Preload yes runs it)' }
     elseif ($builtBefore) { Write-Host ("  - shader preload: partly done ({0:N0} pipelines built so far); it goes on from there" -f $builtBefore) }
-    else { Write-Host "  - shader preload: not done yet for this victory.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
+    else { Write-Host "  - shader preload: not done yet for this ochin-nvidia.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
 }
 if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once frames are being shown (15 s after the first; the layer fits a window inside the screen, scaling the picture)' }
 
@@ -786,7 +786,7 @@ $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
 Write-Host 'Command' -ForegroundColor Cyan
 Write-Host ("  & '{0}' {1}" -f $runner, (($playArgs | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '))
-Write-Host '  (What the F1 menu saved in victory-settings.txt still goes over these options, as at every start.)'
+Write-Host '  (What the F1 menu saved in ochin-settings.txt still goes over these options, as at every start.)'
 
 if ($Check) { Save-State $state; return }
 
@@ -795,7 +795,7 @@ if ($Preload -eq 'auto' -and $doPreload) {
     if ($choice -ne 'yes') { $doPreload = $false; $playArgs = Get-PlayArgs $game $settings $false }
     if ($choice -eq 'skip') {
         Set-StateValue $state 'preloadSkip' $preloadKey
-        Write-Host '  Not asked again for this victory.exe and driver; -Preload yes runs it.'
+        Write-Host '  Not asked again for this ochin-nvidia.exe and driver; -Preload yes runs it.'
     }
 }
 if ($rig.CommitFreeGB -lt $CommitTightGB -and -not (Read-YesNo 'Commit room is short and the game may run out of memory. Start anyway?' $true)) { Save-State $state; return }
@@ -895,7 +895,7 @@ Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -Foregroun
     $line
 }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new victory.exe: wait for it as well.
+# A restart from the F1 menu (or the first start's warm-up) is a new ochin-nvidia.exe: wait for it as well.
 while (@(Get-Process victory -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
@@ -916,7 +916,7 @@ if ($doPreload) {
         $state = Read-State
         Set-StateValue $state 'preloaded' $preloadKey
         Save-State $state
-        Write-Line 'OK' ("shader preload complete ({0:N0} pipelines built in all); not asked again for this victory.exe and driver" -f $builtAfter)
+        Write-Line 'OK' ("shader preload complete ({0:N0} pipelines built in all); not asked again for this ochin-nvidia.exe and driver" -f $builtAfter)
     } else {
         $why = if ($null -ne $sync.PreloadExit) { "ended with code $($sync.PreloadExit)" } else { 'did not report its end' }
         Write-Line 'WARN' ("shader preload stopped early ({0}): {1:N0} pipelines built so far, {2:N0} of them this time. The next start offers to go on." -f $why, $builtAfter, ($builtAfter - $builtBefore))
@@ -934,4 +934,4 @@ foreach ($l in $logs) {
     Add-RunRow $s $Cores $extra
 }
 if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
-else { Write-Host "victory.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+else { Write-Host "ochin-nvidia.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }

@@ -26,11 +26,11 @@ own count, in the opening scenes unless noted.
 What is known to be wrong:
 
 - **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
+  shaders. They are off (`OCHIN_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
-  heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
+  heap's defragmentation (5.6 ms of GPU a frame). `OCHIN_LEAVE_OUT` names them.
 - **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
 - **Frame rate:** the title runs at 30 fps. `-Fps 60` lets frames start every 1/60 s, but the layer itself costs
   about 33 ms a frame today, so it stays near 30. 60 fps is the goal.
@@ -55,15 +55,15 @@ What is known to be wrong:
 ```powershell
 git clone https://github.com/trustno1-coder/VIctory-NVIDIA
 cd VIctory-NVIDIA
-cargo build --release --locked -p victory
+cargo build --release --locked -p ochin-nvidia
 ```
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
-`cargo build --locked --profile diag -p victory --features diagnostics`.
+`cargo build --locked --profile diag -p ochin-nvidia --features diagnostics`.
 
 ## Set up
 
-1. **Point it at your copy.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
+1. **Point it at your copy.** Copy `ochin-nvidia.example.toml` to `ochin-nvidia.toml` (git-ignored) and set `game_dir` to
    your dump's folder. Keep your files **outside** this repository; the tools refuse otherwise.
 
    ```toml
@@ -77,17 +77,17 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    at its `bin\x64` folder:
 
    ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
+   [Environment]::SetEnvironmentVariable('OCHIN_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
    ```
 
-   Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
+   Check it without the title: `target\release\ochin-nvidia.exe upscaler-check --device` (and `--present` for Frame
    Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
 3. **Translate the shaders ahead** (a few minutes, once per new build of VIctory-NVIDIA):
 
    ```powershell
-   $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
-   target\release\victory.exe shaders
+   $env:OCHIN_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
+   target\release\ochin-nvidia.exe shaders
    ```
 
 ## Run
@@ -104,7 +104,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-Build diag` | the diagnostics build |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-More @{OCHIN_X='1'}` | add or override any switch |
 
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
 monitor the game is on).
@@ -114,37 +114,37 @@ Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`
 ### Warming up (once per build or driver)
 
 The first run of a build compiles pipelines while playing and stutters. Runs write down every pipeline the title
-makes (`VICTORY_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
+makes (`OCHIN_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
 
 ```powershell
-$env:VICTORY_HOST_WAVE = '32'
-target\release\victory.exe warm
+$env:OCHIN_HOST_WAVE = '32'
+target\release\ochin-nvidia.exe warm
 ```
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
 
 ## Switches worth knowing
 
-Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
+Every `OCHIN_...` switch is described in a comment where the code reads it. The launcher's full set is in
 `scripts/play-nvidia.ps1`; these are the ones VIctory-NVIDIA added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
-| `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
-| `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
-| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
-| `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
-| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `VICTORY_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
-| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
-| `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
-| `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
-| `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
-| `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
-| `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
-| `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_FRAME_INTERVAL_DRAWS` | off | with `VICTORY_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `OCHIN_DLSS`, `OCHIN_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
+| `OCHIN_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
+| `OCHIN_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
+| `OCHIN_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
+| `OCHIN_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
+| `OCHIN_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
+| `OCHIN_AMBIENT`, `OCHIN_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
+| `OCHIN_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
+| `OCHIN_PRELUDE_UPLOADS`, `OCHIN_SHOW_NEW_LATER`, `OCHIN_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
+| `OCHIN_SYNC_IN_PLACE`, `OCHIN_SPANS_QUICK`, `OCHIN_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
+| `OCHIN_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
+| `OCHIN_SPARE_SCALE` | off | `--set OCHIN_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
+| `OCHIN_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
+| `OCHIN_FRAME_INTERVAL_DRAWS` | off | with `OCHIN_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
+| `OCHIN_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
 ## How it works, and the findings
 

@@ -10,11 +10,11 @@ $ErrorActionPreference='Stop'
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
 if ($FaultExe) { $FaultExe=(Resolve-Path -LiteralPath $FaultExe).Path }
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$faultBefore=$env:VICTORY_TEST_FENCE_FAULT
+$faultBefore=$env:OCHIN_TEST_FENCE_FAULT
 try {
     for ($attempt=1; $attempt -le $MaxAttempts; $attempt++) {
         $inject=$FaultExe -and ($attempt -eq 1 -or $PersistentFault)
-        $env:VICTORY_TEST_FENCE_FAULT=if ($inject) {'signal'} else {''}
+        $env:OCHIN_TEST_FENCE_FAULT=if ($inject) {'signal'} else {''}
         $info=New-Object Diagnostics.ProcessStartInfo
         $info.FileName=if ($inject) {$FaultExe} else {$Exe}
         $info.Arguments='upscaler-check --validate-framegen --combined --output 1920x1080 --frames 30 --focus-wait 60'
@@ -42,4 +42,4 @@ try {
     }
     Write-Output 'PROCESS_RECOVERY=EXHAUSTED'
     exit 1
-} finally { $env:VICTORY_TEST_FENCE_FAULT=$faultBefore }
+} finally { $env:OCHIN_TEST_FENCE_FAULT=$faultBefore }

@@ -40,7 +40,7 @@ def main():
         parts += ['        ),\n    },\n']
         cases[bc].append(''.join(parts))
     assert sum(map(len, cases.values())) == 1076
-    directory = ROOT / 'crates/victory-formats/src/bcpack_goldens'
+    directory = ROOT / 'crates/ochin-formats/src/bcpack_goldens'
     directory.mkdir(exist_ok=True)
     for bc, entries in cases.items():
         text = '&[\n' + ''.join(entries) + ']\n'

@@ -1,6 +1,6 @@
 # BCPack third-party notices
 
-The BC2 constants in `crates/victory-formats/src/bcpack_bc2_tables.rs` and the
+The BC2 constants in `crates/ochin-formats/src/bcpack_bc2_tables.rs` and the
 BC2 reconstruction are adapted from Xbox2Windows, revision
 `d049001ab9a906588f47868277b77e9a00e27053`, under the following licence.
 The lane scheduling algorithm is a port of the MIT silicon-rans decoder via

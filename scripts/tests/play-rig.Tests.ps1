@@ -1,6 +1,6 @@
 # Tests for scripts\play-rig.ps1 and scripts\watch-rig.ps1, run as a user would run them (separate processes),
-# in a folder of their own: VICTORY_HOME points there, so nothing of a real setup is read or changed. A stand-in
-# victory.exe (compiled here) plays the game's part; no game files are used.
+# in a folder of their own: OCHIN_HOME points there, so nothing of a real setup is read or changed. A stand-in
+# ochin-nvidia.exe (compiled here) plays the game's part; no game files are used.
 #
 #   Invoke-Pester .\scripts\tests            (Pester 3.4, as Windows 10 ships it, or later 3.x/4.x)
 #
@@ -13,7 +13,7 @@ $watcher = Join-Path $scripts 'watch-rig.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('play-rig-tests-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $home_ = Join-Path $root 'home'
 $game = Join-Path $root 'game\game_scarlett_master.exe'
-$fake = Join-Path $root 'bin\victory.exe'
+$fake = Join-Path $root 'bin\ochin-nvidia.exe'
 New-Item -ItemType Directory -Force (Join-Path $home_ 'logs'), (Join-Path $home_ 'cache\pipelines'), (Join-Path $home_ 'data\7952987A'), (Split-Path $game), (Split-Path $fake) | Out-Null
 Set-Content $game 'placeholder' -Encoding ASCII
 
@@ -27,7 +27,7 @@ using System.Threading;
 public static class Program {
     static int Seconds() { return int.Parse(Environment.GetEnvironmentVariable("FAKE_PLAY_SECONDS") ?? "2"); }
     public static int Main(string[] args) {
-        string home = Environment.GetEnvironmentVariable("VICTORY_HOME");
+        string home = Environment.GetEnvironmentVariable("OCHIN_HOME");
         if (args.Length > 0 && args[0] == "warm") { Thread.Sleep(Seconds() * 1000); return 0; }
         if (args.Length > 0 && args[0] == "preload") {
             using (StreamWriter w = File.AppendText(Path.Combine(home, "cache", "pipelines", "warm-done.txt")))
@@ -44,11 +44,11 @@ public static class Program {
         int pid = Process.GetCurrentProcess().Id;
         string log = Path.Combine(home, "logs", "victory-nvidia-play-20261128-000000-" + pid + ".log");
         using (StreamWriter w = new StreamWriter(log)) {
-            w.WriteLine("# console=series-x build=release switches: VICTORY_MENU_CONSOLE=series-x VICTORY_MENU_RES=1440 VICTORY_MENU_DLSS=quality VICTORY_MENU_FRAMEGEN=2");
+            w.WriteLine("# console=series-x build=release switches: OCHIN_MENU_CONSOLE=series-x OCHIN_MENU_RES=1440 OCHIN_MENU_DLSS=quality OCHIN_MENU_FRAMEGEN=2");
             DateTime t = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
             for (int i = 0; i < 90; i++)
-                w.WriteLine(t.AddSeconds(i).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ") + "  INFO victory_gpu::frame_times: frame times: 30 frames, median 33.3 ms, p95 40.0, p99 45.0, longest 50.0");
-            w.WriteLine(t.AddSeconds(91).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ") + "  INFO victory_hle::modules::lifecycle: title suspended; ending the title");
+                w.WriteLine(t.AddSeconds(i).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ") + "  INFO ochin_gpu::frame_times: frame times: 30 frames, median 33.3 ms, p95 40.0, p99 45.0, longest 50.0");
+            w.WriteLine(t.AddSeconds(91).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ") + "  INFO ochin_hle::modules::lifecycle: title suspended; ending the title");
         }
         Thread.Sleep(Seconds() * 1000);
         return 0;
@@ -57,7 +57,7 @@ public static class Program {
 '@
 
 function Invoke-Launcher([string[]]$more) {
-    $env:VICTORY_HOME = $home_
+    $env:OCHIN_HOME = $home_
     $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-Exe', $game, '-Victory', $fake, '-NoFullscreen', '-Yes') + $more
     $out = & powershell @all 2>&1 | ForEach-Object { "$_" }
     return ($out -join "`n")
@@ -65,9 +65,9 @@ function Invoke-Launcher([string[]]$more) {
 
 function New-Log([string]$name, [double[]]$ms, [string[]]$extra) {
     $t = [datetime]'2026-11-28T12:00:00'
-    $lines = @('# console=series-x build=release switches: VICTORY_MENU_CONSOLE=series-x VICTORY_MENU_RES=1440 VICTORY_MENU_DLSS=quality VICTORY_MENU_FRAMEGEN=0')
+    $lines = @('# console=series-x build=release switches: OCHIN_MENU_CONSOLE=series-x OCHIN_MENU_RES=1440 OCHIN_MENU_DLSS=quality OCHIN_MENU_FRAMEGEN=0')
     for ($i = 0; $i -lt $ms.Count; $i++) {
-        $lines += ('{0:yyyy-MM-ddTHH:mm:ss}.000000Z  INFO victory_gpu::frame_times: frame times: 30 frames, median {1} ms, p95 40.0, p99 45.0, longest 50.0' -f $t.AddSeconds($i), $ms[$i].ToString([Globalization.CultureInfo]::InvariantCulture))
+        $lines += ('{0:yyyy-MM-ddTHH:mm:ss}.000000Z  INFO ochin_gpu::frame_times: frame times: 30 frames, median {1} ms, p95 40.0, p99 45.0, longest 50.0' -f $t.AddSeconds($i), $ms[$i].ToString([Globalization.CultureInfo]::InvariantCulture))
     }
     $lines += $extra
     $path = Join-Path $home_ "logs\$name"
@@ -100,7 +100,7 @@ try {
 
     Describe '-Summary' {
         It 'calls a run with out-of-memory errors and a crash record a crash' {
-            $log = New-Log 'victory-nvidia-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN victory_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
+            $log = New-Log 'victory-nvidia-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN ochin_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
             Set-Content (Join-Path $home_ 'data\7952987A\crashes.log') @('unix time 1795886387, process 4196', 'VIctory: host GPU failure: out of memory') -Encoding ASCII
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it crashed'
@@ -109,7 +109,7 @@ try {
             $out | Should Match '1 s under 10 fps'
         }
         It 'leaves menus out and calls a run with its closing line closed' {
-            $log = New-Log 'victory-nvidia-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO victory_hle::modules::lifecycle: title suspended; ending the title')
+            $log = New-Log 'victory-nvidia-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO ochin_hle::modules::lifecycle: title suspended; ending the title')
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it was closed'
             $out | Should Match 'of it 3 s in the game'
@@ -136,9 +136,9 @@ try {
     }
 
     Describe '-Check' {
-        It 'passes -Set values with commas whole, and splits only before another VICTORY_ name' {
-            $out = Invoke-Launcher @('-Check', '-Set', 'VICTORY_LEAVE_OUT=aa,bb,VICTORY_AMBIENT=0')
-            $out | Should Match '--set VICTORY_LEAVE_OUT=aa,bb --set VICTORY_AMBIENT=0'
+        It 'passes -Set values with commas whole, and splits only before another OCHIN_ name' {
+            $out = Invoke-Launcher @('-Check', '-Set', 'OCHIN_LEAVE_OUT=aa,bb,OCHIN_AMBIENT=0')
+            $out | Should Match '--set OCHIN_LEAVE_OUT=aa,bb --set OCHIN_AMBIENT=0'
         }
         It 'starts nothing' {
             $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'victory-nvidia-play-*.log').Count
@@ -147,9 +147,9 @@ try {
         }
     }
 
-    Describe 'leftover victory.exe processes' {
+    Describe 'leftover ochin-nvidia.exe processes' {
         It 'calls a warm worker whose parent is gone left behind, and one whose parent runs work in progress' {
-            $env:VICTORY_HOME = $home_; $env:FAKE_PLAY_SECONDS = '40'
+            $env:OCHIN_HOME = $home_; $env:FAKE_PLAY_SECONDS = '40'
             # An orphan: started by a PowerShell that ends at once.
             # (WaitForExit on the PowerShell alone: Start-Process -Wait in 5.1 also waits for what it started.)
             $starter = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-Command', "Start-Process '$fake' -ArgumentList 'warm','--these','1' -WindowStyle Hidden")
@@ -158,7 +158,7 @@ try {
             $mine = Start-Process $fake -ArgumentList 'warm', '--these', '2' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 2
             try {
-                $orphan = Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '--these 1' } | Select-Object -First 1
+                $orphan = Get-CimInstance Win32_Process -Filter "Name='ochin-nvidia.exe'" | Where-Object { $_.CommandLine -match '--these 1' } | Select-Object -First 1
                 $orphan | Should Not BeNullOrEmpty
                 $out = Invoke-Launcher @('-Check')
                 $out | Should Match ("pid {0}, warm, [\d.]+ GB committed, its parent is gone \(left behind\)" -f $orphan.ProcessId)
@@ -166,7 +166,7 @@ try {
                 # -Yes takes the default answer, no: nothing is ended.
                 (Get-Process -Id $orphan.ProcessId -ErrorAction SilentlyContinue) | Should Not BeNullOrEmpty
             } finally {
-                Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.ExecutablePath -eq $fake } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                Get-CimInstance Win32_Process -Filter "Name='ochin-nvidia.exe'" | Where-Object { $_.ExecutablePath -eq $fake } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
                 $env:FAKE_PLAY_SECONDS = $null
             }
         }
@@ -193,7 +193,7 @@ try {
             $s | Add-Member -NotePropertyName preloadSkip -NotePropertyValue $key -Force
             $s | ConvertTo-Json | Set-Content $state
             $out = Invoke-Launcher @('-Check')
-            $out | Should Match 'shader preload skipped for this victory.exe and driver'
+            $out | Should Match 'shader preload skipped for this ochin-nvidia.exe and driver'
             $out | Should Not Match '--preload'
         }
         It 'records the run with its memory columns, keeping older rows' {
@@ -213,18 +213,18 @@ try {
     Describe 'watch-rig.ps1' {
         It 'reports the end of a run from its log, bounded' {
             Remove-Item (Join-Path $home_ 'logs\*') -Force
-            $env:VICTORY_HOME = $home_; $env:FAKE_PLAY_SECONDS = '6'
+            $env:OCHIN_HOME = $home_; $env:FAKE_PLAY_SECONDS = '6'
             $play = Start-Process $fake -ArgumentList 'play', 'x' -WindowStyle Hidden -PassThru
             $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $watcher -ReportEvery 3 -MaxMinutes 2 2>&1 | ForEach-Object { "$_" }
             $text = $out -join "`n"
-            $text | Should Match 'victory.exe started'
+            $text | Should Match 'ochin-nvidia.exe started'
             $text | Should Match 'GAME ENDED, closed normally'
             $text | Should Match '90 s in game, rendered fps median 30\.0'
             $env:FAKE_PLAY_SECONDS = $null
         }
     }
 } finally {
-    Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.ExecutablePath -eq $fake } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    $env:VICTORY_HOME = $null
+    Get-CimInstance Win32_Process -Filter "Name='ochin-nvidia.exe'" | Where-Object { $_.ExecutablePath -eq $fake } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $env:OCHIN_HOME = $null
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 }

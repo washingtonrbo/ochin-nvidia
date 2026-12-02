@@ -8,8 +8,8 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compute_pipeline_timing.py"
 SHADER = "0123456789abcdef"
-BIND = f'INFO victory_gpu::pipeline: first bind pipeline=0x1 frame=7 stage="compute" size=4 hash={SHADER}'
-HOST = f"INFO victory_gpu::pipeline::host: host pipeline shaders=[compute {SHADER}]"
+BIND = f'INFO ochin_gpu::pipeline: first bind pipeline=0x1 frame=7 stage="compute" size=4 hash={SHADER}'
+HOST = f"INFO ochin_gpu::pipeline::host: host pipeline shaders=[compute {SHADER}]"
 
 
 def line(timestamp, event):

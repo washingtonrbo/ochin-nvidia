@@ -70,11 +70,11 @@ impl Choice for DlssFrameGeneration {
 }
 ```
 
-Register `ListSetting::of::<DlssFrameGeneration>()` in the native Graphics section. For this fork, load the typed field from F1's saved value and route the row's commit through a shared F1 setter in `victory-gpu`. The setter needs to save the numeric value to `victory-settings.txt` and update the value F1 displays. Both menus can then read the same choice.
+Register `ListSetting::of::<DlssFrameGeneration>()` in the native Graphics section. For this fork, load the typed field from F1's saved value and route the row's commit through a shared F1 setter in `ochin-gpu`. The setter needs to save the numeric value to `ochin-settings.txt` and update the value F1 displays. Both menus can then read the same choice.
 
 ```rust
 use std::io;
-use victory_core::{config::DlssFrameGeneration, settings::Choice};
+use ochin_core::{config::DlssFrameGeneration, settings::Choice};
 
 fn commit_dlss_frame_generation(
     row_index: usize,
@@ -83,7 +83,7 @@ fn commit_dlss_frame_generation(
     let choice = DlssFrameGeneration::from_index(row_index)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid multiplier"))?;
     let multiplier = choice as u32;
-    save_f1_choice("VICTORY_MENU_FRAMEGEN", multiplier)?;
+    save_f1_choice("OCHIN_MENU_FRAMEGEN", multiplier)?;
 
     if crate::streamline::framegen_live() {
         crate::streamline::set_framegen(multiplier);
@@ -92,8 +92,8 @@ fn commit_dlss_frame_generation(
 }
 ```
 
-The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
+The launcher already uses `OCHIN_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
 
-[F1 menu implementation](../crates/victory-gpu/src/host/menu.rs) ·
+[F1 menu implementation](../crates/ochin-gpu/src/host/menu.rs) ·
 [Upstream prototype](https://github.com/Marvisak/VIctory/pull/2863) ·
 [Native Graphics design discussion](https://github.com/Marvisak/VIctory/issues/2862)

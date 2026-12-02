@@ -22,10 +22,10 @@ that.
   `r8 = rsi = 0x10000`.
 - **What it is:** the Series S game stops when its scene is DLAA's 1920x1080
   (CONSOLE: SERIES S with DLSS at DLAA, or SERIES S PICTURE: 1920X1080 (DLAA)).
-- **What to do:** edit `%LOCALAPPDATA%\victory\victory-settings.txt`:
-  - change `VICTORY_MENU_S_RES=1080` to `720`. On Series S that line sets the
-    DLSS mode, so changing `VICTORY_MENU_DLSS` alone is not enough;
-  - or change `VICTORY_MENU_CONSOLE=series-s` to `series-x`. Series X runs DLAA;
+- **What to do:** edit `%LOCALAPPDATA%\victory\ochin-settings.txt`:
+  - change `OCHIN_MENU_S_RES=1080` to `720`. On Series S that line sets the
+    DLSS mode, so changing `OCHIN_MENU_DLSS` alone is not enough;
+  - or change `OCHIN_MENU_CONSOLE=series-s` to `series-x`. Series X runs DLAA;
   - or delete the file.
 - **Fix:** #750. **Reports:** #707, #710, #969, #1130, #1152, #1210, #1228.
 
@@ -89,12 +89,12 @@ that.
 - **What it is:** the game crashes on purpose when its main loop's heartbeat
   has not changed for 30 one-second ticks (#1428 found the loop). It shows what
   stalled, not why.
-- **What to do:** if it happens on the first start after a new `victory.exe`,
+- **What to do:** if it happens on the first start after a new `ochin-nvidia.exe`,
   the shaders are most likely being made again. Run F1, PRELOAD SHADERS (or
-  `victory.exe play --preload`) once. The maintainer follows these stalls in
+  `ochin-nvidia.exe play --preload`) once. The maintainer follows these stalls in
   #628, and #846 and #990 hold more of them. To see what the stall turns into,
   a diagnostics build can keep the game going through it:
-  `--set VICTORY_POKE=71b6340:1` sets the watchdog's quit flag (#1428).
+  `--set OCHIN_POKE=71b6340:1` sets the watchdog's quit flag (#1428).
 - **Reports:** #628, #846, #990, #1031, #1100, #1180, #1221, #1419.
 
 ## `+0x3e42541`: after the title screen

@@ -74,15 +74,15 @@ card side this frame is not a refusal by the policy and is not placed directly b
 decision; it is a copy in system memory until the late policy gives it a device-local side (or
 not).
 
-The second memory sides are experiments, off by default: `VICTORY_CARD_ALL` gives every title
-buffer's copy a second system-memory side, and `VICTORY_WINDOWS_OWN` does it for windows. A
+The second memory sides are experiments, off by default: `OCHIN_CARD_ALL` gives every title
+buffer's copy a second system-memory side, and `OCHIN_WINDOWS_OWN` does it for windows. A
 second side is system memory. It is counted by the placement ledger, not against the device-local
 budget of its path (section 5).
 
 ## 5. The placement ledger
 
 `residency::placement_line` prints, every 5 seconds while a copy in system memory is alive (or
-when `VICTORY_MEMORY_REPORT` is set; `=0` silences it):
+when `OCHIN_MEMORY_REPORT` is set; `=0` silences it):
 
 - host buffers made since the start as the API reports them: count and MB by `HeapClass`;
 - copies whose GPU-visible side is system memory: alive count and MB by `Fallback` reason
@@ -114,11 +114,11 @@ backed counts and what still had to copy.
   is refused as `HostUnavailable` and copies are made as before.
 
 `inplace::place_fallback` is the policy: exactly where `card_admission`/`window_admission`
-refused a device-local side, it tries page-pool view memory (`VICTORY_INPLACE_VIEW=1` windows,
-`=2` title buffers) and then private memory (`VICTORY_INPLACE=3`). A placed copy makes no
+refused a device-local side, it tries page-pool view memory (`OCHIN_INPLACE_VIEW=1` windows,
+`=2` title buffers) and then private memory (`OCHIN_INPLACE=3`). A placed copy makes no
 staging buffer, no mirror, no card side, no hash twin and no send/fetch/compare/copy-back state; the
-mirror remains the fallback for every refusal. Legacy `VICTORY_INPLACE=1`/`=2` keep their old
-"place anywhere openable" meaning and renderer port 1 keeps `VICTORY_PORT_CONSTANTS`; those are
+mirror remains the fallback for every refusal. Legacy `OCHIN_INPLACE=1`/`=2` keep their old
+"place anywhere openable" meaning and renderer port 1 keeps `OCHIN_PORT_CONSTANTS`; those are
 not the migration policy and are unchanged.
 
 ## 7. Transfers and the synchronisation contract
@@ -150,7 +150,7 @@ declaration of placed writes, and the fallback policy. They do not establish:
 - whether the target NVIDIA driver accepts `OpenExistingHeapFromAddress1` on private allocations
   and on section views, what it pins and at what working-set cost;
 - physical residency, WDDM paging, and device-removal/TDR behaviour of the direct paths;
-- how much of the real title's memory is openable (the in-place census, `VICTORY_INPLACE_PROBE=1`,
+- how much of the real title's memory is openable (the in-place census, `OCHIN_INPLACE_PROBE=1`,
   has not been recorded on a run);
 - the PCIe cost of GPU access to title memory in place against the copies it replaces.
 

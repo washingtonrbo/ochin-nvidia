@@ -60,7 +60,7 @@ establish.
 
 A title buffer's host copy is one of:
 - two-sided, when `card_admission` admitted a device-local side: `Host::shared_buffer` (or the
-  private `CardCpu` mirror, `VICTORY_CARD_CPU_HEAP`) as the CPU's side and
+  private `CardCpu` mirror, `OCHIN_CARD_CPU_HEAP`) as the CPU's side and
   `Host::uav_buffer` as the card's (`buffer_sides`), maintained by the copy machinery's refresh,
   sends, hash compare on the card and fetch/copy-back;
 - single-sided in system memory, when admission refused: one shared buffer, read and written by
@@ -87,7 +87,7 @@ the direct path needs a change to the new exact pool and is left as a follow-up 
 
 The title's memory addressed by raw shader addresses (the BVH/ray-tracing arenas): a two-sided copy
 with `changes_only` sends, capped by `ARENA_CARD_BYTES`/`arena_card_most`
-(`VICTORY_MEMORY_CARD_MB`); past the cap the side shaders see is in the PC's memory. Raw-address
+(`OCHIN_MEMORY_CARD_MB`); past the cap the side shaders see is in the PC's memory. Raw-address
 shaders need a GPU virtual address that a title CPU address cannot be, so this copy is required
 until a device-local by-address arena exists (unresolved, section 8).
 
@@ -124,8 +124,8 @@ placed writes is the layer's responsibility (section 6).
 ### 4.9 Look-ahead caches and experiments
 
 `crate::ahead` makes buffers and shared buffers ahead of use; `window_mapped_for`,
-`VICTORY_SEND_BAR`/`VICTORY_WINDOWS_BAR_MB`/`VICTORY_WC_BAR` map VRAM into the process;
-`VICTORY_CARD_ALL` and `VICTORY_WINDOWS_OWN` add second system-memory sides. All are off by
+`OCHIN_SEND_BAR`/`OCHIN_WINDOWS_BAR_MB`/`OCHIN_WC_BAR` map VRAM into the process;
+`OCHIN_CARD_ALL` and `OCHIN_WINDOWS_OWN` add second system-memory sides. All are off by
 default (except the ahead cache, which is a performance layer behind its own switch). They are
 experiments superseded for openable memory by the direct path, kept as switches because removing
 them is a policy decision that needs a hardware A/B.
@@ -157,7 +157,7 @@ counted in `residency` with the reason (`Fallback`), the host buffers made are c
 heap class the API reports (`HeapClass`/`class_of`), and the directly backed copies and refused
 direct asks are counted too (`direct_add`/`direct_freed`/`direct_refused`,
 `NoDirect`). `residency::placement_line` prints the ledger every 5 seconds while a fallback copy
-lives (or `VICTORY_MEMORY_REPORT=1`); `host::say_separation_switches` names the switches in force
+lives (or `OCHIN_MEMORY_REPORT=1`); `host::say_separation_switches` names the switches in force
 at startup.
 
 ### 6.2 Opening the title's memory
@@ -172,8 +172,8 @@ private memory, a committed part of the allocation is opened (the documented pin
 ### 6.3 The migration policy
 
 `inplace::place_fallback(start, len, window)` is asked exactly where admission refused:
-`VICTORY_INPLACE_VIEW=1` places page-pool windows, `=2` title buffers too, and
-`VICTORY_INPLACE=3` places private memory. A placed copy makes no staging/mirror, no card side, no
+`OCHIN_INPLACE_VIEW=1` places page-pool windows, `=2` title buffers too, and
+`OCHIN_INPLACE=3` places private memory. A placed copy makes no staging/mirror, no card side, no
 hash twin, no send/fetch/compare/copy-back; `Shadow::placed` shapes it as a copy so binding,
 descriptors and lifetime work unchanged, and `Shadow::place_keep` holds the view. Refusals are
 counted by reason in the ledger and the copy path proceeds.
@@ -196,11 +196,11 @@ counted by reason in the ledger and the copy path proceeds.
 
 | Switch | Default | Effect |
 |---|---|---|
-| `VICTORY_INPLACE_VIEW` | 0 | 1: place page-pool windows over our view of their run; 2: title buffers too |
-| `VICTORY_INPLACE` | 0 | 3 and up: place the copies the policy refuses a device-local side (private memory); 1/2 keep their legacy meaning |
-| `VICTORY_INPLACE_MB` | 4096 | the most title bytes in place at once |
-| `VICTORY_INPLACE_PROBE` | 0 | 1: the probe and the openability census; 2: also opens one part |
-| `VICTORY_MEMORY_REPORT` | unset | forces (=1) or silences (=0) the placement ledger line |
+| `OCHIN_INPLACE_VIEW` | 0 | 1: place page-pool windows over our view of their run; 2: title buffers too |
+| `OCHIN_INPLACE` | 0 | 3 and up: place the copies the policy refuses a device-local side (private memory); 1/2 keep their legacy meaning |
+| `OCHIN_INPLACE_MB` | 4096 | the most title bytes in place at once |
+| `OCHIN_INPLACE_PROBE` | 0 | 1: the probe and the openability census; 2: also opens one part |
+| `OCHIN_MEMORY_REPORT` | unset | forces (=1) or silences (=0) the placement ledger line |
 
 ## 7. The copies that remain, and why
 
@@ -240,7 +240,7 @@ Before any switch becomes a default, a run on the target NVIDIA driver must esta
 
 - that `OpenExistingHeapFromAddress1` is accepted for the title's private allocations and for our
   section views, what it pins and at what working-set cost;
-- the openable share of the real title's memory: run the census (`VICTORY_INPLACE_PROBE=1`) and
+- the openable share of the real title's memory: run the census (`OCHIN_INPLACE_PROBE=1`) and
   read the private/one-run/scattered split it prints;
 - that a placed copy's shader writes are seen by a CPU reader only after the wait, under the real
   relay and late waits (the declaration is unit-tested; the ordering under a live relay needs a
@@ -259,13 +259,13 @@ Before any switch becomes a default, a run on the target NVIDIA driver must esta
   by this branch.
 - Full `cargo test --workspace --locked` on GitHub Actions (Windows, WARP), from a temporary
   `ci/**` branch of the fork whose only extra file is the test workflow:
-  - this branch: the focused in-place tests PASS (15 of 15); `victory-gpu` lib **924 passed,
+  - this branch: the focused in-place tests PASS (15 of 15); `ochin-gpu` lib **924 passed,
     0 failed, 57 ignored**; every other test target passes; the only failures are the ones the
-    base commit has too - three `bcpack::oracle_parity_*` tests in victory-formats, five
-    `emit` tests in victory-shader, and `xtask`'s asset-policy
+    base commit has too - three `bcpack::oracle_parity_*` tests in ochin-formats, five
+    `emit` tests in ochin-shader, and `xtask`'s asset-policy
     `repository_passes_policy` (on a file this change does not touch).
   - baseline `829188e`, same workflow: the same nine failures (plus one flaky
-    `host::card_steps` test in that run); `victory-gpu` lib 914 passed.
+    `host::card_steps` test in that run); `ochin-gpu` lib 914 passed.
   - branch run: https://github.com/CwWwWwW/VIctory-NVIDIA/actions/runs/46269247875 ; baseline
     run: https://github.com/CwWwWwW/VIctory-NVIDIA/actions/runs/46267700603 . The documentation
     was amended after the tested source tip; no source changed after the run.

@@ -13,15 +13,15 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+ochin-core = { path = "crates/ochin-core" }
+ochin-pe = { path = "crates/ochin-pe" }
+ochin-loader = { path = "crates/ochin-loader" }
+ochin-hle = { path = "crates/ochin-hle" }
+ochin-gpu = { path = "crates/ochin-gpu" }
+ochin-shader = { path = "crates/ochin-shader" }
+ochin-formats = { path = "crates/ochin-formats" }
+ochin-pipeline = { path = "crates/ochin-pipeline" }
+ochin-game = { path = "crates/ochin-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -78,7 +78,7 @@ lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p ochin-nvidia --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

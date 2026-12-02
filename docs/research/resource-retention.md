@@ -7,7 +7,7 @@ The `resource_retention` example submits generated buffer copies and checks ever
 Build with the workspace's Windows toolchain. On Linux, use the same MSVC target with `cargo xwin build`.
 
 ```sh
-cargo build --locked --release -p victory-gpu --example resource_retention
+cargo build --locked --release -p ochin-gpu --example resource_retention
 ```
 
 Start a fresh process for each mode. Use `--small` to compare 64 KiB default buffers with the default 4 MiB buffers. The modes have the same upload, copy and verification work.

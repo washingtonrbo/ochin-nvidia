@@ -1,5 +1,5 @@
 use std::fs::File;
-#[path = "../../crates/victory-hle/src/modules/dstorage/native_dstorage.rs"]
+#[path = "../../crates/ochin-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 fn main() {
     let file=File::open(std::env::current_exe().unwrap()).unwrap();

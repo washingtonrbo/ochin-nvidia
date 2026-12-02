@@ -7,7 +7,7 @@ container through method 0x1f0, and those translate (see below). For 0x1c8 nothi
 was seen to take its place, and a share of the draws is dropped for want of a host
 pipeline (the "dropped N without a host pipeline" figure of the frame line; 3 % to
 29 % in the sessions looked at, which of it is 0x1c8 not counted).
-`VICTORY_DUMP_PSO=<dir>` saves the first 600
+`OCHIN_DUMP_PSO=<dir>` saves the first 600
 calls of each method as `<slot>-<call>.bin` (the description's 128 bytes, then for
 every (address, size) pair its address, size and bytes), and the log of an
 unimplemented call shows the first bytes of each part (`pairs=`).
@@ -19,9 +19,9 @@ parts the title keeps together in its own pipeline cache.
 
 Five pairs: registers (0x1c bytes), hash (0x14), GFX10 code, program metadata, then
 the registers again. They are the entries of an `FSPX` part, kinds 0, 1, 6 and 7
-(`victory_shader::native::fspx_program` documents them), so `create_loose_compute`
+(`ochin_shader::native::fspx_program` documents them), so `create_loose_compute`
 puts them into one, in a container with one `ACCC` part, and the pipeline goes on
-as any other. **It is off by default** (`VICTORY_LOOSE_COMPUTE=1` turns it on): the
+as any other. **It is off by default** (`OCHIN_LOOSE_COMPUTE=1` turns it on): the
 title does not go without a pipeline when 0x218 answers `E_NOTIMPL`, it makes the same
 compute pipeline from a container through method 0x1f0, and those containers translate
 far better than these parts do. A play session with the fallback (`=0`): 765 compute
@@ -42,7 +42,7 @@ channels (65; refused on purpose, a store of two channels says nothing about the
 view), an address not from a root parameter (52), a lane mask whose lanes depend on
 its own value (42), a structured buffer of unknown stride (24), a typed buffer
 store of some channels or at an offset (21).
-(`VICTORY_TEST_PSO_DIR=<dir> cargo test --release -p victory-gpu --lib -- --ignored
+(`OCHIN_TEST_PSO_DIR=<dir> cargo test --release -p ochin-gpu --lib -- --ignored
 --nocapture loose_compute_dumps_translate` counts them again.)
 
 ## 0x1c8: a graphics pipeline (not read)

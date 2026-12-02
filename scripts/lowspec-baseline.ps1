@@ -12,11 +12,11 @@ try {
         @{Args=@('fmt','--all','--','--check')},
         @{Args=@('clippy','--workspace','--all-targets','--locked','--','-D','warnings')},
         @{Args=@('test','--workspace','--locked')},
-        @{Args=@('build','--release','--locked','-p','victory')}
+        @{Args=@('build','--release','--locked','-p','ochin-nvidia')}
     )) {
         $a = $argsList.Args
         & cargo @a
         if ($LASTEXITCODE -ne 0) { throw "Baseline cargo $a failed with $LASTEXITCODE" }
     }
-    Write-Host "Unchanged baseline built at $dest\target\release\victory.exe"
+    Write-Host "Unchanged baseline built at $dest\target\release\ochin-nvidia.exe"
 } finally { Pop-Location; Write-Host "Baseline worktree retained: $dest" }

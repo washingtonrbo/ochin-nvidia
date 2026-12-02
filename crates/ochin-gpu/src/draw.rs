@@ -4400,9 +4400,6 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `OCHIN_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        if frame_pass && room && on_time >= 1024 {
-            crate::pool::note_load_burst(now);
-        }
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
@@ -4749,21 +4746,6 @@ impl State {
                 served = false;
                 break;
             }
-            // When the card is out of room (`!room` for relocating drained copies),
-            // require an existing block hole before modifying any slot or risking a new block.
-            if !baking && sync.is_none() && !required && !room {
-                let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
-                if let Some(View::Shader(wanted, _)) = wanted
-                    && crate::resource::title_fills(wanted as This)
-                    && crate::resource::made_copy(wanted as This).is_none()
-                    && let (None, true) =
-                        crate::pool::existing_only(|| crate::resource::host_resource(wanted as This))
-                {
-                    outcome(slot_outcome::HELD);
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
-                }
-            }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -5026,13 +5008,6 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
-        if frame_pass && crate::pool::compact_on() && (!room || on_time < 512) && !crate::pool::load_burst_active() {
-            let starts = crate::resource::drain_moves();
-            if !starts.is_empty() {
-                let due = host.texture_slots_regrow(&starts, frame);
-                crate::pool::note_moves(0, 0, 0, due as u64);
-            }
-        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

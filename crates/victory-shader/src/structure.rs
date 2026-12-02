@@ -57,7 +57,7 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
+    unique: Unique,
     memo: Map<(Bool, Bool, Bool), Bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
@@ -99,6 +99,86 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// Bits of a [`Unique`] slot that hold a node number: `MAX_NODES` is `1 << 21`.
+const SLOT_NODE_BITS: u32 = 21;
+const SLOT_NODE_MASK: u32 = (1 << SLOT_NODE_BITS) - 1;
+
+/// The node of each (variable, low, high) triple, found by open addressing over node numbers.
+/// A slot is four bytes: the node number in its low 21 bits and 11 bits of its triple's hash
+/// above them, so a probe past a slot of another triple does not read that node; 0 is an empty
+/// slot (node 0 is a constant, in no triple). Never more than half full.
+#[derive(Debug, Clone)]
+struct Unique {
+    slots: Vec<u32>,
+    /// One less than the number of slots, a power of two.
+    mask: usize,
+}
+
+const _: () = assert!(MAX_NODES == 1 << SLOT_NODE_BITS);
+
+impl Unique {
+    const START: usize = 1 << 10;
+
+    fn new() -> Self {
+        Unique {
+            slots: vec![0; Self::START],
+            mask: Self::START - 1,
+        }
+    }
+
+    fn hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+        let x = (u64::from(v) | u64::from(lo.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ (x >> 32) ^ u64::from(hi.0)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^ (x >> 32)
+    }
+
+    fn tag(hash: u64) -> u32 {
+        (hash >> 53) as u32
+    }
+
+    /// The node of `triple`, or the slot it goes in.
+    fn find(
+        &self,
+        nodes: &[(u32, Bool, Bool)],
+        triple: (u32, Bool, Bool),
+        hash: u64,
+    ) -> Result<Bool, usize> {
+        let tag = Self::tag(hash);
+        let mut at = hash as usize & self.mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return Err(at);
+            }
+            if slot >> SLOT_NODE_BITS == tag {
+                let node = slot & SLOT_NODE_MASK;
+                if nodes[node as usize] == triple {
+                    return Ok(Bool(node));
+                }
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    fn put(&mut self, at: usize, hash: u64, node: Bool) {
+        self.slots[at] = node.0 | Self::tag(hash) << SLOT_NODE_BITS;
+    }
+
+    /// Twice the slots, with every node (but the constants) in one.
+    fn grow(&mut self, nodes: &[(u32, Bool, Bool)]) {
+        let size = self.slots.len() * 2;
+        self.slots = vec![0; size];
+        self.mask = size - 1;
+        for (node, &(v, lo, hi)) in nodes.iter().enumerate().skip(2) {
+            let hash = Self::hash(v, lo, hi);
+            let mut at = hash as usize & self.mask;
+            while self.slots[at] != 0 {
+                at = (at + 1) & self.mask;
+            }
+            self.put(at, hash, Bool(node as u32));
+        }
+    }
+}
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -119,7 +199,7 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
+            unique: Unique::new(),
             memo: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
@@ -171,18 +251,24 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let hash = Unique::hash(v, lo, hi);
+        match self.unique.find(&self.nodes, (v, lo, hi), hash) {
+            Ok(found) => found,
+            Err(at) => {
+                if self.nodes.len() >= MAX_NODES {
+                    // The caller fails once it sees `overflow`.
+                    self.overflow = true;
+                    return Bool::FALSE;
+                }
+                let b = Bool(self.nodes.len() as u32);
+                self.nodes.push((v, lo, hi));
+                self.unique.put(at, hash, b);
+                if self.nodes.len() * 2 > self.unique.slots.len() {
+                    self.unique.grow(&self.nodes);
+                }
+                b
+            }
         }
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
-            self.overflow = true;
-            return Bool::FALSE;
-        }
-        let b = Bool(self.nodes.len() as u32);
-        self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.

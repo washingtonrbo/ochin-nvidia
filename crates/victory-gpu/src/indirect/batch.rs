@@ -56,9 +56,11 @@ uint load(uint source, uint at) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    // Load count, this thread's job, and the starting budget concurrently up front.
     uint count = jobs.Load(0);
+    uint4 job = jobs.Load4(16 + id.x * 16);
+    uint seen = budget.Load(0);
     bool active = id.x < count;
-    uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -70,7 +72,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -118,10 +119,36 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // Single-group fast path: when all jobs fit in the remaining budget,
+        // add once without spinning on a compare-exchange loop.
+        bool charged = false;
+        if (count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];

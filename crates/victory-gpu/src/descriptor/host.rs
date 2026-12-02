@@ -282,6 +282,12 @@ pub(crate) struct HostHeap {
     spanned: Slots,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
+    /// Whether this heap has its list in [`PAGE_WRITTEN`] (from its first
+    /// placed texture on; taken out when the heap goes).
+    page_writes_kept: std::sync::atomic::AtomicBool,
+    /// Physical-page writes retained for one-shot decoration/ped texture
+    /// bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default).
+    bake_page_written: Mutex<Vec<(u64, u64)>>,
     /// Hardware ray tracing (`VICTORY_HW_RT=1`): the title's slots holding a
     /// ray-tracing structure's view, by the console structure's address, so
     /// [`HostHeap::refresh_tlas`] points them at the host structure when it
@@ -1015,15 +1021,15 @@ impl Spans {
 /// Title memory written behind the guards' back whose bytes are there
 /// (DirectStorage's reads into physical pages, at the addresses the title
 /// has them mapped; `crate::watch::title_memory_written`), since a texture
-/// pass last took the ranges ([`page_written`]). Kept apart from
-/// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
-static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// pass last took the ranges ([`page_written`]), for each view heap that
+/// holds placed textures (by its `id`). Kept apart from [`REMAPPED`] so
+/// that what such writes do is counted by itself.
+///
+/// Each heap has its own list: the title binds more than one view heap,
+/// and with one list the first heap's pass took the ranges, so the placed
+/// textures of the others kept the bytes from before.
+static PAGE_WRITTEN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Since the start: such ranges kept for a pass; ranges dropped because no
 /// pass took them; slots of placed textures that held bytes of them when a
@@ -1054,19 +1060,21 @@ pub(crate) fn page_written(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut heaps = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    for ranges in heaps.values_mut() {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
@@ -3305,6 +3313,14 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if *self.page_writes_kept.get_mut() {
+            PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -3355,7 +3371,20 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        let (heap, count, size) = if null == 0 {
+        // A sampler heap has all 2,048 slots a host allows, whatever the title's count: shaders
+        // clamp a sampler index to 2,047, not to the bound heap's own count, so a smaller heap
+        // would let them read past its end. Slots past the title's count are null point samplers.
+        const SAMPLERS: u32 = 2048;
+        let (heap, count, size) = if sampler {
+            let count = count.min(SAMPLERS);
+            match make(SAMPLERS) {
+                Ok(heap) => (heap, count, SAMPLERS),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -3473,6 +3502,8 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            page_writes_kept: std::sync::atomic::AtomicBool::new(false),
+            bake_page_written: Mutex::default(),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -3834,7 +3865,12 @@ impl HostHeap {
         } else {
             self.queue(super::queue_site::OTHER).writes
         };
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let written = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.id)
+            .is_some_and(|ranges| !ranges.is_empty());
+        let baked = !self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         // This heap's cursor, then the history under one lock in that order
         // (`refresh_remapped` does the same): a range another heap took is
         // still news here.
@@ -3843,7 +3879,7 @@ impl HostHeap {
             let history = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
             history.latest != cursor
         };
-        (writes, remapped || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, remapped || written || baked)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -4017,14 +4053,19 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.id)
+            .map(std::mem::take)
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner());
             kept.extend(ranges);
             if kept.len() > 256 {
                 join(&mut kept);
@@ -4042,7 +4083,7 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
@@ -5178,6 +5219,9 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if !self.page_writes_kept.swap(true, Relaxed) {
+                        PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).entry(self.id).or_default();
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -7851,6 +7895,22 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified above; `last` and `records` have equal length.
+        unsafe { changed_records_avx2_32(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+fn changed_records_scalar(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<u32>,
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -7866,19 +7926,106 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_avx2_32(
+    last: &mut [u8],
+    records: &[u8],
+    first: u32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_storeu_si256,
+    };
+
+    let count = last.len() / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+
+    // Four 32-byte descriptor records (128 bytes) per iteration: one combined
+    // equality check on the fast path, and direct stores of the already-loaded
+    // vectors when any record differs.
+    while i + 4 <= count {
+        let base = i * 32;
+        // SAFETY: `i + 4 <= count`, so `base + 128 <= last.len() == records.len()`.
+        unsafe {
+            let o0 = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n0 = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            let o1 = _mm256_loadu_si256(dst.add(base + 32) as *const __m256i);
+            let n1 = _mm256_loadu_si256(src.add(base + 32) as *const __m256i);
+            let o2 = _mm256_loadu_si256(dst.add(base + 64) as *const __m256i);
+            let n2 = _mm256_loadu_si256(src.add(base + 64) as *const __m256i);
+            let o3 = _mm256_loadu_si256(dst.add(base + 96) as *const __m256i);
+            let n3 = _mm256_loadu_si256(src.add(base + 96) as *const __m256i);
+
+            let e0 = _mm256_cmpeq_epi8(o0, n0);
+            let e1 = _mm256_cmpeq_epi8(o1, n1);
+            let e2 = _mm256_cmpeq_epi8(o2, n2);
+            let e3 = _mm256_cmpeq_epi8(o3, n3);
+            let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+            if _mm256_movemask_epi8(all) != -1 {
+                if _mm256_movemask_epi8(e0) != -1 {
+                    _mm256_storeu_si256(dst.add(base) as *mut __m256i, n0);
+                    out.push(first + i as u32);
+                }
+                if _mm256_movemask_epi8(e1) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 32) as *mut __m256i, n1);
+                    out.push(first + (i + 1) as u32);
+                }
+                if _mm256_movemask_epi8(e2) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 64) as *mut __m256i, n2);
+                    out.push(first + (i + 2) as u32);
+                }
+                if _mm256_movemask_epi8(e3) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 96) as *mut __m256i, n3);
+                    out.push(first + (i + 3) as u32);
+                }
+            }
+        }
+        i += 4;
+    }
+
+    while i < count {
+        let base = i * 32;
+        // SAFETY: `i < count`, so `base + 32 <= last.len() == records.len()`.
+        unsafe {
+            let o = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(o, n)) != -1 {
+                _mm256_storeu_si256(dst.add(base) as *mut __m256i, n);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_scalar};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 1),
+            (32, 3),
+            (32, 4),
+            (32, 5),
+            (32, 17),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
                 (seed >> 33) as usize
             };
             let mut last: Vec<u8> = (0..step * count).map(|_| random() as u8).collect();
+            let mut last_scalar = last.clone();
             let mut now = last.clone();
             let mut differ = Vec::new();
             for slot in 0..count {
@@ -7888,12 +8035,58 @@ mod changed_records_tests {
                 }
             }
             let mut out = Vec::new();
+            let mut out_scalar = Vec::new();
             changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records_scalar(&mut last_scalar, &now, step, 1000, &mut out_scalar);
             assert_eq!(out, differ);
+            assert_eq!(out, out_scalar);
             assert_eq!(last, now);
+            assert_eq!(last, last_scalar);
             out.clear();
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: cargo test --release -p leonida-gpu --lib changed_records_bench -- --ignored --nocapture"]
+    fn changed_records_bench() {
+        const SLOTS: usize = 400_000;
+        const STEP: usize = 32;
+        const ROUNDS: usize = 50;
+        let base: Vec<u8> = (0..SLOTS * STEP).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        for (label, dirty_every) in [("0% dirty", 0usize), ("10% dirty (40k/frame)", 10), ("100% dirty", 1)] {
+            let mut now = base.clone();
+            if dirty_every > 0 {
+                for s in (0..SLOTS).step_by(dirty_every) {
+                    now[s * STEP + (s % STEP)] ^= 0x5A;
+                }
+            }
+            let mut out_s = Vec::with_capacity(SLOTS);
+            let mut out_v = Vec::with_capacity(SLOTS);
+            let mut t_scalar = std::time::Duration::ZERO;
+            let mut t_avx2 = std::time::Duration::ZERO;
+            for _ in 0..ROUNDS {
+                let mut last_s = base.clone();
+                out_s.clear();
+                let t0 = std::time::Instant::now();
+                changed_records_scalar(&mut last_s, &now, STEP, 0, &mut out_s);
+                t_scalar += t0.elapsed();
+
+                let mut last_v = base.clone();
+                out_v.clear();
+                let t1 = std::time::Instant::now();
+                changed_records(&mut last_v, &now, STEP, 0, &mut out_v);
+                t_avx2 += t1.elapsed();
+
+                assert_eq!(out_s, out_v);
+            }
+            let s_us = t_scalar.as_secs_f64() * 1e6 / ROUNDS as f64;
+            let v_us = t_avx2.as_secs_f64() * 1e6 / ROUNDS as f64;
+            eprintln!(
+                "changed_records ({label}, 400k x 32B): scalar={s_us:.1} us/frame, avx2={v_us:.1} us/frame, speedup={:.2}x",
+                s_us / v_us
+            );
         }
     }
 }

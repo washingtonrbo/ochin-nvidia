@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Linux stand-in for scripts/get-mfg-unlocker.ps1, which needs Windows PowerShell. Fetches MFG
 # Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT-licensed mod, about 5 MB) into a
-# Wine/Proton prefix's %LOCALAPPDATA%\victory\mfg-unlocker, where ochin-nvidia.exe looks for it with
+# Wine/Proton prefix's %LOCALAPPDATA%\darner\mfg-unlocker, where ochin-nvidia.exe looks for it with
 # F1's MFG UNLOCKER on. It lets DLSS Frame Generation run on GeForce RTX 20 and 30 cards, which
 # NVIDIA does not support; it is not part of this repository. Release v1.7.2 is pinned: the zip and
 # the DLL in it are checked against the same SHA-256 values as get-mfg-unlocker.ps1, and nothing
@@ -21,7 +21,7 @@ url="https://github.com/dashdogy/MFG-Unlocker/releases/download/v$version/MFGUnl
 
 user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
-dir=$prefix/drive_c/users/$user/AppData/Local/victory/mfg-unlocker
+dir=$prefix/drive_c/users/$user/AppData/Local/darner/mfg-unlocker
 target=$dir/MFGUnlocker.dll
 if [[ -f $target ]] && [[ $(sha256sum "$target" | cut -d' ' -f1) == "$module" ]]; then
     echo "MFG Unlocker $version is already in $dir"; exit 0
@@ -67,4 +67,4 @@ if compgen -G "$dir/LICENSE*" >/dev/null || compgen -G "$dir/NOTICE*" >/dev/null
 else
     echo "  in $dir (the zip carries no licence file: MIT, github.com/dashdogy/MFG-Unlocker/blob/main/LICENSE)"
 fi
-echo "Turn it on in the game: F1, MFG UNLOCKER, ON (or victory play --set OCHIN_MFG_UNLOCKER=1)."
+echo "Turn it on in the game: F1, MFG UNLOCKER, ON (or darner play --set OCHIN_MFG_UNLOCKER=1)."

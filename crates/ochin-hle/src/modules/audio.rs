@@ -924,7 +924,7 @@ fn wake_decoder() {
                 .map_or(1, |p| p.clamp(-2, 2));
             tracing::info!(priority, "XMA decoder: thread (OCHIN_XMA_PRIORITY)");
             std::thread::Builder::new()
-                .name("victory XMA decoder".into())
+                .name("darner XMA decoder".into())
                 .spawn(move || {
                     #[cfg(windows)]
                     if priority != 0 {

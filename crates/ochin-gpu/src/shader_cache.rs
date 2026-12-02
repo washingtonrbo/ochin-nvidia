@@ -71,7 +71,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `OCHIN_HDR_CLAMP=0`, `OCHIN_SAMPLED_MARKS=1` or `OCHIN_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 53] = [
+    "OCHIN_EXACT64",
     "OCHIN_WAVE_WIDE",
     "OCHIN_WATER_VOLUME_PORTALS",
     "OCHIN_WAVE_DEEP_SKIPS",
@@ -114,11 +115,16 @@ const KEYED: [&str; 47] = [
     "OCHIN_WAVE_FOLDED",
     "OCHIN_WAVE_FOLDED_ONLY",
     "OCHIN_WAVE_FOLDED_SKIP",
+    "OCHIN_WAVE_FOLDED_FIRST",
     "OCHIN_WAVE_PAIR",
     "OCHIN_WAVE_PAIR_NOT",
     "OCHIN_MINMAX_NONZERO",
     "OCHIN_MED3_CLAMP",
     "OCHIN_VMEM_ALIGN4",
+    "OCHIN_LEGACY_MUL_FORMS",
+    "OCHIN_GUARD_LIVENESS",
+    "OCHIN_LDS_BATCH",
+    "OCHIN_PAIR_FIRST",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -150,7 +156,7 @@ fn build() -> [u8; 32] {
         }
         // `OCHIN_BVH_MISS` is in that list by its value, but whether rays
         // miss every node is that and the title's builder being off
-        // (`ochin_shader::emit::bvh_miss`). `victory play` sets the switch
+        // (`ochin_shader::emit::bvh_miss`). `darner play` sets the switch
         // always and the menu's RAY TRACING sets the builder: under one key
         // a run with the builder was served the translations of the runs
         // without it, and a run without it those of a run with. Keyed only
@@ -239,7 +245,7 @@ pub(crate) fn translation() -> [u8; 32] {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`victory shaders`): whether it was there already, or why it does
+/// for it (`darner shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
@@ -1086,6 +1092,8 @@ mod tests {
             "OCHIN_SHADER_SOURCE_HASH",
             "OCHIN_SHADER_SWITCHES",
             "OCHIN_REQUIRE_HW_GPU",
+            // (the lane-exact model's tests: where the console programs are)
+            "OCHIN_EXACT64_SHADERS",
         ];
         let read: Vec<&str> = ochin_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"OCHIN_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
@@ -1123,7 +1131,7 @@ mod tests {
 
     const KEY_CHILD: &str = "OCHIN_CACHE_KEY_CHILD";
 
-    /// `victory play` sets `OCHIN_BVH_MISS=1` in every run, and the menu's
+    /// `darner play` sets `OCHIN_BVH_MISS=1` in every run, and the menu's
     /// RAY TRACING sets `OCHIN_BVH_BUILDER=1` beside it, which turns the
     /// misses off in the translator. The two runs had one key: each was
     /// served the other's translations.

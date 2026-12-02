@@ -211,8 +211,27 @@ pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Op
         .iter()
         .filter_map(|&mode| optimal(mode).map(|size| (mode, size)))
         .filter(|&(_, size)| size[0] >= render[0] && size[1] >= render[1] && size[0] <= output[0] && size[1] <= output[1])
-        .min_by_key(|&(_, size)| u64::from(size[0]) * u64::from(size[1]))
+        // Of modes with the same size, the one whose own scale is nearest the render's:
+        // with the NVIDIA App's DLSS override on, the library answers one size for every
+        // mode, and the first of them, DLAA, was passed for a scene of Quality's size
+        // (codeberg #43).
+        .min_by_key(|&(mode, size)| {
+            let asked = render[0] as f32 / output[0] as f32;
+            (u64::from(size[0]) * u64::from(size[1]), ((asked - nominal_scale(mode)).abs() * 1000.0) as u32)
+        })
         .map(|(mode, _)| mode)
+}
+
+/// The share of the output's width a mode renders by itself.
+fn nominal_scale(mode: u32) -> f32 {
+    match mode {
+        abi::DLSS_DLAA => 1.0,
+        abi::DLSS_ULTRA_QUALITY => 0.77,
+        abi::DLSS_MAX_QUALITY => 0.667,
+        abi::DLSS_BALANCED => 0.58,
+        abi::DLSS_MAX_PERFORMANCE => 0.5,
+        _ => 0.333,
+    }
 }
 
 // FidelityFX API upscale flags (`FFX_UPSCALE_ENABLE_*`).
@@ -464,6 +483,10 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+        // One size for every mode (the NVIDIA App's override): the mode of the render's scale.
+        assert_eq!(pick_mode([1706, 960], out, |_| Some(out)), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_mode([1280, 720], out, |_| Some(out)), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode(out, out, |_| Some(out)), Some(abi::DLSS_DLAA));
     }
 
     /// Series S has no DLAA: its title stops with the scene at that scale.
@@ -491,7 +514,8 @@ mod tests {
         assert_eq!(pick_mode([960, 540], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), None);
         assert_eq!(one_size_for_all(&fixed), Some([640, 360]));
         assert_eq!(Mode::of_size([640, 360], out), Some(Mode::UltraPerformance));
-        assert_eq!(pick_mode([640, 360], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), Some(MODES[0]));
+        // (Of modes with one size, the one of the scene's own scale: a third of the output.)
+        assert_eq!(pick_mode([640, 360], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), Some(abi::DLSS_ULTRA_PERFORMANCE));
         // Sizes of their own, a missing answer or a single mode: not one size.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         let own: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, s(m))).collect();

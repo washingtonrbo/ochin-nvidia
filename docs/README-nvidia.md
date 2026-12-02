@@ -1,18 +1,20 @@
-# VIctory-NVIDIA
+# Darner
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. VIctory-NVIDIA is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+Darner is an emulator for Xbox Series X|S games on Windows PCs: it runs a game's own code natively and
+emulates the console's system and graphics, from files **you** supply. It began as a fork of
+VIctory. Darner is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
-> **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. VIctory-NVIDIA is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
+> **This repository contains no game files, code or assets.** You need a game you own, dumped by you from your
+> own console, and we only give help for legally obtained and dumped games. Darner is not affiliated with or
+> endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA.
 > See [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Where it stands
 
 Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the Xbox Series
-build **v1.0.2.1** of the title, Series X profile, 2560x1440 output, DLSS Quality. Frame times are the layer's
+the title's Xbox Series build, Series X profile, 2560x1440 output, DLSS Quality. Frame times are the layer's
 own count, in the opening scenes unless noted.
 
 | | Frame time |
@@ -42,7 +44,7 @@ What is known to be wrong:
 - An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
   hardware-accelerated GPU scheduling on). Any Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the
   layer without DLSS.
-- **Your own dump** of the title's Xbox Series build v1.0.2.1 (the folder with `game_scarlett_master.exe`).
+- **Your own dump** of the title's Xbox Series build (the folder with `game_scarlett_master.exe`).
   Other builds may start, but the image patches (1440p output, FidelityFX path, frame rate) check every byte
   they change and leave a differing build alone.
 - [Rust](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`; rustup fetches it), and the
@@ -53,8 +55,8 @@ What is known to be wrong:
 ## Build
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone https://codefloe.com/TrustNo1/Darner
+cd Darner
 cargo build --release --locked -p ochin-nvidia
 ```
 
@@ -73,7 +75,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
    <https://github.com/NVIDIA-RTX/Streamline/releases> (tested: `streamline-sdk-v2.14.16.zip`; it comes under
-   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point VIctory-NVIDIA
+   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point Darner
    at its `bin\x64` folder:
 
    ```powershell
@@ -83,7 +85,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    Check it without the title: `target\release\ochin-nvidia.exe upscaler-check --device` (and `--present` for Frame
    Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
-3. **Translate the shaders ahead** (a few minutes, once per new build of VIctory-NVIDIA):
+3. **Translate the shaders ahead** (a few minutes, once per new build of Darner):
 
    ```powershell
    $env:OCHIN_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
@@ -109,7 +111,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
 monitor the game is on).
 
-Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Close the game window to quit.
+Logs go to `%LOCALAPPDATA%\darner\logs`, saves to `%LOCALAPPDATA%\darner\data`. Close the game window to quit.
 
 ### Warming up (once per build or driver)
 
@@ -126,7 +128,7 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `OCHIN_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-nvidia.ps1`; these are the ones VIctory-NVIDIA added or changed:
+`scripts/play-nvidia.ps1`; these are the ones Darner added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
@@ -166,25 +168,27 @@ checks the asset policy.
 A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
 commit and its author.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
+- **VIctory** by Marvisak and its contributors: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**: the submission line, write
+- **fxceless/victory-fork** and the people whose pull requests it carries.
+- **avatarmanz/VIctory-7900XTX**: the submission line, write
   guards, relay and much of the speed work this fork starts from.
-- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: the base this fork was taken from.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: native 1440p output, the FidelityFX path on Series X,
+- **codec-d/cool_fox**: the base this fork was taken from.
+- **DexNom/VIctory**: native 1440p output, the FidelityFX path on Series X,
   ray tracing fixes.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the light estimate, renderer
+- **Belobug/VIctory-Belobug-AMD**: the light estimate, renderer
   ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
   their source.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**
+- **FQY55kai/ZJOU-DARNER**, **myokex/victory-amd**
   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
-  layer; no code of it is here.
+  layer. One part was ported from it (the decoder and emulation of console-only CPU instructions,
+  `crates/ochin-loader/src/console_insn.rs`); its licence does not combine with this project's, so
+  that part is to be replaced or removed.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
 - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
+GPL-3.0-or-later, as Darner. See [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).

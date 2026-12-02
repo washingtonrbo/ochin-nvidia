@@ -1,4 +1,4 @@
-# Starts the title on VIctory-NVIDIA with settings worked out for THIS PC: the processor's fast and slow cores,
+# Starts the title on Darner with settings worked out for THIS PC: the processor's fast and slow cores,
 # the card and its memory, how much memory Windows can still commit, the disk, the monitor. A wrapper around
 # `ochin-nvidia.exe play`; the layer and the title's files are not changed.
 #
@@ -20,7 +20,7 @@
 #   4. While the game runs: makes its window borderless full screen at the monitor's size (one game pixel per
 #      screen pixel) and, with -Cores pcores, keeps the title's threads on the fast cores; again after a
 #      restart from the F1 menu.
-#   5. After it closes: a summary of the run's log, and a line in %LOCALAPPDATA%\victory\rig-runs.csv so runs
+#   5. After it closes: a summary of the run's log, and a line in %LOCALAPPDATA%\darner\rig-runs.csv so runs
 #      with different settings can be compared.
 #
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads files without a BOM as ANSI).
@@ -30,7 +30,7 @@ param(
     # game_dir, else asked.
     [string]$Exe,
     # ochin-nvidia.exe. Not given: the last one used, the one beside the title, else target\release here.
-    [string]$Victory,
+    [string]$Darner,
     # Only the checks, the settings and the command; nothing is started.
     [switch]$Check,
     # Only the summary of the newest run's log (or of -Log).
@@ -189,7 +189,7 @@ function Set-StateValue($state, [string]$name, $value) {
 # ---------------------------------------------------------------------------------------------------------------
 # The PC
 # ---------------------------------------------------------------------------------------------------------------
-function Get-Rig([string]$gameExe, [string]$victoryExe) {
+function Get-Rig([string]$gameExe, [string]$darnerExe) {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $build = [Environment]::OSVersion.Version.Build
@@ -257,8 +257,8 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
     }
 
     $agility = $null
-    if ($victoryExe) {
-        $core = Join-Path (Split-Path $victoryExe -Parent) 'D3D12\D3D12Core.dll'
+    if ($darnerExe) {
+        $core = Join-Path (Split-Path $darnerExe -Parent) 'D3D12\D3D12Core.dll'
         if (Test-Path -LiteralPath $core) { $agility = (Get-Item -LiteralPath $core).VersionInfo.FileVersion }
     }
 
@@ -291,7 +291,7 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
 
 # Every ochin-nvidia.exe, what it is (game: `play` / `run`; preload; warm: a pipeline worker or a warm run; other)
 # and whether it was left behind: a game without a window, or a preload or warm process whose parent is gone.
-function Get-VictoryProcesses {
+function Get-DarnerProcesses {
     $all = @(Get-CimInstance Win32_Process -Filter "Name='ochin-nvidia.exe'" -ErrorAction SilentlyContinue)
     $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
     foreach ($w in $all) {
@@ -334,15 +334,15 @@ function Show-Rig($rig) {
 # ---------------------------------------------------------------------------------------------------------------
 # Checks
 # ---------------------------------------------------------------------------------------------------------------
-function Test-Rig($rig, [string]$victoryExe) {
+function Test-Rig($rig, [string]$darnerExe) {
     Write-Host ''
     Write-Host 'Checks' -ForegroundColor Cyan
 
     # A game process left behind (the F1 menu's SAVE AND RESTART can leave one without a window) holds its memory.
-    # So can the shader preload's pipeline workers (`victory warm`) when their parent was closed or killed. Only
+    # So can the shader preload's pipeline workers (`darner warm`) when their parent was closed or killed. Only
     # those left behind are offered to be ended: a game with its window, or a preload or warm run whose parent
     # is still there (started by hand, or by a build or test elsewhere), is someone's work in progress.
-    $left = @(Get-VictoryProcesses)
+    $left = @(Get-DarnerProcesses)
     if ($left.Count) {
         foreach ($v in $left) {
             $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
@@ -698,7 +698,7 @@ function Read-PreloadChoice([string]$question) {
 # -Summary: no start
 # ---------------------------------------------------------------------------------------------------------------
 if ($Summary) {
-    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
+    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'darner-nvidia*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
     if (-not $path) { Write-Host "No run logs in $(Join-Path $vhome 'logs')."; return }
     Show-RunSummary (Get-RunSummary $path)
     if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host "Earlier runs: $runsFile (-Compare compares them)" }
@@ -729,12 +729,12 @@ if (-not $game -and $interactive) {
 if (-not $game) { Write-Host 'No game_scarlett_master.exe: give it with -Exe (it is remembered), or set OCHIN_GAME_DIR.'; exit 2 }
 
 $runner = $null
-foreach ($c in @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path (Split-Path $game -Parent) 'ochin-nvidia.exe'), (Join-Path $repo 'target\release\ochin-nvidia.exe'))) {
+foreach ($c in @($Darner, $(if ($state.PSObject.Properties['darner']) { $state.darner }), (Join-Path (Split-Path $game -Parent) 'ochin-nvidia.exe'), (Join-Path $repo 'target\release\ochin-nvidia.exe'))) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $runner = (Resolve-Path -LiteralPath $c).Path; break }
 }
 if (-not $runner) { Write-Host "No ochin-nvidia.exe: put the release's ochin-nvidia.exe beside $game, or build it (cargo build --release --locked -p ochin-nvidia)."; exit 2 }
 Set-StateValue $state 'exe' $game
-Set-StateValue $state 'victory' $runner
+Set-StateValue $state 'darner' $runner
 
 $rig = Get-Rig $game $runner
 Show-Rig $rig
@@ -815,14 +815,14 @@ $watchScript = {
     $tick = 0
     while (-not $Sync.Stop) {
         $gameMB = 0; $games = 0
-        foreach ($p in @(Get-Process victory -ErrorAction SilentlyContinue)) {
+        foreach ($p in @(Get-Process darner -ErrorAction SilentlyContinue)) {
             $path = $null
             try { $path = $p.Path } catch { }
             if ($path -ne $RunnerPath) { continue }
             $st = $seen[$p.Id]
             if (-not $st) {
                 $cmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
-                # preload: `victory preload`; warm: its pipeline workers; game: `play` or `run`.
+                # preload: `darner preload`; warm: its pipeline workers; game: `play` or `run`.
                 $kind = if ($cmd -match '\spreload\s') { 'preload' } elseif ($cmd -match '\swarm(\s|$)') { 'warm' } else { 'game' }
                 $st = @{ Kind = $kind; Proc = $null; Reported = $false; Pinned = $false; Window = [IntPtr]::Zero; WindowAt = $null; FramesAt = $null; Done = $false }
                 # The preload's own process is held, so that its exit code can be read once it ends: 0 when every
@@ -843,7 +843,7 @@ $watchScript = {
             # this process's log shows frames being presented, and some seconds after that.
             if ($MakeBorderless -and -not $st.Done) {
                 if (-not $st.FramesAt) {
-                    $own = Get-ChildItem $LogsDir -Filter "victory-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    $own = Get-ChildItem $LogsDir -Filter "ochin-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
                     if ($own -and (Select-String -LiteralPath $own.FullName -Pattern 'frame times:' -SimpleMatch -List -ErrorAction SilentlyContinue)) { $st.FramesAt = Get-Date }
                 }
                 $h = $p.MainWindowHandle
@@ -896,7 +896,7 @@ Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -Foregroun
 }
 $code = $LASTEXITCODE
 # A restart from the F1 menu (or the first start's warm-up) is a new ochin-nvidia.exe: wait for it as well.
-while (@(Get-Process victory -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
@@ -927,7 +927,7 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'ochin-nvidia-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s

@@ -14,21 +14,21 @@
 use std::sync::OnceLock;
 
 std::arch::global_asm!(
-    ".globl victory_safe_copy",
-    ".globl victory_safe_copy_at",
-    ".globl victory_safe_copy_after",
-    ".globl victory_safe_copy_failed",
+    ".globl darner_safe_copy",
+    ".globl darner_safe_copy_at",
+    ".globl darner_safe_copy_after",
+    ".globl darner_safe_copy_failed",
     // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
     // ([`small_copy`]); eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
-    "victory_safe_copy:",
+    "darner_safe_copy:",
     "mov r10, rsi",
     "mov r11, rdi",
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
-    "victory_safe_copy_at:",
+    "darner_safe_copy_at:",
     // Under 1 KiB (`OCHIN_SMALL_COPY`, on by default): 16-byte SSE2 moves,
     // then 8-byte ones and single bytes, all inside the fault range, so a
     // fault leaves through the failing exit as one in `rep movsb` does.
@@ -62,7 +62,7 @@ std::arch::global_asm!(
     "jae 14b",
     "15:",
     "test rcx, rcx",
-    "jz victory_safe_copy_after",
+    "jz darner_safe_copy_after",
     "16:",
     "mov al, byte ptr [rsi]",
     "mov byte ptr [rdi], al",
@@ -70,27 +70,27 @@ std::arch::global_asm!(
     "inc rdi",
     "dec rcx",
     "jnz 16b",
-    "jmp victory_safe_copy_after",
+    "jmp darner_safe_copy_after",
     "17:",
     "rep movsb",
-    "victory_safe_copy_after:",
+    "darner_safe_copy_after:",
     "mov eax, 1",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
-    "victory_safe_copy_failed:",
+    "darner_safe_copy_failed:",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
-    ".globl victory_safe_put",
-    ".globl victory_safe_put_at",
-    ".globl victory_safe_put_after",
-    ".globl victory_safe_put_failed",
+    ".globl darner_safe_put",
+    ".globl darner_safe_put_at",
+    ".globl darner_safe_put_after",
+    ".globl darner_safe_put_failed",
     // rcx destination, rdx what was there, r8 what is to be there, r9 blocks
     // of eight dwords: stores the dwords in which the two differ, and no
     // other byte. eax: whether all could be stored.
-    "victory_safe_put:",
+    "darner_safe_put:",
     "test r9, r9",
     "jz 4f",
     "vpcmpeqd ymm3, ymm3, ymm3",
@@ -101,9 +101,9 @@ std::arch::global_asm!(
     "cmp eax, 255",
     "je 3f",
     "vpxor ymm2, ymm2, ymm3",
-    "victory_safe_put_at:",
+    "darner_safe_put_at:",
     "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
-    "victory_safe_put_after:",
+    "darner_safe_put_after:",
     "nop",
     "3:",
     "add rcx, 32",
@@ -115,14 +115,14 @@ std::arch::global_asm!(
     "4:",
     "mov eax, 1",
     "ret",
-    "victory_safe_put_failed:",
+    "darner_safe_put_failed:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
-    ".globl victory_safe_merge",
-    ".globl victory_safe_merge_at",
-    ".globl victory_safe_merge_after",
-    ".globl victory_safe_merge_failed",
+    ".globl darner_safe_merge",
+    ".globl darner_safe_merge_at",
+    ".globl darner_safe_merge_after",
+    ".globl darner_safe_merge_failed",
     // rcx title memory, rdx what the card holds, r8 what it held when last
     // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
     // a byte of the second differs from the third, it goes into title memory
@@ -131,7 +131,7 @@ std::arch::global_asm!(
     // is written. rax: the blocks left when a page of title memory could not
     // be read or written (0: all done). The counts: blocks in which the
     // second and third differed, dwords stored in title memory.
-    "victory_safe_merge:",
+    "darner_safe_merge:",
     "xor r10d, r10d",
     "xor r11d, r11d",
     "test r9, r9",
@@ -143,7 +143,7 @@ std::arch::global_asm!(
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
     "je 5f",
-    "victory_safe_merge_at:",
+    "darner_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
     "vpcmpeqd ymm4, ymm3, ymm2",
@@ -157,7 +157,7 @@ std::arch::global_asm!(
     "jmp 7f",
     "3:",
     "vmovdqu ymmword ptr [rcx], ymm3",
-    "victory_safe_merge_after:",
+    "darner_safe_merge_after:",
     "7:",
     "popcnt eax, eax",
     "add r11, rax",
@@ -171,30 +171,30 @@ std::arch::global_asm!(
     "dec r9",
     "jnz 2b",
     "6:",
-    "victory_safe_merge_failed:",
+    "darner_safe_merge_failed:",
     "vzeroupper",
     "mov rax, qword ptr [rsp + 40]",
     "mov qword ptr [rax], r10",
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
-    ".globl victory_safe_changed",
-    ".globl victory_safe_changed_at",
-    ".globl victory_safe_changed_after",
-    ".globl victory_safe_changed_failed",
+    ".globl darner_safe_changed",
+    ".globl darner_safe_changed_at",
+    ".globl darner_safe_changed_after",
+    ".globl darner_safe_changed_failed",
     // rcx title memory, rdx what was last seen there, r8 records of 32
     // bytes, r9 a bit per record (zeroed by the caller): each record of
     // title memory is read once; where it differs from the one last seen it
     // goes over that one, and then its bit is set. eax: whether all could
     // be read (where one could not, those before it are done).
-    "victory_safe_changed:",
+    "darner_safe_changed:",
     "xor r10d, r10d",
     "test r8, r8",
     "jz 3f",
     "2:",
-    "victory_safe_changed_at:",
+    "darner_safe_changed_at:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
-    "victory_safe_changed_after:",
+    "darner_safe_changed_after:",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
@@ -211,29 +211,29 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov eax, 1",
     "ret",
-    "victory_safe_changed_failed:",
+    "darner_safe_changed_failed:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
-    fn victory_safe_copy_at();
-    fn victory_safe_copy_after();
-    fn victory_safe_copy_failed();
-    fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
-    fn victory_safe_put_at();
-    fn victory_safe_put_after();
-    fn victory_safe_put_failed();
-    fn victory_safe_merge(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
-    fn victory_safe_merge_at();
-    fn victory_safe_merge_after();
-    fn victory_safe_merge_failed();
-    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
-    fn victory_safe_changed_at();
-    fn victory_safe_changed_after();
-    fn victory_safe_changed_failed();
+    fn darner_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
+    fn darner_safe_copy_at();
+    fn darner_safe_copy_after();
+    fn darner_safe_copy_failed();
+    fn darner_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
+    fn darner_safe_put_at();
+    fn darner_safe_put_after();
+    fn darner_safe_put_failed();
+    fn darner_safe_merge(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
+    fn darner_safe_merge_at();
+    fn darner_safe_merge_after();
+    fn darner_safe_merge_failed();
+    fn darner_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn darner_safe_changed_at();
+    fn darner_safe_changed_after();
+    fn darner_safe_changed_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -250,7 +250,7 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     assert!(bits.len() >= records.div_ceil(64));
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    unsafe { darner_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
 /// What [`merge`] did.
@@ -320,7 +320,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = darner_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -329,7 +329,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = unsafe { darner_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -399,7 +399,7 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     if blocks > 0 {
         // SAFETY: the two slices hold the blocks; the destination's faults
         // leave through the failing exit.
-        all &= unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
+        all &= unsafe { darner_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
     }
     let single = |from: usize, to: usize| {
         let mut all = true;
@@ -442,7 +442,7 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
+    unsafe { darner_safe_copy(dst, src, len, small_copy()) != 0 }
 }
 
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
@@ -459,26 +459,26 @@ fn small_copy() -> usize {
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
-    let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
+    let (from, to) = (darner_safe_copy_at as *const () as usize, darner_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(victory_safe_copy_failed as *const () as usize);
+        return Some(darner_safe_copy_failed as *const () as usize);
     }
-    let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
+    let (from, to) = (darner_safe_put_at as *const () as usize, darner_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(victory_safe_put_failed as *const () as usize);
+        return Some(darner_safe_put_failed as *const () as usize);
     }
-    let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
+    let (from, to) = (darner_safe_changed_at as *const () as usize, darner_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(victory_safe_changed_failed as *const () as usize);
+        return Some(darner_safe_changed_failed as *const () as usize);
     }
-    let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    let (from, to) = (darner_safe_merge_at as *const () as usize, darner_safe_merge_after as *const () as usize);
+    (from..to).contains(&at).then_some(darner_safe_merge_failed as *const () as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
         VirtualFree, VirtualProtect,
     };

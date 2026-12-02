@@ -177,6 +177,7 @@ fn pass() -> Option<&'static Pass> {
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })?;
+                crate::cardledger::descriptors(&views);
                 Ok(Pass {
                     root,
                     vs,

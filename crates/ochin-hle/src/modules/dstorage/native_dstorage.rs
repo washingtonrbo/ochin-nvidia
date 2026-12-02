@@ -15,17 +15,17 @@ unsafe extern "system" {
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
-        let path = std::env::current_exe().ok()?.parent()?.join("victory-dstorage-bridge.dll");
+        let path = std::env::current_exe().ok()?.parent()?.join("darner-dstorage-bridge.dll");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Absolute path plus restricted search for its dependencies; module is
         // deliberately retained for process lifetime, including thread locals.
         let lib = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x1000) };
         if lib.is_null() { return None; }
-        let open = unsafe { GetProcAddress(lib, c"victory_ds_open".as_ptr()) };
-        let read = unsafe { GetProcAddress(lib, c"victory_ds_read".as_ptr()) };
-        let close = unsafe { GetProcAddress(lib, c"victory_ds_close".as_ptr()) };
+        let open = unsafe { GetProcAddress(lib, c"darner_ds_open".as_ptr()) };
+        let read = unsafe { GetProcAddress(lib, c"darner_ds_read".as_ptr()) };
+        let close = unsafe { GetProcAddress(lib, c"darner_ds_close".as_ptr()) };
         if open.is_null() || read.is_null() || close.is_null() { return None; }
-        let limits = unsafe { GetProcAddress(lib, c"victory_ds_get_limits".as_ptr()) };
+        let limits = unsafe { GetProcAddress(lib, c"darner_ds_get_limits".as_ptr()) };
         Some(Api {
             open: unsafe { std::mem::transmute::<*const c_void, Open>(open) },
             read: unsafe { std::mem::transmute::<*const c_void, Read>(read) },
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     #[ignore = "requires the experimental bridge and Microsoft runtime DLLs beside the test executable"]
     fn native_byte_parity_and_eof() {
-        let path=std::env::temp_dir().join(format!("victory-ds-test-{}", std::process::id()));
+        let path=std::env::temp_dir().join(format!("darner-ds-test-{}", std::process::id()));
         let src: Vec<u8>=(0..1_000_000u32).map(|x| ((x*17+(x>>9))&255) as u8).collect();
         let mut f=File::create(&path).unwrap(); f.write_all(&src).unwrap(); drop(f);
         let f=File::open(&path).unwrap(); eprintln!("opening native"); let native=Arc::new(NativeFile::open(&f).expect("bridge and runtime available")); eprintln!("opened native");

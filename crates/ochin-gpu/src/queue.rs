@@ -588,6 +588,13 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// The submissions waiting in the line that may be asked for ahead
+/// ([`crate::askline`]), numbered `after` or later, `most` at most.
+#[cfg(windows)]
+pub(crate) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    behind::waiting_ranges(after, most)
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
@@ -799,6 +806,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::list::check_put(lists, "ExecuteCommandLists");
+        // Counted for the graphics heap's twin (nothing without it).
+        crate::heap_twin::title_submits(lists);
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1288,6 +1297,9 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    // The benchmark record's title Present timing (`crate::bench`): entry
+    // here, return wherever this function returns. `None` while it is off.
+    let _bench = crate::bench::TitlePresent::enter();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -1318,6 +1330,12 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     crate::texture::ahead::presented();
+    #[cfg(windows)]
+    crate::chain::present_called(frame);
+    // An outside tool's pins, patches to the title's code (put in and taken
+    // out on this thread) and screenshot requests (`OCHIN_REMOTE`).
+    #[cfg(windows)]
+    crate::remote::presented(frame);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]

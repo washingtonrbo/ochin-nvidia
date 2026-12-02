@@ -31,11 +31,11 @@ own upscaling and our plain present run as before.
 2. `OCHIN_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
    `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
 3. Check the PC without the title (a few seconds):
-   - `victory upscaler-check`: Streamline loads, and what this GPU supports.
-   - `victory upscaler-check --device`: the host device is made and handed over
+   - `darner upscaler-check`: Streamline loads, and what this GPU supports.
+   - `darner upscaler-check --device`: the host device is made and handed over
      to Streamline, DLSS's render sizes for the output are listed, and DLSS runs
      three times on stand-in textures.
-   - `victory upscaler-check --present`: as `--device`, then three seconds of
+   - `darner upscaler-check --present`: as `--device`, then three seconds of
      presents in a window of ours with frame generation on stand-in depth and
      motion vectors and a stand-in colour without the interface; it reports how
      many frames frame generation showed and how many presents were tagged
@@ -84,6 +84,7 @@ the logs and what to include.
 | `OCHIN_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
 | `OCHIN_FSR_PATH` | `1` | off | the title's FidelityFX path at `OCHIN_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `OCHIN_FRAMEGEN_HUDLESS` | `0` | on (with `OCHIN_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
+| `OCHIN_SHARPEN` | `0`..`1` | `0` (off) | NIS NVSharpen on the DLSS output, before the title's tone mapping and interface (`sharpen.rs`); live (F1 PICTURE page, SHARPEN (NIS); saved at once); nothing without DLSS. The output is linear HDR here, so NIS's HDR linear mode is used (`OCHIN_SHARPEN_HDR=0`: the SDR mode) |
 | `OCHIN_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
 ## How it works
@@ -240,7 +241,7 @@ pipelines into one`.
 
 Switches: `OCHIN_DLSS=1 OCHIN_DLSS_MODE=quality OCHIN_FRAMEGEN=1
 OCHIN_THIN=1 OCHIN_NATIVE_1440P=1`, Series X (the launcher: `-FrameGen`).
-Before it, once: `victory upscaler-check --present` (below, line 1).
+Before it, once: `darner upscaler-check --present` (below, line 1).
 
 1. Without the title: `frame generation: 180 presents, 180 with it on, 360
    frames shown by it, 180 presents tagged with a colour without the
@@ -308,7 +309,7 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
 
 For initialized synthetic inputs, output readback, nonzero failure exits and
 bounded warm-up/timing measurements, see [the deterministic SR check](upscaler-validation.md)
-(`victory upscaler-check --validate`). The existing `--device` check remains a smoke test.
+(`darner upscaler-check --validate`). The existing `--device` check remains a smoke test.
 
 ## RTX 20 and 30 cards: DLSS Enabler (a mod, not ours)
 

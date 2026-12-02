@@ -23,13 +23,13 @@ pub(crate) fn start() {
     };
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
-            .name("victory-mem-probe".into())
+            .name("darner-mem-probe".into())
             .spawn(move || run(Duration::from_secs(every)));
     });
 }
 
 fn faults() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{
+    use crate::memcalls::ps::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

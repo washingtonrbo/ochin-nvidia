@@ -1,4 +1,4 @@
-//! Textures shaders write that the title's own code then reads on the CPU,
+//! Textures the card writes that the title's own code then reads on the CPU,
 //! and the persistently mapped pool of `D3D12_HEAP_TYPE_READBACK` buffers
 //! shared with `OCHIN_READ_BACK`.
 //!
@@ -10,9 +10,18 @@
 //! nothing had written (run rw1, `OCHIN_READ_WATCH=1`: about 30 places in
 //! the title read those two kinds), and boats sank.
 //!
+//! Inland water is the same, through a render target as well (#4533): a
+//! 256x256 R8_UNORM target around the player (128 where the water is calm),
+//! read about ten times a second, and, when the player enters a river,
+//! twelve lookup tables compute passes write (2048x128 and 4096x64 R8_UINT,
+//! 4096x64 R16_UINT). Without them rivers and pools pushed the player and
+//! vehicles out like a strong current. 64x64 R8G8_UINT was read once.
+//!
 //! For textures of the kinds in `OCHIN_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
+//! `<width>x<height>f<format>`; unset or `1`: the four ocean formats found by
+//! the upstream trace and the five above; `0`: none), a list that writes one
+//! (unordered access, a draw into it as a target, or a clear;
+//! `OCHIN_TEXTURE_BACK_TARGETS=0`: not targets) copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -206,6 +215,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
         return Some(ReadBack(Some(raw)));
     }
     let buffer = host.read_back_buffer(capacity)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexBack);
     let mut data = std::ptr::null_mut();
     // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer of `capacity` bytes,
     // mapped once for its lifetime.
@@ -272,7 +282,8 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        const DEFAULT: &str =
+            "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
         let list = match std::env::var("OCHIN_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
@@ -511,7 +522,7 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        { let _m = crate::marks::copy(&*list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     Some(Back { buffer, footprints, layout, ticket })
 }
@@ -659,6 +670,11 @@ pub(crate) fn land(back: &Back) {
         }
         true
     });
+    // (Written through the title's addresses: the write watch sees it at the
+    // next asking; an asking made ahead in the line asks it again.)
+    if crate::watch::epochs_on() {
+        crate::watch::record_write_epoch(at, size);
+    }
     if !landed {
         return;
     }
@@ -751,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_complete_readback_probes_each_native_page_and_refuses_holes() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
 
@@ -868,7 +884,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
         };
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
         let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {

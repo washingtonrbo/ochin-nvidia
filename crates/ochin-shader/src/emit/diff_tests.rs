@@ -773,7 +773,7 @@ fn translated_shaders_draw_as_pc_ones() {
         }
     };
     let _wave = HostWave::of(&host);
-    let dir = std::env::temp_dir().join(format!("victory-diff-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("darner-diff-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let texels: Vec<[f32; 4]> = (0..16)
@@ -933,7 +933,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         }
     };
     let _wave = HostWave::of(&host);
-    let dir = std::env::temp_dir().join(format!("victory-diff-ms-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("darner-diff-ms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let draw = |roots, mesh_groups| Draw {
@@ -1063,7 +1063,7 @@ fn float_semantics_are_the_consoles() {
         }
     };
     let _wave = HostWave::of(&host);
-    let dir = std::env::temp_dir().join(format!("victory-float-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("darner-float-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = r#"[RootSignature(RS)] [numthreads(4, 1, 1)]
         void cs(uint i : SV_GroupIndex) {
@@ -1156,7 +1156,7 @@ fn translated_compute_matches_pc() {
         }
     };
     let _wave = HostWave::of(&host);
-    let dir = std::env::temp_dir().join(format!("victory-diff-cs-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("darner-diff-cs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let texels: Vec<[f32; 4]> = (0..16)

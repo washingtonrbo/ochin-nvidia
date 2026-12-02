@@ -3,7 +3,7 @@
 param(
     [int]$ProcessId = 0,
     [ValidateRange(1,3600)][int]$Seconds = 60,
-    [string]$OutputDir = (Join-Path $env:LOCALAPPDATA ('victory\lowspec-audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
+    [string]$OutputDir = (Join-Path $env:LOCALAPPDATA ('darner\lowspec-audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null

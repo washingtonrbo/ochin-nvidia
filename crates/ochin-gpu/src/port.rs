@@ -143,9 +143,10 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or in the graphics heap's twin (`crate::heap_twin`, whether or not
+/// the port is on).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || len > 0 && crate::heap_twin::contains(at, len)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -192,6 +193,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
+    // In the graphics heap's twin in the card's memory (`crate::heap_twin`):
+    // placed there.
+    if crate::heap_twin::contains(at, end - at) {
+        return crate::heap_twin::place(device, at, end, start).map_err(|e| (6, format!("no buffer placed in the heap's twin: {e}")));
+    }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
@@ -327,6 +333,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    crate::heap_twin::log(frames);
     if !on() {
         return;
     }
@@ -355,7 +362,7 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory as mem;
+    use crate::memcalls::sys as mem;
 
     /// Only the title's 32-bit memory is asked for.
     #[test]

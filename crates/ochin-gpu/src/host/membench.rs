@@ -48,7 +48,7 @@
 
 use std::ffi::c_void;
 
-use windows_sys::Win32::System::Memory::{
+use crate::memcalls::sys::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
@@ -562,7 +562,7 @@ fn census() -> Vec<Item> {
 
 /// The process's working set and private bytes (committed), from Windows.
 fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
+    use crate::memcalls::ps::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

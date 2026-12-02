@@ -3,7 +3,7 @@
 param([string]$Repo = (Split-Path $PSScriptRoot -Parent))
 $ErrorActionPreference = 'Stop'
 $sha = '64d4931b3dd90305134512b805fc98f04119fb6e'
-$dest = Join-Path ([IO.Path]::GetTempPath()) ('victory-baseline-' + [guid]::NewGuid().ToString('N'))
+$dest = Join-Path ([IO.Path]::GetTempPath()) ('darner-baseline-' + [guid]::NewGuid().ToString('N'))
 & git -C $Repo worktree add --detach $dest $sha
 if ($LASTEXITCODE -ne 0) { throw 'Baseline worktree failed' }
 Push-Location $dest

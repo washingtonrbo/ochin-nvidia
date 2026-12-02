@@ -24,14 +24,14 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-use windows_sys::Win32::System::Memory::{
+use ochin_gpu::memcalls::sys::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
+use ochin_gpu::memcalls::ps::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
@@ -406,6 +406,53 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// `OCHIN_HEAP_TWIN=1` with the build's heap known
+/// (`ochin_gpu::heap_twin_wanted`): the title's graphics heap (one 32-bit
+/// reservation of 64 KiB pages, later split into five parts, each given
+/// physical pages) is plain private memory below 4 GiB that the kernel
+/// watches for writes, committed at once. The title's splits, joins and page
+/// mappings in it are answered without doing anything, and the physical
+/// pages it gives for it stay unused (`ochin-gpu`'s `heap_twin` names the
+/// risks). Without the switch nothing here runs and the heap is reserved as
+/// always.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused,
+/// the heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &mut parameter, 1)
+    } as usize;
+    if at == 0 {
+        tracing::warn!(size, error = %std::io::Error::last_os_error(), "the title's graphics heap as private memory refused: reserved as always (OCHIN_HEAP_TWIN)");
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    ochin_gpu::title_memory_allocated(at, size);
+    ochin_gpu::title_heap_private(at, size);
+    tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "the title's graphics heap is private memory the kernel watches for writes (OCHIN_HEAP_TWIN)");
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -416,6 +463,23 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
+    }
+    // The title's graphics heap as private memory ([`private_heap`]; only
+    // with `OCHIN_HEAP_TWIN=1` and the build's heap known).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = ochin_gpu::heap_twin_wanted()
+        && kind == heap_kind
+        && size == heap_size
+        && let Some(at) = private_heap(size)
+    {
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts made: already there (its protection is noted).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        note_gpu_protection(base as usize, size, protect);
+        return base;
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -445,6 +509,8 @@ pub extern "system" fn XMemVirtualAlloc(
         // sub-regions of a shared placed buffer).
         if !base.is_null() {
             note_gpu_protection(base as usize, size, asked);
+            // (The 32-bit heap's parts are given their protection here.)
+            noncoherent_no_back(asked as u64, flags, base as usize, size);
         }
         return base;
     }
@@ -602,8 +668,39 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
         tracing::info!(at = format_args!("{:#x}", at as usize), size, "renderer port 1: a 32-bit graphics reservation of the title (its pages are arranged in address order when mapped)");
     }
+    if !at.is_null() {
+        noncoherent_no_back(asked as u64, flags, at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// `OCHIN_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
+/// `darner play` sets it): graphics memory (GPU read-only, or written by the GPU but not asked
+/// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
+/// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`OCHIN_WC_NO_BACK`): what
+/// shaders write there is not copied back into title memory. On the console the CPU cannot
+/// rely on reading such GPU writes without cache maintenance of its own; the memory where it
+/// does is marked coherent (the 1.16 GB block). Measured there: frame 42.4-43.6 -> 39.6-39.8 ms.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const GRAPHICS: u64 = 0x3; // XMEM_GRAPHICS (and the 32-bit form)
+    const COHERENT: u64 = 0x2_0000; // PAGE_GRAPHICS_COHERENT
+    // GPU access given now (read-only, read-write or execute): a reservation with none (0x801,
+    // the 32-bit heap's 0x1) is left alone; its parts are noted with their own protections.
+    const GPU_ACCESS: u64 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("OCHIN_NONCOHERENT_NO_BACK").is_some_and(|v| v == "1"));
+    if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes are not copied back (OCHIN_NONCOHERENT_NO_BACK)"
+    );
+    ochin_gpu::title_memory_write_combined(at, size);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -937,7 +1034,7 @@ fn page_file(dir: &Path) -> io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..64 {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("victory-pages-{}-{id}.tmp", std::process::id()));
+        let path = dir.join(format!("darner-pages-{}-{id}.tmp", std::process::id()));
         match File::options()
             .read(true)
             .write(true)
@@ -955,6 +1052,23 @@ fn page_file(dir: &Path) -> io::Result<File> {
         io::ErrorKind::AlreadyExists,
         "could not create a unique physical-page backing file",
     ))
+}
+
+/// Whether pagefile sections for physical pages are made with `SEC_COMMIT` on
+/// Windows too (`OCHIN_XMEM_SEC_COMMIT=1`; off by default: `SEC_RESERVE`,
+/// each view committed as it is mapped).
+///
+/// The host opens only a `SEC_COMMIT` section whole as a heap
+/// (`OpenExistingHeapFromFileMapping`, `ochin_gpu::title_memory_section_committed`):
+/// 0.2 ms for 256 MiB and no pages locked, where the view of ours opened from
+/// its address (`OCHIN_INPLACE_VIEW`, `OCHIN_PORT_CONSTANTS`) locks every page
+/// of the run into the PC's memory. The price: the whole section is charged to
+/// the commit limit when it is made, pages the title never maps as well. A
+/// section the system refuses so is made with `SEC_RESERVE`, as before.
+fn sec_commit() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("OCHIN_XMEM_SEC_COMMIT").is_some_and(|v| v == "1"));
+    *ON
 }
 
 /// Trace backing-section lifetimes without logging individual page mappings.
@@ -1009,27 +1123,40 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
+        let mut flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || sec_commit() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
         };
-        // SAFETY: an unnamed section of our file, or the system pagefile as
-        // before. The File remains owned by this Section on success.
-        let handle = unsafe {
-            CreateFileMappingW(
-                backing
-                    .as_ref()
-                    .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
-                std::ptr::null(),
-                PAGE_READWRITE | flags,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
+        let make = |flags: u32| {
+            // SAFETY: an unnamed section of our file, or the system pagefile as
+            // before. The File remains owned by this Section on success.
+            unsafe {
+                CreateFileMappingW(
+                    backing
+                        .as_ref()
+                        .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
+                    std::ptr::null(),
+                    PAGE_READWRITE | flags,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        let mut handle = make(flags);
+        // `OCHIN_XMEM_SEC_COMMIT`: over the commit limit, reserved as before.
+        if handle.is_null() && flags == SEC_COMMIT && backing.is_none() && !on_wine() {
+            let error = io::Error::last_os_error();
+            static WARNED: AtomicUsize = AtomicUsize::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(bytes = size, %error, "a committed section of physical pages refused: reserved instead (OCHIN_XMEM_SEC_COMMIT)");
+            }
+            flags = SEC_RESERVE;
+            handle = make(flags);
+        }
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1045,11 +1172,40 @@ impl Section {
         })
     }
 
+    /// A section kept when it was let go ([`kept`]), as a new one shows it:
+    /// its committed pages zeroed through its window.
+    fn reused(k: kept::Kept) -> Self {
+        let mut zeroed = 0;
+        for (first, n) in kept::runs(&k.committed, k.pages) {
+            // SAFETY: committed pages of the section's own view, which no
+            // one else names (it was kept once nothing held it).
+            unsafe { std::ptr::write_bytes((k.window + first * PAGE) as *mut u8, 0, n * PAGE) };
+            zeroed += n * PAGE;
+        }
+        ochin_gpu::memcalls::fix(ochin_gpu::memcalls::Fix::SectionReused, 1);
+        ochin_gpu::memcalls::fix(ochin_gpu::memcalls::Fix::SectionZeroed, zeroed as u64);
+        Self {
+            handle: k.handle,
+            pages: k.pages,
+            backing: None,
+            reserved: true,
+            window: OnceLock::from(k.window),
+            committed: k.committed,
+        }
+    }
+
     /// File-backed sections are deliberately not eligible for native GPU
     /// heap imports: a successful host API call is not proof that this
     /// backing preserves GPU-visible bytes under Wine.
     fn native_gpu_importable(&self) -> bool {
         self.backing.is_none()
+    }
+
+    /// Made with `SEC_COMMIT` on Windows ([`sec_commit`]): the host may open
+    /// it whole as a heap. (Wine's committed sections are left out: whether
+    /// its layer opens one is not known.)
+    fn whole_committed(&self) -> bool {
+        !self.reserved && self.backing.is_none() && !on_wine()
     }
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
@@ -1068,7 +1224,7 @@ impl Section {
     /// `OCHIN_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use ochin_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("OCHIN_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
@@ -1136,7 +1292,25 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use ochin_gpu::memcalls::sys::UnmapViewOfFile;
+        // Kept for the next allocation of as many pages (`OCHIN_SECTION_KEEP`):
+        // what the GPU side noted of it goes now, as for a section let go.
+        if kept::limit() != 0
+            && self.backing.is_none()
+            && self.reserved
+            && let Some(&base) = self.window.get()
+            && base != 0
+        {
+            ochin_gpu::title_memory_section_gone(self.handle as usize);
+            kept::put(kept::Kept {
+                handle: std::mem::replace(&mut self.handle, std::ptr::null_mut()),
+                pages: self.pages,
+                window: base,
+                committed: std::mem::take(&mut self.committed),
+                at: std::time::Instant::now(),
+            });
+            return;
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -1154,6 +1328,187 @@ impl Drop for Section {
         // SAFETY: our handle. `backing` drops after this method, requesting
         // deletion only after this section and its Arc-owned views are gone.
         unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Freed physical-page sections kept for the next allocation of as many
+/// pages (`OCHIN_SECTION_KEEP=<MB>`; off by default, 0: off).
+///
+/// Why: every `XMemAllocatePhysicalPages` made a section, a view of all of it
+/// for DirectStorage's writes ([`Section::window`]), committed its pages and
+/// faulted each in (the kernel zeroing it); the last
+/// `XMemFreePhysicalPages` of its pages unmapped that view, tearing down
+/// every page of it and flushing every core's TLB, all under the process's
+/// address-space and working-set locks the submitting thread's write-watch
+/// asks wait for. A title that streams frees and allocates pages of the same
+/// sizes over and over.
+///
+/// Why it is safe: a section is kept only once nothing holds it (the last
+/// [`Slice`] went: no page number, title view, lazy view or write window of
+/// ours names it), and the GPU side is told it is gone then, as when it is
+/// let go (a handle's number given again is what it already expects of
+/// Windows; `ochin_gpu::title_memory_section` draws a new generation). A
+/// kept one given out again is zeroed first, as far as it was committed,
+/// through its own view: what a new section shows (the rest stays
+/// uncommitted, zeros when committed). Only pagefile sections with a window
+/// (not Wine's file-backed ones) are kept; at most the limit's bytes, the
+/// oldest let go first, none older than [`kept::MOST_AGE`].
+mod kept {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ochin_gpu::memcalls::{Fix, fix};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+    use super::PAGE;
+
+    pub(super) struct Kept {
+        pub handle: HANDLE,
+        pub pages: usize,
+        /// The view of the whole section, mapped.
+        pub window: usize,
+        /// Its committed pages, a bit each.
+        pub committed: Box<[AtomicU64]>,
+        pub at: Instant,
+    }
+
+    // SAFETY: a section handle and a view of ours, usable from any thread.
+    unsafe impl Send for Kept {}
+
+    impl Kept {
+        /// Lets it go: the view, the handle.
+        fn release(self) {
+            use ochin_gpu::memcalls::sys::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            // SAFETY: our view and handle, named by nothing else any more.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.window as *mut _ });
+                CloseHandle(self.handle);
+            }
+            fix(Fix::SectionLetGo, 1);
+        }
+    }
+
+    /// A kept one older than this is let go at the next look.
+    pub(super) const MOST_AGE: Duration = Duration::from_secs(20);
+
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    /// The bytes kept at most; 0: none are.
+    pub(super) fn limit() -> usize {
+        static LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+        let mut l = LIMIT.load(Ordering::Relaxed);
+        if l == u64::MAX {
+            l = std::env::var("OCHIN_SECTION_KEEP").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20;
+            if LIMIT.swap(l, Ordering::Relaxed) == u64::MAX && l != 0 {
+                tracing::info!(
+                    mb = l >> 20,
+                    "freed physical-page sections are kept for the next allocation of as many pages (OCHIN_SECTION_KEEP)"
+                );
+            }
+        }
+        l as usize
+    }
+
+    /// Which of `kept` go (too old, or to make room for `add` bytes under
+    /// `limit`): their indices, oldest first. `kept`: (bytes, age) in the
+    /// order they were kept, oldest first.
+    pub(super) fn to_let_go(kept: &[(usize, Duration)], add: usize, limit: usize) -> Vec<usize> {
+        let mut total: usize = kept.iter().map(|k| k.0).sum::<usize>() + add;
+        let mut out = Vec::new();
+        for (i, &(bytes, age)) in kept.iter().enumerate() {
+            if age > MOST_AGE || total > limit {
+                total -= bytes;
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Takes out what goes, by [`to_let_go`].
+    fn trim(kept: &mut Vec<Kept>, add: usize) -> Vec<Kept> {
+        let now = Instant::now();
+        let shape: Vec<(usize, Duration)> = kept.iter().map(|k| (k.pages * PAGE, now - k.at)).collect();
+        let mut gone = Vec::new();
+        for i in to_let_go(&shape, add, limit()).into_iter().rev() {
+            gone.push(kept.remove(i));
+        }
+        gone
+    }
+
+    /// Keeps `section` (or lets it go, if it alone is over the limit).
+    pub(super) fn put(section: Kept) {
+        let bytes = section.pages * PAGE;
+        if bytes > limit() {
+            section.release();
+            return;
+        }
+        let gone = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, bytes);
+            kept.push(section);
+            gone
+        };
+        fix(Fix::SectionKept, 1);
+        // (Without the lock: an unmapping is long.)
+        gone.into_iter().for_each(Kept::release);
+    }
+
+    /// A kept section of `pages` pages, the newest; `None` if there is none.
+    pub(super) fn take(pages: usize) -> Option<Kept> {
+        let (found, gone) = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, 0);
+            let found = kept.iter().rposition(|k| k.pages == pages).map(|i| kept.remove(i));
+            (found, gone)
+        };
+        gone.into_iter().for_each(Kept::release);
+        if found.is_none() {
+            fix(Fix::SectionMissed, 1);
+        }
+        found
+    }
+
+    /// The runs of set bits among the first `pages` of `bits`: (first, count).
+    pub(super) fn runs(bits: &[AtomicU64], pages: usize) -> Vec<(usize, usize)> {
+        let set = |p: usize| bits[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for p in 0..pages.min(bits.len() * 64) {
+            if set(p) {
+                match out.last_mut() {
+                    Some((first, n)) if *first + *n == p => *n += 1,
+                    _ => out.push((p, 1)),
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_oldest_go_to_make_room_and_the_too_old_always() {
+            let s = Duration::from_secs(1);
+            // 3 kept of 10 bytes each, under a limit of 30: adding 10 lets the oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 10, 30), vec![0]);
+            // Adding nothing: all stay.
+            assert!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 0, 30).is_empty());
+            // Adding 15: the two oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 15, 30), vec![0, 1]);
+            // Too old goes, whatever the room.
+            assert_eq!(to_let_go(&[(10, MOST_AGE + s), (10, s)], 0, 1000), vec![0]);
+        }
+
+        #[test]
+        fn runs_follow_the_committed_bits() {
+            let bits: Vec<AtomicU64> = vec![AtomicU64::new(0b1011 | 1 << 63), AtomicU64::new(0b1)];
+            assert_eq!(runs(&bits, 128), vec![(0, 2), (3, 1), (63, 2)]);
+            // Only the section's pages count.
+            assert_eq!(runs(&bits, 2), vec![(0, 2)]);
+            assert!(runs(&[AtomicU64::new(0)], 64).is_empty());
+        }
     }
 }
 
@@ -1442,7 +1797,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
+    let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
+    let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
         Ok(section) => Arc::new(section),
         Err(error) => {
             tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
@@ -1476,6 +1832,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         size as u64,
         section.native_gpu_importable(),
     );
+    if section.whole_committed() {
+        ochin_gpu::title_memory_section_committed(section.handle as usize);
+    }
     ochin_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -1548,7 +1907,7 @@ struct View {
 impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use ochin_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
@@ -1586,7 +1945,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use ochin_gpu::memcalls::sys::UnmapViewOfFile;
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -2110,6 +2469,11 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2182,9 +2546,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
+        views_counted(if lazy { ochin_gpu::memcalls::Fix::ViewsNotedTitle } else { ochin_gpu::memcalls::Fix::ViewsMappedTitle });
         i += run;
     }
     address
+}
+
+/// Counts a view mapped, noted or unmapped for the memory-call meter's line
+/// of fixes (`OCHIN_MEM_CALLS=1`; nothing counted without it).
+fn views_counted(what: ochin_gpu::memcalls::Fix) {
+    if ochin_gpu::memcalls::on() {
+        ochin_gpu::memcalls::fix(what, 1);
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2196,6 +2569,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            return 1;
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -2880,6 +3261,7 @@ impl Op {
             if gone == 0 {
                 return false;
             }
+            views_counted(ochin_gpu::memcalls::Fix::ViewsUnmapped);
         }
         let Some(slice) = &self.slice else {
             return true;
@@ -2905,6 +3287,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
+                real_gone(op.at);
                 ochin_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
@@ -2945,6 +3328,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 ochin_gpu::title_memory_remapped(op.at, PAGE);
                 ochin_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                real_noted(op.at, PAGE, &slice);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -3096,6 +3480,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     ochin_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     ochin_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    real_noted(base, len, &slice);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3171,7 +3556,7 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
-    // On commit limit, drop Victory's spare D3D12 upload buffers (they hold
+    // On commit limit, drop Darner's spare D3D12 upload buffers (they hold
     // committed pages Windows can then reuse) and retry once.  16 GB systems
     // hit the limit while streaming core_restofworld.rpf (~6.1 GB physical
     // pages); logging freed_mb shows whether the pool had anything to give.
@@ -3296,6 +3681,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        real_gone(at);
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -3329,13 +3715,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 {
+            views_counted(ochin_gpu::memcalls::Fix::ViewsUnmapped);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
+            views_counted(ochin_gpu::memcalls::Fix::ViewsRemainder);
             map(physical, at, base - at, slice.clone());
         }
         if at + size > end {
+            views_counted(ochin_gpu::memcalls::Fix::ViewsRemainder);
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
@@ -3447,7 +3838,7 @@ fn soft_views() -> u8 {
         };
         if which != 0 {
             use_soft_views();
-            let said = std::thread::Builder::new().name("victory-soft-views".into()).spawn(|| {
+            let said = std::thread::Builder::new().name("darner-soft-views".into()).spawn(|| {
                 let mut before = ([0; SOFT_FIELDS], [0; 2]);
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
@@ -3641,12 +4032,14 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // section's view, once a page ([`Section::window`]); without that view
     // (`OCHIN_SECTION_WINDOW=0`) a view of the host's, as before.
     if slice.section.window(slice.index, len / PAGE).is_none() {
+        views_counted(ochin_gpu::memcalls::Fix::ViewsLazyFellBack);
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
         split(base, len);
         if !one_placeholder_there(base, len) {
+            views_counted(ochin_gpu::memcalls::Fix::ViewsLazyFellBack);
             return map(physical, base, len, slice);
         }
     }
@@ -3688,7 +4081,19 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
-    if len == 0 || !maybe_lazy(at, len) {
+    if len == 0 {
+        return (false, len);
+    }
+    // Views of the host's, from the section's view ([`window_reads`]); then
+    // those in the books, up to the next of these.
+    let mut len = len;
+    if window_reads() {
+        match real_read(at, to, len) {
+            (true, n) => return (true, n),
+            (false, n) => len = n.max(1),
+        }
+    }
+    if !maybe_lazy(at, len) {
         return (false, len);
     }
     let found = {
@@ -3716,6 +4121,105 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
+    (true, n)
+}
+
+/// Whether the GPU side reads the title's page views that are mappings of
+/// the host's from the section's own view of their pages
+/// ([`Section::window`]), as it reads those in the books alone
+/// (`OCHIN_VIEW_READ_WINDOW=1`; off unless asked for; needs
+/// `OCHIN_SOFT_VIEWS`, whose read hook it goes through).
+///
+/// Why: the title maps ~155 fresh 64 KiB views a frame while moving through
+/// the city (log n11-memcalls: 9.7 MB a frame newly mapped). Every 4 KiB page
+/// of a fresh view faults on its first touch, whoever touches it, and the
+/// GPU side's copies of the title's streamed buffers and textures read them
+/// at the title's addresses: a soft fault each, every one taking the
+/// process's working-set lock that the submitting thread's `GetWriteWatch`
+/// waits for (4,192 page faults a frame, 1,556 of them during its long asks
+/// with no memory call of ours running). The section's view is mapped once
+/// and stays: its pages are in the working set already (DirectStorage
+/// writes through it), so the same bytes are read with no fault.
+///
+/// Same bytes: both are views of the same pages; what the title writes
+/// through its view is in the section's at once. A view the title unmaps is
+/// taken out of the table before it goes, under the views' lock, as a view
+/// in the books is ([`unlazy`]).
+fn window_reads() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("OCHIN_VIEW_READ_WINDOW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                soft_views = soft_views() != 0,
+                "the GPU side reads the title's page views through the sections' own views (OCHIN_VIEW_READ_WINDOW=1; works with OCHIN_SOFT_VIEWS set)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The title's page views that are mappings of the host's, for
+/// [`window_reads`]: address, bytes and what they show. Written with
+/// [`PHYSICAL`] held, read without it, as [`LAZY`].
+static REAL: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+
+/// How many views [`REAL`] holds.
+static REAL_N: AtomicUsize = AtomicUsize::new(0);
+
+/// A view of the host's was mapped at `[base, base + len)` ([`window_reads`]).
+fn real_noted(base: usize, len: usize, slice: &Slice) {
+    if !window_reads() || len == 0 {
+        return;
+    }
+    let before = REAL.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone()));
+    if before.is_none() {
+        REAL_N.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The view at `at` goes ([`window_reads`]); before it is unmapped.
+fn real_gone(at: usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if REAL.write().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some() {
+        REAL_N.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// [`soft_read`] for the views of [`REAL`]: `(true, n)` if one holds `at`
+/// and `n` of its bytes were copied from the section's view; `(false, n)`:
+/// the next `n` bytes are to be read at the title's
+/// address (in no such view, or the section has no view of ours).
+fn real_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return (false, len);
+    }
+    let (base, size, slice) = {
+        let real = REAL.read().unwrap_or_else(|e| e.into_inner());
+        match real.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => (base, *size, slice.clone()),
+            None => return (false, real.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let n = (base + size - at).min(len);
+    // Left on the card, no-access at the title's address: only a touch
+    // there brings its bytes back (`OCHIN_GPU_OWNED`).
+    if ochin_gpu::title_memory_card_owned(at, n) {
+        return (false, n);
+    }
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        // (No view of ours of the section: at the title's address.)
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view (held by `slice`);
+    // the caller's `to` holds as many. The title's writes race as they do at
+    // its own view.
+    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    ochin_gpu::memcalls::fix(ochin_gpu::memcalls::Fix::ViewsReadWindow, 1);
+    ochin_gpu::memcalls::fix(ochin_gpu::memcalls::Fix::ViewsReadWindowBytes, n as u64);
     (true, n)
 }
 
@@ -3773,7 +4277,7 @@ fn title_code(code: usize) -> bool {
 
 /// Whether `[base, base + len)` is one placeholder, exactly (Windows asked).
 fn one_placeholder_there(base: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use ochin_gpu::memcalls::sys::VirtualQuery;
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -3825,6 +4329,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
         unlazy(base);
+        if made {
+            // A view of the host's from now on ([`window_reads`]).
+            real_noted(base, size, &slice);
+        }
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
         // the other views of its pages with it, counts as written.
@@ -3868,7 +4376,9 @@ pub struct WorkingSet {
 }
 
 /// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
+/// and what it uses: by default our process's commit, the layer's own
+/// memory included; with `OCHIN_TITLE_MEMORY=own`, the title's own
+/// ([`ochin_gpu::procmem::title_own`]).
 fn title_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -3878,7 +4388,64 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = ochin_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let own = title_memory_own().then(ochin_gpu::procmem::title_own).flatten();
+    (limit, title_used(counters.PagefileUsage, own, limit, title_memory_mode()))
+}
+
+/// How the title is told what it uses (`OCHIN_TITLE_MEMORY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleMemory {
+    /// Unset: the process's commit, but never more than 85 % of the title's limit.
+    Kept,
+    /// `process`: the process's commit as it is (the behaviour until v2026.12.01.02).
+    Process,
+    /// `own`: the title's own memory once a walk knows it, else as unset.
+    Own,
+}
+
+/// `OCHIN_TITLE_MEMORY`, read once.
+fn title_memory_mode() -> TitleMemory {
+    static MODE: OnceLock<TitleMemory> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("OCHIN_TITLE_MEMORY").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Ok("own") => TitleMemory::Own,
+        Ok("process") => TitleMemory::Process,
+        _ => TitleMemory::Kept,
+    })
+}
+
+/// `OCHIN_TITLE_MEMORY=own`: the title is told what it holds itself, not
+/// all the process has committed. The process's commit is the layer's
+/// memory too (host copies of title memory, translated shaders, the card's
+/// driver: 20 to 30 GB in a long run), so against a limit of some 7.7 GB
+/// (Series S) or 13.5 GB (Series X) the title read 0 MB available and a
+/// load of 100 a few minutes in (#4547: then a null read in the safehouse
+/// task's prestream). Off by default until runs show what the title does
+/// with the room.
+fn title_memory_own() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| std::env::var("OCHIN_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own")))
+}
+
+/// What the title is told it uses: its own memory when that is asked for and
+/// known (a process-memory walk has run); else the process's commit, held to
+/// 85 % of the title's limit unless `OCHIN_TITLE_MEMORY=process`.
+///
+/// The process's commit is mostly the layer's (host copies of title memory,
+/// translated shaders, the driver: 30 to 70 GB in a long run) and passes the
+/// title's limit of 13.8 GB within minutes, so the title was told nothing was
+/// available and a load of 100. Logs of v2026.12.01.02 and before end right
+/// after that answer with the title's own breakpoint and a minidump, on PCs
+/// with 96 GB of RAM as on ones with 32 (codeberg #11, #37, #38, #63, #100).
+/// What the title holds itself is not known without a walk of the process's
+/// memory, which is too slow to run while playing; a console never reports
+/// itself past its limit, so neither do we.
+fn title_used(process_commit: usize, own: Option<u64>, limit: usize, mode: TitleMemory) -> usize {
+    let kept = || process_commit.min(limit / 100 * 85);
+    match (mode, own) {
+        (TitleMemory::Own, Some(own)) => usize::try_from(own).unwrap_or(usize::MAX),
+        (TitleMemory::Process, _) => process_commit,
+        _ => kept(),
+    }
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -3890,7 +4457,8 @@ fn title_memory() -> (usize, usize) {
 /// What the console answers here is not known; this is
 /// what the console's own memory figures imply. "Used" is all our process
 /// has committed (see [`XMemGetWorkingSetStatistics`]), so in a long run
-/// nothing may read as available.
+/// nothing may read as available; `OCHIN_TITLE_MEMORY=own` tells the
+/// title's own instead ([`title_memory`]).
 pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL {
     // SAFETY: the title's structure, passed on as it gave it.
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
@@ -3943,9 +4511,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
     // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // shortcut: by default the figure is not the title's own memory alone
+    // (its heaps and the pages it mapped); `OCHIN_TITLE_MEMORY=own` counts
+    // those ([`title_memory`]).
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -4039,6 +4607,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    // The title splitting or joining its graphics heap where it is private
+    // memory ([`private_heap`]): nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         ochin_gpu::title_memory_freed(address as usize, size);
@@ -4058,7 +4631,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use ochin_gpu::memcalls::sys::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -4068,7 +4641,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// would make the call fail (the pages are pinned while it stands), so what is in place there is
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
+    use ochin_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     ochin_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
@@ -4123,7 +4696,7 @@ pub extern "system" fn XMemPreallocateFreeSpace(_kind: u32, _large: BOOL) -> BOO
 /// knows (no serialization, exceptions, executable); the XMem memory type
 /// in the others and the base address are not used.
 pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HANDLE {
-    use windows_sys::Win32::System::Memory::{
+    use ochin_gpu::memcalls::sys::{
         HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HeapCreate,
     };
     let known = HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_CREATE_ENABLE_EXECUTE;
@@ -4134,7 +4707,7 @@ pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HA
 /// `XMemGetTitleHeap()`: the process heap.
 pub extern "system" fn XMemGetTitleHeap() -> *mut c_void {
     // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::System::Memory::GetProcessHeap() }
+    unsafe { ochin_gpu::memcalls::sys::GetProcessHeap() }
 }
 
 /// Heap names the title set, by heap.
@@ -4216,7 +4789,7 @@ pub extern "system" fn XMemGetWriteWatch(
 ) -> u32 {
     // SAFETY: the title's own arguments.
     unsafe {
-        windows_sys::Win32::System::Memory::GetWriteWatch(
+        ochin_gpu::memcalls::sys::GetWriteWatch(
             flags,
             base,
             size,
@@ -4229,7 +4802,7 @@ pub extern "system" fn XMemGetWriteWatch(
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
+    unsafe { ochin_gpu::memcalls::sys::ResetWriteWatch(base, size) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -4426,7 +4999,7 @@ mod tests {
             let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
             // SAFETY: room for `count` addresses.
             let ok = unsafe {
-                windows_sys::Win32::System::Memory::GetWriteWatch(
+                ochin_gpu::memcalls::sys::GetWriteWatch(
                     0,
                     p,
                     size,
@@ -4472,7 +5045,7 @@ mod tests {
 
     #[test]
     fn large_default_allocations_honour_write_watch_switch() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        use ochin_gpu::memcalls::sys::{GetWriteWatch, MEM_FREE};
 
         let size = MIB + 17;
         let watched = std::env::var_os("OCHIN_WATCH_LARGE_XMEM").is_none_or(|v| v != "0");
@@ -4551,7 +5124,7 @@ mod tests {
         let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
         // SAFETY: room for `count` addresses.
         let watched = unsafe {
-            windows_sys::Win32::System::Memory::GetWriteWatch(
+            ochin_gpu::memcalls::sys::GetWriteWatch(
                 0,
                 p,
                 4 * MIB,
@@ -4595,7 +5168,7 @@ mod tests {
 
     #[test]
     fn explicit_placeholder_reserves_splits_and_replaces() {
-        use windows_sys::Win32::System::Memory::MEM_FREE;
+        use ochin_gpu::memcalls::sys::MEM_FREE;
 
         let asked = PAGE_READWRITE | PAGE_GRAPHICS_READWRITE;
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS, asked);
@@ -4672,6 +5245,28 @@ mod tests {
         // More committed than the limit: nothing available, fully loaded.
         title_memory_status(&mut s, 10 << 30, 27 << 30);
         assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
+    }
+
+    /// `OCHIN_TITLE_MEMORY=own`: the title's own memory once known, the
+    /// process's commit until then. The figures of #4547: a Series S limit
+    /// of 7,776 MB, a process of 29,750 MB, a title of about 1.3 GB.
+    #[test]
+    fn the_title_is_told_its_own_memory_when_asked() {
+        let (limit, process, own) = (7776u64 << 20, 29750usize << 20, 1300u64 << 20);
+        let limit_bytes = limit as usize;
+        assert_eq!(title_used(process, None, limit_bytes, TitleMemory::Process), process, "the process's commit, as before");
+        assert_eq!(title_used(process, Some(own), limit_bytes, TitleMemory::Own), own as usize);
+        // Unset, or `own` with no walk yet: never past 85 % of the limit, so something is available.
+        assert_eq!(title_used(process, None, limit_bytes, TitleMemory::Kept), process.min(limit_bytes / 100 * 85));
+        assert_eq!(title_used(process, None, limit_bytes, TitleMemory::Own), process.min(limit_bytes / 100 * 85));
+        assert_eq!(title_used(1 << 20, None, limit_bytes, TitleMemory::Kept), 1 << 20, "under the limit: as it is");
+        assert!(title_used(usize::MAX, Some(own), limit_bytes, TitleMemory::Kept) < limit_bytes);
+        // SAFETY: plain data; zero is a valid value.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        title_memory_status(&mut s, limit, process as u64);
+        assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100), "the process's commit: no room at all");
+        title_memory_status(&mut s, limit, title_used(process, Some(own), limit as usize, TitleMemory::Own) as u64);
+        assert_eq!((s.ullAvailPhys >> 20, s.dwMemoryLoad), (6476, 16), "its own: the room it has");
     }
 
     #[test]
@@ -5046,7 +5641,7 @@ mod tests {
         let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use ochin_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5134,7 +5729,7 @@ mod tests {
         let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use ochin_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5928,7 +6523,7 @@ mod tests {
 
     /// The protection of the memory at `at`, as Windows says.
     fn protection(at: *mut c_void) -> u32 {
-        use windows_sys::Win32::System::Memory::VirtualQuery;
+        use ochin_gpu::memcalls::sys::VirtualQuery;
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -5941,7 +6536,7 @@ mod tests {
     /// not); other pages, or a page moved, are mapped as before.
     #[test]
     fn a_mapping_of_the_same_pages_is_left_alone() {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        use ochin_gpu::memcalls::sys::{PAGE_READONLY, VirtualProtect};
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -6189,7 +6784,7 @@ mod abi {
         assert_eq!(get(8, &mut name, &mut length), 1);
         assert_eq!(&name[..6], b"Audio\0");
         // SAFETY: the heap made above.
-        let destroyed = unsafe { windows_sys::Win32::System::Memory::HeapDestroy(heap) };
+        let destroyed = unsafe { ochin_gpu::memcalls::sys::HeapDestroy(heap) };
         assert_ne!(destroyed, 0);
 
         assert!(!XMemGetTitleHeap().is_null());

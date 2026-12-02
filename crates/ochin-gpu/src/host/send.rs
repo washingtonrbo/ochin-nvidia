@@ -22,6 +22,8 @@
 use super::*;
 use crate::shadow::Shadow;
 
+mod onepass;
+
 pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OCHIN_SEND_OWN").is_none_or(|v| v != "0"))
@@ -109,7 +111,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         let device = host.device.clone();
         let began = std::time::Instant::now();
         let spawned = std::thread::Builder::new()
-            .name("victory-send-pass".into())
+            .name("darner-send-pass".into())
             .spawn(move || {
                 PASS.get_or_init(|| make_pass(&device));
                 tracing::info!(
@@ -145,7 +147,7 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
                 ..Default::default()
             })
             .ok()?;
-        name(&pso, || "victory: changed words sent to the card".into());
+        name(&pso, || "darner: changed words sent to the card".into());
         Some(Pass { root, pso })
     }
 }
@@ -467,7 +469,7 @@ fn let_go(going: Vec<Memory>) {
     let free = FREE.get_or_init(|| {
         let (send, gone) = std::sync::mpsc::channel::<Vec<Memory>>();
         std::thread::Builder::new()
-            .name("victory-send-free".into())
+            .name("darner-send-free".into())
             .spawn(move || {
                 for going in gone {
                     drop(going);
@@ -610,6 +612,16 @@ struct Copy {
     runs_start: usize,
     runs_len: usize,
     pairs: (u64, u32),
+    /// More pairs, slice bounds in [`PlanBuffers::extra`]: those the
+    /// refreshes wrote (`OCHIN_SEND_ONEPASS`; none without it).
+    extra: (u32, u32),
+}
+
+impl Copy {
+    /// Whether it has pairs to store.
+    fn has_pairs(&self) -> bool {
+        self.pairs.1 > 0 || self.extra.1 > 0
+    }
 }
 
 const MAX_SPARE_PLANS: usize = 4;
@@ -627,6 +639,8 @@ static SPARE_PLANS: Mutex<Vec<(Vec<Copy>, Vec<(usize, u64, usize)>)>> = Mutex::n
 struct PlanBuffers {
     copies: Vec<Copy>,
     runs: Vec<(usize, u64, usize)>,
+    /// Of [`Copy::extra`]: where in the memory, how many pairs.
+    extra: Vec<(u64, u32)>,
 }
 
 impl PlanBuffers {
@@ -638,7 +652,7 @@ impl PlanBuffers {
             .unwrap_or_default();
         copies.clear();
         runs.clear();
-        Self { copies, runs }
+        Self { copies, runs, extra: Vec::new() }
     }
 
     #[inline]
@@ -906,7 +920,7 @@ fn plan_dirty_ranges<'a>(
         }
         let runs_len = plan.runs.len() - runs_start;
         total_pair_words += words as u64;
-        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, words as u32) });
+        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, words as u32), extra: (0, 0) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     PlanSummary {
@@ -916,8 +930,24 @@ fn plan_dirty_ranges<'a>(
     }
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// `OCHIN_SEND_ONEPASS`: before the submission's refreshes (after its
+/// write-watch asking), the send memory they write into.
+pub(super) fn onepass_open(host: &Host) {
+    onepass::open(host);
+}
+
+/// Takes what `dirty` sends up out of the CPU sides (with
+/// `OCHIN_SEND_ONEPASS`, what the refreshes did not write into the send
+/// memory already: [`onepass::take`]).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+    match crate::shadow::onepass::mode() {
+        crate::shadow::onepass::Mode::Off => take_two(host, dirty),
+        mode => onepass::take(host, dirty, mode),
+    }
+}
+
+/// [`take`] as before: out of the CPU sides, all of it.
+fn take_two(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     let mut scratch = TakeScratchGuard::take();
@@ -930,22 +960,54 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, summary.used)?;
     scratch.0.moves.reserve(plan.runs.len());
+    // Runs of copies that keep no mirror (`crate::shadow::no_mirror`): taken
+    // out of title memory, here and now, as the mirror's would have been.
+    let mut from_title = 0u64;
     for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
+            if shadow.mirrorless() {
+                for &(a, to, n) in copy_runs {
+                    // SAFETY: the run lies inside the copy, and the memory has
+                    // room for every run.
+                    unsafe { shadow.read_side(a, (memory.data + to as usize) as *mut u8, n) };
+                    from_title += n as u64;
+                }
+                continue;
+            }
             let from = shadow.card_data() as usize;
             scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
+    }
+    if from_title != 0 {
+        crate::shadow::sent_from_title(from_title);
     }
     let chunk_plans = &scratch.0.chunk_plans;
     let copies = &plan.copies;
     let run_scatter = |i: usize| {
         let (dirty_idx, start, end, rel_bytes) = chunk_plans[i];
         let (shadow, ranges) = &dirty[dirty_idx];
+        let mirrorless = shadow.mirrorless();
         let from = shadow.card_data() as usize;
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges[start..end].iter().filter(|&&(a, b)| short(a, b - a)) {
+            if mirrorless {
+                // Out of title memory (`crate::shadow::no_mirror`).
+                let mut words = [0u8; SHORT];
+                // SAFETY: the run lies inside the copy and is at most `SHORT` bytes.
+                unsafe { shadow.read_side(a, words.as_mut_ptr(), b - a) };
+                for offset in (a..b).step_by(4) {
+                    let k = offset - a;
+                    let word = u32::from_le_bytes([words[k], words[k + 1], words[k + 2], words[k + 3]]);
+                    // SAFETY: inside the memory, which has room for every pair.
+                    unsafe {
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -1041,6 +1103,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        hashed: impl Fn(&Shadow) -> bool,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1052,19 +1115,21 @@ impl Own {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                { let _m = crate::marks::copy(&*list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
             }
             let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.has_pairs() {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
+            // (`hashed`: whether the copy's hashes are made, as the caller
+            // was told when the sends were taken: `crate::host::split2`.)
+            let hashed = hashed(shadow);
             if let Some(was) = state
                 && hashed
-                && (!copy_runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy_runs.is_empty() || copy.has_pairs())
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -1075,22 +1140,25 @@ impl Own {
                 crate::barstat::rb(list, first);
             }
             if let Some(pass) = pass(host)
-                && self.plan.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.plan.copies.iter().any(Copy::has_pairs)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.has_pairs()) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                    let (first, more) = (copy.extra.0 as usize, copy.extra.1 as usize);
+                    // (The refreshes' pairs touch none of the others' words.)
+                    for &(at, words) in std::iter::once(&copy.pairs).chain(&self.plan.extra[first..first + more]) {
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            done += n;
+                        }
                     }
                 }
             }
@@ -1098,6 +1166,50 @@ impl Own {
                 crate::barstat::rb(list, last);
             }
         }
+    }
+
+    /// `OCHIN_SPLIT_CHECK=1` ([`super::split2::check`]): the bytes this
+    /// submission sends, as they are now (when it is prepared), to be
+    /// compared with what the card is given ([`Own::changed_since`]). Up to
+    /// 64 MiB; a bigger send is not checked.
+    pub(super) fn seal(&self) -> Option<Vec<u8>> {
+        self.copied();
+        let used = usize::try_from(self.used).ok().filter(|&n| n <= 64 << 20)?;
+        // SAFETY: the memory's mapping, `used` bytes of it written by the take.
+        Some(unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, used) }.to_vec())
+    }
+
+    /// Of [`Own::seal`]'s bytes: the first that is no longer as it was, as
+    /// the copy of `dirty` it goes to (its index) and the offset in that copy
+    /// (for a pair: the word it stores); and how many bytes differ.
+    pub(super) fn changed_since(
+        &self,
+        sealed: &[u8],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> Option<(Option<(usize, usize)>, usize)> {
+        // SAFETY: as in `seal`; the memory is the submission's until it has run.
+        let now = unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, sealed.len()) };
+        let differ = super::split2::differing(sealed, now)?;
+        let first = differ.0 as u64;
+        let mut at = None;
+        for (i, copy) in self.plan.copies.iter().enumerate().take(dirty.len()) {
+            if let Some(&(a, from, _)) = self.plan.copy_runs(copy).iter().find(|&&(_, from, n)| (from..from + n as u64).contains(&first)) {
+                at = Some((i, a + (first - from) as usize));
+                break;
+            }
+            let pairs = std::iter::once(&copy.pairs).chain(&self.plan.extra[copy.extra.0 as usize..(copy.extra.0 + copy.extra.1) as usize]);
+            for &(p, words) in pairs {
+                if (p..p + u64::from(words) * 8).contains(&first) {
+                    let pair = ((first - p) / 8 * 8 + p) as usize;
+                    let word = sealed.get(pair..pair + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    at = Some((i, word as usize));
+                }
+            }
+            if at.is_some() {
+                break;
+            }
+        }
+        Some((at, differ.1))
     }
 
     /// The memory, to be kept until the submission has run.

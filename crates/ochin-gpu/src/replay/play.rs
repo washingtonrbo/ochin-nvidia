@@ -37,11 +37,11 @@ mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
 /// recognised.
-pub const CLAMP: &str = "victory: argument clamp";
+pub const CLAMP: &str = "darner: argument clamp";
 /// The name of the pipeline that compares and hashes card buffers.
-pub const COMPARE: &str = "victory: card compare";
+pub const COMPARE: &str = "darner: card compare";
 /// The name of the batched card compare/hash pipeline.
-pub const COMPARE_BATCH: &str = "victory: card compare batch";
+pub const COMPARE_BATCH: &str = "darner: card compare batch";
 
 /// An upload buffer contents come back through.
 const STAGING: u64 = 256 << 20;
@@ -452,7 +452,7 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
-/// Loads a capture and runs it: the whole of `victory replay`. The reports,
+/// Loads a capture and runs it: the whole of `darner replay`. The reports,
 /// with what each is of.
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
     let mut player = Player::load(folder, options)?;
@@ -845,7 +845,12 @@ impl Player {
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
-            let desc = gpu::to_desc(&r.desc);
+            let mut desc = gpu::to_desc(&r.desc);
+            // The heaps are made without their sharing flags (`DROP`), so a resource the title's
+            // memory was opened as (`title memory .. in place`: cross-adapter, in a heap opened
+            // from existing memory) is made without crossing adapters too; with the flag
+            // the placement is refused (0x80070057) and the frame then loses the card.
+            desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             let mut made: Option<ID3D12Resource> = None;
             let clear: Option<D3D12_CLEAR_VALUE> = r.clear.map(|c| {
                 // SAFETY: 20 bytes that were a clear value.

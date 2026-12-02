@@ -121,7 +121,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 
 /// A reference more to `this` only while it still has one: `false` if it is
 /// being released (its count reached 0) or would overflow `u32::MAX`. From
-/// CuteBooty/victory-8gb (after fxceless, victory-fork d4a528ba), for
+/// CuteBooty/victory-8gb (after fxceless, darner-fork d4a528ba), for
 /// [`crate::resource::alias_of`].
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn add_ref_alive(this: This) -> bool {

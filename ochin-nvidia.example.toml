@@ -5,19 +5,19 @@
 
 [paths]
 # Your own dump of the title.     env: OCHIN_GAME_DIR
-game_dir = 'D:\victory-data\game'
+game_dir = 'D:\darner-data\game'
 
-# Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: OCHIN_CACHE_DIR
-# cache_dir = 'D:\victory-data\cache'
+# Derived data. Default: %LOCALAPPDATA%\darner\cache.   env: OCHIN_CACHE_DIR
+# cache_dir = 'D:\darner-data\cache'
 
 # Wine: setting this directory opts in to sparse physical-page pool files.
 # OCHIN_FILE_BACKED_PAGES=0 disables; =1 uses this or <cache_dir>\physical-pages.
 # The default remains pagefile backing and does not change Wine's /tmp use.
-# physical_pages_dir = 'D:\victory-data\cache\physical-pages'
+# physical_pages_dir = 'D:\darner-data\cache\physical-pages'
 
 # What titles save (persistent local storage), kept apart from the cache.
-# Default: %LOCALAPPDATA%\victory\data.   env: OCHIN_DATA_DIR
-# data_dir = 'D:\victory-data\data'
+# Default: %LOCALAPPDATA%\darner\data.   env: OCHIN_DATA_DIR
+# data_dir = 'D:\darner-data\data'
 
 # Other Xbox Series titles used to test platform-level code.
 # env: OCHIN_TEST_TITLES (separated by ';')

@@ -2,7 +2,7 @@
 # Linux stand-in for Get-NVIDIA-DLSS.cmd (scripts/get-nvidia-sdks.ps1), which needs Windows PowerShell.
 # Downloads NVIDIA's Streamline SDK release from NVIDIA's own GitHub and puts the
 # files the layer loads (and NVIDIA's licence files) into a Wine/Proton prefix,
-# where ochin-nvidia.exe looks for them: %LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64.
+# where ochin-nvidia.exe looks for them: %LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64.
 # NVIDIA's files stay under NVIDIA's licences; read the licence files it saves.
 #
 #   get-nvidia-dlss.sh <wine prefix> [streamline tag]
@@ -18,7 +18,7 @@ tag=${2:-v2.14.16}
 
 user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
-dest=$prefix/drive_c/users/$user/AppData/Local/victory/nvidia-sdk/Streamline
+dest=$prefix/drive_c/users/$user/AppData/Local/darner/nvidia-sdk/Streamline
 bin=$dest/bin/x64
 dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssg.dll)
 

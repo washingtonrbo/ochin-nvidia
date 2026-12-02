@@ -1,6 +1,6 @@
 # Fetches Microsoft's newer Direct3D 12 runtime (the D3D12 Agility SDK, D3D12Core.dll, from Microsoft's own
 # NuGet package Microsoft.Direct3D.D3D12, about 22 MB) into a D3D12 folder: by default the one beside
-# target\release\ochin-nvidia.exe; `victory play` names the one beside itself. Windows 10's own Direct3D 12 stops at
+# target\release\ochin-nvidia.exe; `darner play` names the one beside itself. Windows 10's own Direct3D 12 stops at
 # shader model 6.5, and every shader the layer translates is 6.6: without this runtime each pipeline is refused
 # and the game closes within seconds. ochin-nvidia.exe asks Windows for this runtime (it exports D3D12SDKVersion = 614
 # and D3D12SDKPath = .\D3D12\); Windows uses it only where its own is older. It is Microsoft's, under Microsoft's

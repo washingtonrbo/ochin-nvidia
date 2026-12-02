@@ -290,6 +290,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    /// When the title last submitted it (`crate::heap_twin::stamp`; 0
+    /// without the twin).
+    pub(crate) twin_seq: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -323,6 +326,7 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            twin_seq: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -534,7 +538,7 @@ fn start() {
         .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
-            crate::cores::keep_list_worker("victory-list");
+            crate::cores::keep_list_worker("darner-list");
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -552,7 +556,7 @@ fn start() {
                 }
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
+        if let Err(e) = std::thread::Builder::new().name(format!("darner-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
@@ -562,6 +566,7 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let seq = crate::heap_twin::stamp();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -570,7 +575,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone();
+            if seq != 0
+                && let Some(r) = &recording
+            {
+                r.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
+            }
+            recording
         })
         .collect()
 }

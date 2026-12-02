@@ -183,12 +183,12 @@ fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
 
 /// The folder for everything of ours (settings, logs, caches, saves,
 /// downloads) when `OCHIN_HOME` names one: for a full C: drive, e.g.
-/// `setx OCHIN_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
+/// `setx OCHIN_HOME D:\darner`. Else `%LOCALAPPDATA%\darner`.
 pub fn home_override() -> Option<PathBuf> {
     std::env::var_os("OCHIN_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
+/// `%LOCALAPPDATA%/darner/<name>` (elsewhere the XDG or home cache), or
 /// `OCHIN_HOME/<name>`.
 fn default_dir(name: &str) -> Result<PathBuf> {
     if let Some(home) = home_override() {

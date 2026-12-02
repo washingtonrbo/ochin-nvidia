@@ -6,7 +6,7 @@
 //! +0x74fc238 when argv[1] starts with `-skipToIIS`. Its one reader, the
 //! scene playback update at +0x2348ed0, plays each scene marked for it
 //! (bit 0 of its byte +0x7c) at rate 100 (the float at +0x6159c58), so the
-//! opening scenes run through in a moment. VIctory hands the title no
+//! opening scenes run through in a moment. Darner hands the title no
 //! command line, so here the argc test becomes the store: the flag is set
 //! every launch and the function returns.
 //!

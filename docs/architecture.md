@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- user's files (outside repo)             VIctory
+ user's files (outside repo)             Darner
  ───────────────────────────             ─────────────────────────────────────────
  game assets ──────────────────────────► ochin-pipeline + ochin-game
                                          (ochin-formats, ochin-shader)
@@ -79,12 +79,12 @@ verified call-site redirects and entry/return hooks (`ochin-hle::mousehook`
 for 1:1 mouse camera injection, vehicle auto-center bypass, 1:1 map drag and
 cursor-pivot zoom, and native `fwui` menu hover focus, coordinated with
 `ochin-hle::modules::gameinput` and `lifecycle`).
-`victory run --execute` installs a crash reporter that names faults as
+`darner run --execute` installs a crash reporter that names faults as
 `module+rva` and unwinds the faulting thread's stack
 (`ochin-loader::crash`).
 
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
+`darner census` shows this classification without running anything (it
+does not map title DLLs; `darner run` without `--execute` does).
 
 ## Shaders
 
@@ -99,6 +99,6 @@ waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
 to the per-lane load or choice that gives each lane its own (a mask's
 `v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
 the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
+index in one pass. `darner translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.

@@ -221,7 +221,7 @@ fn gate() -> &'static Gate {
     static SAMPLER: Once = Once::new();
     let g = GATE.get_or_init(|| Gate { state: Mutex::new(State::default()), changed: Condvar::new() });
     SAMPLER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-compile-memory".into()).spawn(sampler) {
+        if let Err(e) = std::thread::Builder::new().name("darner-compile-memory".into()).spawn(sampler) {
             tracing::warn!(error = %e, "no compile memory sampler");
         }
     });
@@ -303,7 +303,7 @@ pub(crate) struct Process {
 }
 
 pub(crate) fn process_memory() -> Process {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure (the extended one starts

@@ -135,6 +135,12 @@ pub(crate) fn floors() -> Floors {
 /// Compiles refused (put off), since the start.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// [`REFUSED`], for the benchmark record.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn refused_all() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
+}
+
 thread_local! {
     /// Set when a compile on this thread was refused for the PC's memory
     /// ([`take_deferred`]).

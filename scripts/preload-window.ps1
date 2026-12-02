@@ -1,5 +1,5 @@
 # The preload's progress window: the title's splash screen with the step the preload is at, how far it is, and
-# about how long is left. play-nvidia.ps1 dot-sources this and passes it every line `victory preload` prints;
+# about how long is left. play-nvidia.ps1 dot-sources this and passes it every line `darner preload` prints;
 # the window runs on a thread of its own, so it stays responsive while the preload is quiet. Skip (or Esc) ends
 # the preload (what it did is kept) and lets the game start; the window closes when the game's window opens.
 # Nothing here is needed for a start: if the window cannot open, the preload goes on in the console alone.
@@ -10,11 +10,11 @@
 #   Complete-PreloadWindow $w 'Preload done after 4.2 min.' $true
 
 # The picture behind the window: -Splash when given (a file, or an http(s) URL fetched once into
-# %LOCALAPPDATA%\victory\splash), else the title's own splash screen (SplashScreenImage in MicrosoftGame.config
+# %LOCALAPPDATA%\darner\splash), else the title's own splash screen (SplashScreenImage in MicrosoftGame.config
 # beside the executable). '' when there is none: the window is then plain.
 function Get-SplashImage([string]$Exe, [string]$Splash) {
     if ($Splash -match '^https?://') {
-        $dir = Join-Path $env:LOCALAPPDATA 'victory\splash'
+        $dir = Join-Path $env:LOCALAPPDATA 'darner\splash'
         $name = [IO.Path]::GetFileName(([Uri]$Splash).AbsolutePath)
         if (-not $name) { $name = 'splash.jpg' }
         $file = Join-Path $dir $name
@@ -62,11 +62,11 @@ $script:PreloadWindowUi = {
     param($sync)
     try {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-        if (-not ('VictoryPreloadNative' -as [type])) {
+        if (-not ('DarnerPreloadNative' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class VictoryPreloadNative {
+public static class DarnerPreloadNative {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -75,7 +75,7 @@ public static class VictoryPreloadNative {
 '@
         }
         # Sharp text at any display scale (the console is another process: it is not affected).
-        [void][VictoryPreloadNative]::SetProcessDPIAware()
+        [void][DarnerPreloadNative]::SetProcessDPIAware()
         [Windows.Forms.Application]::EnableVisualStyles()
 
         $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)        # the splash's own dark purple
@@ -170,7 +170,7 @@ public static class VictoryPreloadNative {
         $form.FormBorderStyle = 'None'
         $form.StartPosition = 'CenterScreen'
         $form.ClientSize = New-Object Drawing.Size($W, $H)
-        $form.Text = 'Victory: preloading shaders'
+        $form.Text = 'Darner: preloading shaders'
         $form.BackColor = $ink
         $form.KeyPreview = $true
         $form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($form, $true, $null)
@@ -186,10 +186,10 @@ public static class VictoryPreloadNative {
             if ($sync.Phase -ne 'preload' -or $sync.Skipped) { return }
             $answer = [Windows.Forms.MessageBox]::Show($form,
                 "Stop the preload and start the game now?`n`nWhat is done so far is kept: the next preload goes on from there.",
-                'Victory', 'YesNo', 'Question')
+                'Darner', 'YesNo', 'Question')
             if ($answer -ne 'Yes' -or $sync.Phase -ne 'preload') { return }
             $sync.Skipped = $true
-            # `victory preload` is the launcher's child; /T takes the pipeline processes it started with it.
+            # `darner preload` is the launcher's child; /T takes the pipeline processes it started with it.
             Get-CimInstance Win32_Process -Filter "ParentProcessId=$($sync.HostPid) AND Name='ochin-nvidia.exe'" -ErrorAction SilentlyContinue |
                 ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
             $form.Invalidate()
@@ -294,14 +294,14 @@ public static class VictoryPreloadNative {
             if ($e.Button -ne 'Left') { return }
             if ($view.SkipRect -and $view.SkipRect.Contains([single]$e.X, [single]$e.Y)) { & $skip; return }
             # Anywhere else drags the window.
-            [void][VictoryPreloadNative]::ReleaseCapture()
-            [void][VictoryPreloadNative]::SendMessage($form.Handle, 0xA1, [IntPtr]2, [IntPtr]::Zero)
+            [void][DarnerPreloadNative]::ReleaseCapture()
+            [void][DarnerPreloadNative]::SendMessage($form.Handle, 0xA1, [IntPtr]2, [IntPtr]::Zero)
         })
         $form.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq 'Escape') { & $skip } })
         $form.Add_HandleCreated({
             # Windows 11's rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = round); refused, harmlessly, on 10.
             $round = 2
-            [void][VictoryPreloadNative]::DwmSetWindowAttribute($form.Handle, 33, [ref]$round, 4)
+            [void][DarnerPreloadNative]::DwmSetWindowAttribute($form.Handle, 33, [ref]$round, 4)
         })
         # In front once when it opens (Windows may otherwise keep it behind the window in use), not after: a
         # long preload leaves the PC free for other things.
@@ -324,7 +324,7 @@ public static class VictoryPreloadNative {
                 if (-not $view.WaitFrom) { $view.WaitFrom = $now }
                 if (-not $view.Fading -and $now -ge $view.NextCheck) {
                     $view.NextCheck = $now.AddSeconds(1)
-                    $game = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+                    $game = Get-Process darner -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
                     if ($game -or ($now - $view.WaitFrom).TotalSeconds -gt 180) { $view.Fading = $true }
                 }
                 if ($view.Fading) {
@@ -370,7 +370,7 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
     }
 }
 
-# Reads one line of `victory preload` (apps/ochin-nvidia/src/translate.rs `precompile`, warm.rs `run` and
+# Reads one line of `darner preload` (apps/ochin-nvidia/src/translate.rs `precompile`, warm.rs `run` and
 # `into_library` print them).
 function Update-PreloadWindow($sync, [string]$Line) {
     if (-not $sync) { return }

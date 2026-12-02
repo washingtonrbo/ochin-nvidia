@@ -178,7 +178,7 @@ pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, text
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
     // SAFETY: an open list, live resources.
-    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    { let _m = crate::marks::copy(&*list, "ours: popwatch"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     Some(taken)
 }
 

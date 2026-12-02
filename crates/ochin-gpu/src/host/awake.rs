@@ -4,7 +4,7 @@
 //! driver takes that for a light load and lowers the clocks, and what comes
 //! next starts slow: a captured frame whose lists take 30 ms sent in one go
 //! takes 38-40 ms with waits of 1.2-2.4 ms between its submissions
-//! (`victory replay --pace`).
+//! (`darner replay --pace`).
 //!
 //! One group of 64 threads counts on a compute queue, over and
 //! over: it takes one or two of the card's few thousand wave slots, and the
@@ -161,7 +161,7 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()
-        .name("victory-card-awake".into())
+        .name("darner-card-awake".into())
         .spawn(move || {
             if let Err(e) = run(&device, &wanted, &ended) {
                 tracing::warn!(error = %e, "the card is not kept awake");
@@ -217,6 +217,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             &mut sum,
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
+        crate::cardledger::made(device, &sum, crate::cardledger::Kind::OtherLocal);
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
         for _ in 0..2 {

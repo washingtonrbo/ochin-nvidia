@@ -147,7 +147,7 @@ fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 
 /// Whether [`place_process`] put the process on one half.
 static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Reserved CPU set id for `victory-submit` when [`submit_core_mode`] carves a dedicated core.
+/// Reserved CPU set id for `darner-submit` when [`submit_core_mode`] carves a dedicated core.
 static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Default CPU sets actually given to the process (for tests).
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -157,7 +157,7 @@ static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 /// affinity mask.
 ///
 /// Off by default: on a 9950X3D with an RTX 5080 (Series X, 1440p, DLSS Performance, RT off,
-/// `main` at `923e38c`, the prologue's cutscenes then a minute on Jason's boat, runs
+/// `main` at `923e38c`, the prologue's cutscenes then a minute of open play, runs
 /// alternating in one afternoon), placed: median 27.9 / 28.8 / 24.9 fps, cutscenes 36.2 / 40.2 /
 /// 34.9, the boat 43.2 / 43.2 / 41.1; not placed: median 38.8 / 37.9, cutscenes 53.1 / 54.0, the
 /// boat 39.3 / 39.0. The boat gains about 9 %, the rest loses more: the title's threads, which
@@ -226,7 +226,7 @@ pub(crate) fn place_process() {
 
 /// Where the process is not put on one half ([`place_process`]): on a processor of one core class
 /// with two logical processors a core and six cores or more, one physical core (both its logical
-/// processors) is kept for `victory-submit` alone, every other thread of the process off it, as
+/// processors) is kept for `darner-submit` alone, every other thread of the process off it, as
 /// [`SubmitCore::VcacheCore`] does on a V-Cache half. The frame waits for that one thread; with an
 /// SMT sibling running the title's or the translating threads it ran slower (Ryzen 7 H 260, 8 cores,
 /// 16 threads: the submitting thread 50 ms a frame, the card idle behind it 16-63 ms).
@@ -405,7 +405,7 @@ fn stage() -> u32 {
     *STAGE.get_or_init(|| std::env::var("OCHIN_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
-/// Places the single submitting thread (`victory-submit`): on a dual-CCD V-Cache processor
+/// Places the single submitting thread (`darner-submit`): on a dual-CCD V-Cache processor
 /// with [`SubmitCore::VcacheCore`] / [`SubmitCore::OtherCore`], gives it its own dedicated
 /// physical core (no SMT sibling contention) and `THREAD_PRIORITY_HIGHEST` (unless
 /// `OCHIN_SUBMIT_PRIORITY` overrides it).
@@ -472,7 +472,7 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
     }
 }
 
-/// Priority and core selection for command-list translators (`victory-list-*`).
+/// Priority and core selection for command-list translators (`darner-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -631,7 +631,7 @@ pub(crate) mod log {
         }
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            std::thread::Builder::new().name("victory-cpu-log".into()).spawn(watch).ok();
+            std::thread::Builder::new().name("darner-cpu-log".into()).spawn(watch).ok();
         });
         // SAFETY: no arguments; the calling thread's processor number.
         let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as usize;

@@ -273,7 +273,7 @@ pub fn import(name: &str, address: usize) -> usize {
 /// The process's module is mapped as the loader left it.
 unsafe fn wrap_imports() -> usize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_READWRITE, VirtualProtect};
     // SAFETY: a plain query.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     let mut changed = 0;

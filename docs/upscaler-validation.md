@@ -1,6 +1,6 @@
 # Deterministic DLSS SR check
 
-`victory upscaler-check --validate --output 1920x1080` runs an original
+`darner upscaler-check --validate --output 1920x1080` runs an original
 synthetic fixture without title files. Set `OCHIN_STREAMLINE_DIR` to an
 official, signed NVIDIA Streamline runtime and `OCHIN_DLSS_MODE` to `dlaa`,
 `quality`, `balanced`, `performance` or `ultraperformance`.

@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::host::Trim;
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -202,6 +203,9 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a stage's tables are walked: whether small placed buffer views
+    /// of them are read from copies on the card ([`crate::host::card_copy`]).
+    static CARD_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -734,6 +738,9 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// `OCHIN_ROOT_ARG_SKIP`: the graphics root arguments the host list
+    /// holds since its root signature was last set ([`crate::root_args`]).
+    root_args: crate::root_args::RootArgs,
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
     pub(crate) root_binds: [u64; 2],
@@ -760,9 +767,10 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
+        // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -781,15 +789,15 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
-        self.dynamic.clear();
+        self.dynamic.trim();
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
-        self.fresh_tables.clear();
+        self.fresh_tables.trim();
         self.recording = 0;
-        self.root_srv_slots.clear();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = true;
     }
@@ -1180,9 +1188,39 @@ mod idle_reclaim_tests {
 /// (`crate::resource::make_small`; 256 KiB each at most by default).
 const SMALL_PER_PASS: u32 = 512;
 
+/// With `OCHIN_TEX_PARK=1`: bytes of whole copies a pass lets be made for
+/// want of room at most (in a card hole, else parked in the PC's memory);
+/// past it the slot waits for the next pass, as a slot past
+/// [`SMALL_PER_PASS`] did.
+const PARK_PER_PASS: u64 = 512 << 20;
+
+/// `OCHIN_TEX_PARK_CHECK=1` (off): slots made at once are looked at for a
+/// copy no upload has filled yet (`crate::resource::PARK_CHECK`).
+fn park_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("OCHIN_TEX_PARK_CHECK"))
+}
+
+/// Since the start: slots that waited a pass for [`PARK_PER_PASS`].
+pub(crate) static PARK_PASS_FULL: AtomicU64 = AtomicU64::new(0);
+/// Since the start: slots held back for want of card room (`Told::Held`, or
+/// left due for the next pass). With `OCHIN_TEX_PARK=1`: none.
+pub(crate) static SLOTS_HELD: AtomicU64 = AtomicU64::new(0);
+/// Since the start, with `OCHIN_TEX_PARK=1`: slots made with no card room
+/// whose texture could not be parked or was not found as one the park
+/// weighs (a view of another kind, a placed view with no resource found,
+/// one not parkable): made all the same, the texture pool placing the copy
+/// where there is room (a card hole, else a parked block) or the card
+/// taking it as before. Held, they were the flashing distant trees of runs
+/// 153554 and 152833 (33,025 and 82,189 "card past 97 %").
+pub(crate) static PARK_THROUGH: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
 const GROW_PER_PASS: u64 = 64 << 20;
+/// [`GROW_PER_PASS`] with texture residency (`OCHIN_TEX_RESIDENCY=1`),
+/// which keeps the room for them.
+const GROW_PER_PASS_RESIDENCY: u64 = 256 << 20;
 /// Free bytes of the texture pool kept when copies made small grow there with
 /// the card short of room (`grow_small`).
 const GROW_KEEP_FREE: u64 = 512 << 20;
@@ -1444,8 +1482,25 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, the frames the oldest due one has waited, and those
-/// uploaded whole that wait for a look again.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// uploaded whole that wait for a look again; then, for the benchmark
+/// record, due slots not uploaded since their last write whose memory no
+/// look found missing (late on the layer's side) and those a look found not
+/// mapped (late on the title's), and the slots held back for card room.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The pace frame (`crate::frame::current`) of the pass that stored
+/// [`HEAP_TEXTURES_QUEUE`], plus one (0: no pass yet), while the benchmark
+/// record is on: stored after it, with Release, so a reader that loads it
+/// first (Acquire) sees, in each cell, that pass's census or a later one's.
+/// Not one pass's census as a whole: passes run on several recording
+/// threads at once and their stores can interleave, so a reader may see
+/// cells of two censuses a moment apart (the late counts then need not add
+/// up to the due one).
+pub(crate) static HEAP_TEXTURES_CENSUS_PACE: AtomicU64 = AtomicU64::new(0);
+/// Since the start, for the benchmark record (while it is on): the pass over
+/// textures picked by index, nanoseconds from its entry to its end, and
+/// passes that ran to their end (one returning early is in neither). Never
+/// swapped.
+pub(crate) static TEX_PASS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -1774,7 +1829,12 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
     if let Some(shadow) = shadow {
         let gpu = shadow.gpu(address);
         if srv || gpu % 256 == 0 {
-            shadow.refresh(list, address, len);
+            // (A root SRV gives no length: to the window's end, `crate::winreads`' wide.)
+            if srv {
+                shadow.refresh_wide(list, address, len);
+            } else {
+                shadow.refresh(list, address, len);
+            }
             #[cfg(feature = "diagnostics")]
             crate::book::root(gpu, len);
             return Some((gpu, Some(len)));
@@ -1959,8 +2019,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
+    let measured = crate::winreads::on();
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
+        // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
+        if measured {
+            crate::winreads::read(shadow, *from, to - from, crate::winreads::Kind::Wide);
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| {
             crate::shadow::heap_used(shadow);
@@ -2073,10 +2138,10 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.fresh_tables.clear();
-        self.root_srv_slots.clear();
+        self.fresh_tables.trim();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = false;
         self.recording = 0;
@@ -2437,6 +2502,7 @@ impl State {
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2654,7 +2720,6 @@ impl State {
     /// the host list).
     fn mirror_light(&self, list: &HostList) -> bool {
         const RENDER_TARGET: u32 = 0x4;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
             return false;
         };
@@ -2671,8 +2736,23 @@ impl State {
             },
             (None, None) => return false,
         };
-        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        // The view's colour is read here, after the title's lighting, where
+        // the title does not read it: mode 2 reads it only if this list
+        // shows it still holds its tiles (the mask's draw or the lighting
+        // used it in this list, nothing on its pages since), else the
+        // light is held back for the frame (counted).
+        if !list.layer_may_read(colour as This, crate::alias_rt::Site::MirrorLight) {
+            return false;
+        }
+        // (The layer's own pass, `crate::alias_rt::Via::Layer`.)
+        crate::alias_rt::layer(crate::alias_rt::Site::MirrorLight, || {
+            crate::list::ensure_state(list, lit as This, RENDER_TARGET);
+            // Both shader read states (0xC0), not pixel-only (0x80): graphics
+            // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
+            // all stages, so leaving `colour` in 0x80 tripped D3D12 debug layer
+            // message 538 on later draws that bound it.
+            crate::list::ensure_state(list, colour as This, SHADER_RESOURCE);
+        });
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -2684,6 +2764,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -2782,7 +2863,11 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
             for &t in &self.targets {
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                list.target_written(t as This);
+                crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                    crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                });
+                crate::readwatch::written(t as This, crate::readwatch::TARGET);
             }
             self.targets_synced = true;
         }
@@ -2804,10 +2889,21 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
+            // Always ask `ensure_state` rather than gating on `last_depth_state`:
+            // a compute dispatch, copy, or other pass on the same list can move
+            // `self.depth` to `SHADER_RESOURCE` (0xC0) without clearing
+            // `last_depth_state`, which left draws missing `DEPTH_READ` (D3D12
+            // debug layer message 538). `HostList::transition` is a no-op when
+            // the list's tracked state already matches.
+            if state == DEPTH_WRITE && state != self.last_depth_state {
+                crate::readwatch::written(self.depth as This, crate::readwatch::DEPTH);
             }
+            // (The draw's depth: a write, or with a read-only view a read,
+            // `crate::alias_rt::Via`.)
+            crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                crate::list::ensure_state(list, self.depth as This, state);
+            });
+            self.last_depth_state = state;
         }
         true
     }
@@ -2825,6 +2921,24 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`). Set before `early_textures` so an
+        // early texture pass sees it too; a compute dispatch may move bound
+        // targets or depth to shader/UAV states, so mark them for re-sync on
+        // the next draw.
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            if compute {
+                self.targets_synced = false;
+                self.last_depth_state = 0;
+            }
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
+        if !compute && crate::root_args::on() {
+            crate::root_args::report();
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2885,14 +2999,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         // A mesh pipeline is not left bound under a pipeline of another
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
@@ -2913,6 +3019,8 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
+                    // Every root argument is undefined now.
+                    self.root_args.clear();
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -2929,16 +3037,21 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // The card meter's count of the pipeline's draws and dispatches
+        // (`OCHIN_CARD_METER_PIPELINES=1`).
+        list.metered_command();
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            CARD_TABLE.set(crate::host::card_copy::shader(&stage.shader.hash));
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            CARD_TABLE.set(false);
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.tables", &mut mark);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -3021,11 +3134,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                // (`OCHIN_ROOT_ARG_SKIP=1`: not when the list holds these
+                // very dwords there already.)
+                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
+                    } else if !skip {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
@@ -3034,16 +3150,10 @@ impl State {
                 for &RootViewBinding { slot, param, biased } in views {
                     if srv && slot == ochin_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
+                        // (The directory lives as long as the process and
+                        // the list holds it.)
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, m.directory);
                         }
                         continue;
                     }
@@ -3051,15 +3161,9 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            // (The table lives as long as the heap the list
+                            // holds.)
+                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -3072,15 +3176,9 @@ impl State {
                             0
                         };
                         match self.heap_strides(list).map(|gpu| gpu + offset) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            // (The table lives as long as the heap the list
+                            // holds.)
+                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
                             None => {
                                 once!("a shader reads descriptor metadata without a view heap set");
                                 if slot == ochin_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -3112,15 +3210,8 @@ impl State {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
                         }
-                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
-                        // structure on it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, gpu);
-                            }
-                        }
+                        // (`tlas_gpu_va` keeps the host structure on the list.)
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
@@ -3151,29 +3242,17 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
-                    }
+                    // (The address is in live memory.)
+                    let kind = if srv { crate::root_args::Kind::Srv } else { crate::root_args::Kind::Cbv };
+                    self.root_arg(l, compute, param, kind, gpu);
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
                 if slot == ochin_shader::emit::SLOT_PAIR_MISSES {
                     // Ours: where a console wave's halves note a meeting that ran out.
+                    // (The buffer lives as long as the process.)
                     if let Some(gpu) = crate::pairmiss::address() {
-                        // SAFETY: an open list; the buffer lives as long as the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
                     }
                     continue;
                 }
@@ -3190,31 +3269,18 @@ impl State {
                 }
                 if slot == ochin_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
+                    // (The buffer lives as long as the process and the list
+                    // holds it.)
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, m.faults);
                     }
                     continue;
                 }
                 if slot == ochin_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
+                    // (The buffer lives as long as the process.)
                     if let Some(gpu) = crate::sampled::gpu() {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
                     }
                     continue;
                 }
@@ -3233,6 +3299,32 @@ impl State {
             crate::copystat::stage("bind.roots", &mut mark);
         }
         true
+    }
+
+    /// Sets a root view (or one-view table, `value` its descriptor handle)
+    /// at `param`: compute's always, graphics' unless the host list holds
+    /// that very one there already (`OCHIN_ROOT_ARG_SKIP=1`,
+    /// [`crate::root_args`]).
+    fn root_arg(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, kind: crate::root_args::Kind, value: u64) {
+        use crate::root_args::Kind;
+        if !compute && crate::root_args::on() && !self.root_args.view(param, kind, value) {
+            return;
+        }
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
+        // SAFETY: an open list; the callers pass live views and handles in
+        // the bound heap, as they did to the calls themselves.
+        unsafe {
+            match (compute, kind) {
+                (false, Kind::Cbv) => l.SetGraphicsRootConstantBufferView(param, value),
+                (false, Kind::Srv) => l.SetGraphicsRootShaderResourceView(param, value),
+                (false, Kind::Uav) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (false, Kind::Table) => l.SetGraphicsRootDescriptorTable(param, table),
+                (true, Kind::Cbv) => l.SetComputeRootConstantBufferView(param, value),
+                (true, Kind::Srv) => l.SetComputeRootShaderResourceView(param, value),
+                (true, Kind::Uav) => l.SetComputeRootUnorderedAccessView(param, value),
+                (true, Kind::Table) => l.SetComputeRootDescriptorTable(param, table),
+            }
+        }
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -3275,7 +3367,7 @@ impl State {
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            s.refresh_wide(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
             }
@@ -3290,14 +3382,8 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
-            }
+            // (The address is in a live buffer.)
+            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Uav, gpu);
             return true;
         }
         let heap = match self.heaps[0] {
@@ -3343,14 +3429,8 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
         true
     }
 
@@ -3429,14 +3509,8 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
         true
     }
 
@@ -3477,7 +3551,7 @@ impl State {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let left = s.left(address);
         if !*ON.get_or_init(|| crate::switch::on("OCHIN_ROOT_TAILS")) {
-            s.refresh(list, address, left);
+            s.refresh_wide(list, address, left);
             return;
         }
         let epoch = list.epoch();
@@ -3491,7 +3565,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::RootTailCovered, left - len);
         if len > 0 {
-            s.refresh(list, address, len);
+            s.refresh_wide(list, address, len);
             self.root_tails.insert(std::sync::Arc::as_ptr(s) as usize, (epoch, address));
         }
     }
@@ -3516,6 +3590,12 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        // `OCHIN_KEEP_SHOWN=3`: texture slots written since the frame's
+        // pass get theirs now, before this draw reads them
+        // (`HostHeap::hurry_pass`).
+        if let Some(_pass) = host.hurry_pass(crate::frame::current()) {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3534,16 +3614,6 @@ impl State {
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
-        static HEAP_BUF_INTERVAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let heap_buf_interval = *HEAP_BUF_INTERVAL.get_or_init(|| {
-            std::env::var("OCHIN_HEAP_BUFFER_INTERVAL")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(1)
-        });
-        if heap_buf_interval > 1 && !frame.is_multiple_of(heap_buf_interval) {
-            return Some(gpu);
-        }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
@@ -3559,13 +3629,16 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                // (`crate::winreads` counted the pass's views, one by one.)
+                shadow.refresh_counted(list, from, to - from);
             }
         }
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
+        let pass = host.texture_pass_guard();
         let _ = self.heap_textures(list, heap, host, None);
+        drop(pass);
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4238,6 +4311,15 @@ impl State {
         if !room {
             request_idle_reclaim();
         }
+        // `OCHIN_TEX_PARK=1`: card blocks are made only with room
+        // (`crate::pool::park_card_room`); the bytes of whole copies let be
+        // made this pass with no room (`PARK_PER_PASS`).
+        let mut park_bytes = 0u64;
+        if crate::pool::park_on() {
+            crate::pool::park_card_room(room, memory);
+            crate::pool::park_report(frame, memory);
+        }
+        crate::resource::quality::report(frame);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -4279,7 +4361,22 @@ impl State {
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room {
+            if crate::resource::tex_residency_three() {
+                // Texture residency mode 3: the textures made small for
+                // want of room grow by the room eviction made (below the
+                // target, which `room` does not see until the line), a
+                // byte budget a frame, the most recently sampled first.
+                crate::resource::tex_residency_grow(memory, frame);
+                if room {
+                    host.texture_slots_room(frame);
+                }
+            } else if room && crate::resource::tex_residency_on() {
+                // Texture residency made the room: the textures made small
+                // for want of room grow first, and more of them a pass,
+                // then the slots held back are due.
+                crate::resource::grow_small(GROW_PER_PASS_RESIDENCY);
+                host.texture_slots_room(frame);
+            } else if room {
                 host.texture_slots_room(frame);
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
@@ -4332,9 +4429,60 @@ impl State {
                 }
             });
         }
+        // Texture residency mode 2: the slots of textures back from their
+        // tiny copies go first, whatever the pass's time and bytes and the
+        // card's room (`urgent`); those not due yet are asked again.
+        let mut urgent: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if crate::resource::tex_residency_two() && sync.is_none() {
+            let wanted = crate::resource::tex_residency_urgent(host.id());
+            if !wanted.is_empty() {
+                let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
+                let (mut first, mut first_known) = (Vec::new(), Vec::new());
+                let (mut rest, mut rest_known) = (Vec::with_capacity(due.len()), Vec::with_capacity(due.len()));
+                for (slot, knew) in due.drain(..).zip(known.drain(..)) {
+                    if wanted_set.contains(&slot.0) && urgent.insert(slot.0) {
+                        first.push(slot);
+                        first_known.push(knew);
+                    } else {
+                        rest.push(slot);
+                        rest_known.push(knew);
+                    }
+                }
+                first.extend(rest);
+                first_known.extend(rest_known);
+                (due, known) = (first, first_known);
+                let missed: Vec<u32> = wanted.into_iter().filter(|index| !urgent.contains(index)).collect();
+                if !missed.is_empty() && crate::resource::tex_residency_three() {
+                    // Mode 3: not found due (the remapping makes them due
+                    // from the next frame, and a full queue may not hand
+                    // them out at all): due now, and first.
+                    let now = host.texture_slots_due_now(&missed, frame);
+                    if !now.is_empty() {
+                        let n = now.len();
+                        for &(index, _) in &now {
+                            urgent.insert(index);
+                        }
+                        let mut first: Vec<(u32, u64)> = now;
+                        first.append(&mut due);
+                        let mut first_known: Vec<_> = (0..n).map(|_| None).collect();
+                        first_known.append(&mut known);
+                        (due, known) = (first, first_known);
+                    }
+                    let still: Vec<u32> = missed.into_iter().filter(|index| !urgent.contains(index)).collect();
+                    if !still.is_empty() {
+                        crate::resource::tex_residency_urgent_again(host.id(), still);
+                    }
+                } else if !missed.is_empty() {
+                    crate::resource::tex_residency_urgent_again(host.id(), missed);
+                }
+            }
+        }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
+        }
+        if crate::bench::on() {
+            HEAP_TEXTURES_CENSUS_PACE.store(frame.wrapping_add(1), Ordering::Release);
         }
         // Where the card's memory is, and what the due slots would need
         // (`OCHIN_CARD_ACCOUNTING=1`; a line when the card first has no
@@ -4390,7 +4538,7 @@ impl State {
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                pressured,
+                crate::residency::texture_pressured(),
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
@@ -4411,7 +4559,8 @@ impl State {
             _ => span,
         };
         let began = std::time::Instant::now();
-        HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+        let before_loop = began.duration_since(entered).as_nanos() as u64;
+        HEAP_TEXTURE_REST[7].fetch_add(before_loop, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
         let kind = match PASS_BUDGET.get() {
             None => 0,
@@ -4427,6 +4576,11 @@ impl State {
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
+        // Slots another run of the frame works on are passed over
+        // (`OCHIN_TEX_PASS_CLAIM=1`, `crate::texture::claim`); let go
+        // after `tells`, so what came of them is told first.
+        let mut slot_claims = (frame_pass && crate::texture::claim::on())
+            .then(|| crate::texture::claim::RunClaims::new(&crate::texture::claim::CLAIMS, std::ptr::from_ref(host) as usize));
         for pos in 0..due.len() {
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
@@ -4436,7 +4590,8 @@ impl State {
             let (index, write) = due[pos];
             let knew = known[pos];
             let at_time = began.elapsed() > span;
-            if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+            let is_urgent = !urgent.is_empty() && urgent.contains(&index);
+            if (at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most) && !is_urgent {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
@@ -4446,6 +4601,11 @@ impl State {
                 // Already left the queue (finished by a concurrent pass, read
                 // through a table, made stale, or overwritten with a non-texture):
                 // nothing to tell back (`TextureQueue::same` would drop it).
+                continue;
+            }
+            if let Some(slot_claims) = slot_claims.as_mut()
+                && !slot_claims.take(index)
+            {
                 continue;
             }
             outcome(slot_outcome::TAKEN);
@@ -4653,8 +4813,14 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
+                    // With `OCHIN_TEX_PARK=1`, a slot admitted when `!room`
+                    // lands in PC shared GPU memory if no card hole fits. Hold
+                    // it back once both card and parked pools are at their
+                    // memory ceilings so we never push shared GPU memory / RAM
+                    // into driver or title OOM.
+                    let park_room = !crate::pool::park_on() || rest(6, || crate::pool::park_has_room(reserve));
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
+                    if visible && park_room && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         match first_upload_reserve(reserve, memory, has_commit) {
                             WindowAdmission::Admitted => first_upload = true,
@@ -4670,7 +4836,61 @@ impl State {
                     // its slot shows it, blurred, not the neutral texture or
                     // the texture it showed before; it grows when there is
                     // room (`resource::grow_small`).
+                    // A texture evicted to its tiny copy by texture
+                    // residency: that copy is made whatever the room (it
+                    // is tiny), so that its slots let the whole one go.
+                    // (Mode 2: one back from its tiny copy likewise, whole.)
+                    let tiny = !first_upload
+                        && (is_urgent || crate::resource::tex_residency_watching()
+                        && match &held {
+                            Some(View::Shader(object, _)) => crate::resource::tex_residency_evicted(*object as This),
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource)
+                                    .is_some_and(crate::resource::tex_residency_evicted)
+                            }),
+                            _ => false,
+                        });
+                    // `OCHIN_TEX_PARK=1`: never made small. Its whole copy
+                    // is made now, in a card hole or else in the PC's memory
+                    // (`crate::pool::park_on`), within a pass's bytes.
+                    // (The texture admitted: its bytes are weighed as the
+                    // copy will have them, less what `OCHIN_TEXTURE_QUALITY`
+                    // cuts.)
+                    let admitted = if first_upload || tiny || !crate::pool::park_on() || !park_room {
+                        None
+                    } else if park_bytes >= PARK_PER_PASS {
+                        PARK_PASS_FULL.fetch_add(1, Ordering::Relaxed);
+                        None
+                    } else {
+                        match &held {
+                            Some(View::Shader(object, _)) => {
+                                let object = *object as This;
+                                rest(1, || crate::resource::park_admit(object).then_some(object))
+                            }
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource).filter(|&t| crate::resource::park_admit(t))
+                            }),
+                            _ => None,
+                        }
+                    };
+                    let pass_full = !first_upload && !tiny && crate::pool::park_on() && park_room && park_bytes >= PARK_PER_PASS;
+                    // Nothing it could weigh, or not parkable: made all the
+                    // same, never held (`PARK_THROUGH`).
+                    let through = !first_upload && !tiny && crate::pool::park_on() && park_room && !pass_full && admitted.is_none();
+                    if through {
+                        PARK_THROUGH.fetch_add(1, Ordering::Relaxed);
+                        park_bytes += placed_len;
+                    }
+                    let parked = admitted.is_some() || through;
+                    if let Some(texture) = admitted {
+                        park_bytes += crate::resource::quality::scaled_len(texture, placed_len);
+                    }
                     let small = !first_upload
+                        && !tiny
+                        && !parked
+                        && !crate::pool::park_on()
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
                             false
@@ -4703,8 +4923,13 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                    } else if !first_upload {
+                    } else if pass_full {
+                        // Not held back for seconds: due again at the next
+                        // pass, which lets the next bytes be made.
+                        break;
+                    } else if !first_upload && !tiny && !parked {
                         refused += 1;
+                        SLOTS_HELD.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -4750,10 +4975,28 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
-            let shows_other = !baking
+            // `OCHIN_TEX_PARK=2`: a texture whose host copy was moved whole
+            // likewise: the slot holds the old copy and shows it until the
+            // new one's upload has run (made from this very record, so made
+            // again by force then: `texture_slot_flip_moved`). Made at once,
+            // it showed the new copy's piece before its bytes were in: what
+            // the piece held before, another texture's (run p2-park2).
+            let moved = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && crate::pool::park_on()
+                && match &held {
+                    Some(View::Shader(object, _)) => crate::resource::park_moved(*object as This),
+                    Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        crate::resource::texture_at(address, resource).is_some_and(crate::resource::park_moved)
+                    }),
+                    _ => false,
+                };
+            let shows_other = moved
+                || !baking
+                    && !sync_bake
+                    && crate::resource::held_only()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -4800,6 +5043,11 @@ impl State {
                     continue;
                 }
             };
+            // `OCHIN_TEX_PARK_CHECK=1`: a slot made at once from a copy no
+            // upload has filled yet is counted (the park's line).
+            if !shows_other && !late && park_check() {
+                crate::resource::park_check_at_once(resource);
+            }
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
@@ -4918,7 +5166,10 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+            if moved && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED].fetch_add(1, Ordering::Relaxed);
+                shown(2, || host.texture_slot_flip_moved(list, index, handle, key));
+            } else if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
             if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
@@ -4994,6 +5245,9 @@ impl State {
                     let current = crate::host::host().and_then(|h| h.video_memory());
                     (current, crate::resource::room(current))
                 });
+                if crate::pool::park_on() {
+                    crate::pool::park_card_room(room, memory);
+                }
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -5008,12 +5262,22 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if let Some(mut slot_claims) = slot_claims.take() {
+            slot_claims.release();
+            crate::texture::claim::PASSED.fetch_add(slot_claims.passed, Ordering::Relaxed);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
+        // (From the two readings above: no clock read of its own, and
+        // nothing with the record off.)
+        if crate::bench::on() {
+            TEX_PASS[0].fetch_add(before_loop.saturating_add(took), Ordering::Relaxed);
+            TEX_PASS[1].fetch_add(1, Ordering::Relaxed);
+        }
         if frame_pass && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
@@ -5060,9 +5324,9 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -5169,18 +5433,19 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`OCHIN_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
+    /// is left out (`OCHIN_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing structures
+    /// nearly every ray the screen-space march does not resolve reaches it, and it gives each the
+    /// sky's light: on floors seen at a grazing angle, a white grain the title's denoiser cannot
+    /// smooth (play session 2026-11-27, the house's parquet). Left out, those rays keep what the
+    /// screen-space passes found. The transparent layer's runs: left out too, glass reflections
+    /// formed in squares and slow shapes (RTX 5060 Ti, 2026-12-01). Water's are kept: without
+    /// them its reflections hold earlier frames' bytes.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("OCHIN_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5530,7 +5795,19 @@ impl State {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, resource as This, state);
+            // The depth is read by the pass, not by the title's program
+            // (a place of its tables it may not even declare): mode 2 reads
+            // an aliased one only if this list shows it still holds its
+            // tiles (the title's own use of it in this list, the program's
+            // binding included, nothing on its pages since); else no
+            // stand-in for this one (counted).
+            if !list.layer_may_read(resource as This, crate::alias_rt::Site::Ambient) {
+                return false;
+            }
+            // (The ambient pass's read: the layer's, `crate::alias_rt::Via::Layer`.)
+            crate::alias_rt::layer(crate::alias_rt::Site::Ambient, || {
+                crate::list::ensure_state(list, resource as This, state);
+            });
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -6000,7 +6277,10 @@ impl State {
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
-            readable(list, u.kind, &view);
+            // Read through slot `index` of the title's heap: with the
+            // sampled marks on, a slot no shader sampled lately is no read
+            // (`crate::alias_rt::Via::Idle`).
+            crate::alias_rt::in_slot(index, || readable(list, u.kind, &view));
             // Up to date by this draw: not the texture pass's to make.
             if !already_tabled {
                 if crate::descriptor::host::is_texture_view(&view) {
@@ -6053,7 +6333,12 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            // (A table whose constant buffers all read in the graphics heap's
+            // twin, `OCHIN_CBV_ALIGN`, is mirrored at its place like others.)
+            let cbvs_fresh = group.has_cbv
+                && !(crate::heap_twin::cbv_direct()
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
+            let needs_snapshot = cbvs_fresh
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -6278,10 +6563,25 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let card_table = CARD_TABLE.get();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                // A small placed buffer the shader reads, from its copy on
+                // the card. The copy is this list's: the table is not shared.
+                if card_table
+                    && group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv)
+                    && let Some(view @ View::Placed(false, ..)) = crate::descriptor::view(table + u64::from(k) * 32)
+                    && let Some((start, len, element)) = crate::descriptor::host::placed_buffer_bytes(&view)
+                    && let Some(shadow) = crate::shadow::find(start, len)
+                    && let Some((ring, at)) = list.card_copy(&shadow, start, len, element)
+                    && host.placed_copy_at(index, &view, &ring, at)
+                {
+                    readable(list, ResourceType::Srv, &view);
+                    constants = true;
+                    continue;
+                }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -6361,12 +6661,18 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        let made = host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                        }
+                        // Not made: the neutral texture, unless
+                        // `OCHIN_NO_NEUTRAL` makes it now that its upload
+                        // is in this list, or shows its tiny copy.
+                        if !made && crate::descriptor::host::is_texture_view(&view) {
+                            host.table_slot_unmade(index, &view, kind.is_some());
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -6950,6 +7256,22 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        signature: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        // (`OCHIN_ROOT_ARG_SKIP`: the passes of ours an indirect execution
+        // records around it are not followed argument by argument, so what
+        // the host list held before it and after it is not known.)
+        self.root_args.clear();
+        let ran = self.execute_indirect_inner(list, signature, arguments, count);
+        self.root_args.clear();
+        ran
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -6957,8 +7279,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         // Skip before the argument clamp can mutate the indirect buffer.
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
@@ -6979,7 +7301,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (OCHIN_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (OCHIN_RAYMISS_KEEP=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7842,7 +8164,30 @@ impl RecordHash {
     }
 }
 
+/// A constant buffer view read where the title wrote it, in the graphics
+/// heap's twin (`crate::heap_twin`, `OCHIN_CBV_ALIGN`): nothing to bring up
+/// to date, and no copy at 256 bytes to make.
+fn constant_direct(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` reads in
+/// the twin ([`constant_direct`]).
+fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constant_direct(&view))
+    })
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -7873,9 +8218,16 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            crate::texture::seed_pending(list, *resource as This);
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            // (Both copies on the host stand in for title memory the
+            // console reads as it is: the layer's uses of the textures,
+            // `crate::alias_rt::Via::Layer`.)
+            crate::alias_rt::layer(crate::alias_rt::Site::Seed, || {
+                crate::texture::seed_pending(list, *resource as This);
+            });
+            let aliased = crate::alias_rt::layer(crate::alias_rt::Site::FormatAlias, || {
+                crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()))
+            });
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -7902,7 +8254,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            // (A slot the draw's shaders declare: a read, for aliased
+            // textures, `crate::alias_rt::Via`.)
+            crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                crate::list::ensure_state(list, *resource as This, state);
+            });
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.state", &mut mark);
             // `OCHIN_DUMP_READS=1`: textures shaders read are dumped with the targets too
@@ -7937,9 +8293,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            crate::readwatch::written(*resource as This, crate::readwatch::UAV);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                    crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                });
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.uav", &mut mark);
@@ -9707,7 +10066,7 @@ mod root_cbv_tests {
         ID3D12RootSignature,
     };
     use windows::core::s;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };

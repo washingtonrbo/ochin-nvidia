@@ -3,7 +3,9 @@
 //! Creating a committed `D3D12_HEAP_TYPE_DEFAULT` UAV buffer costs a synchronous
 //! `CreateCommittedResource` (64 KiB minimum alignment), `MakeResident`, and
 //! [`mapped`] copy-queue fence wait (`0.30-1.60 ms` per call). `HostList`
-//! recycles its per-recording `between` buffers at [`HostList::reset`] and its
+//! recycles its per-recording `between` buffers and the buffers of its placed
+//! constants (`HostList::place_constant`, those no descriptor slot still
+//! shows) at [`HostList::reset`] and its
 //! `card_budget`, `indirect_args`, and `batch_args` buffers when dropped
 //! (`IDLE_MOST` overflow or `OCHIN_ALLOCATOR_TRIM` idle-list trim) through
 //! [`UAV_SPARE`], keyed by exact `Width` in power-of-two multiples of 64 KiB.
@@ -91,6 +93,17 @@ pub(super) fn uav_bucket_size(size: u64) -> u64 {
 /// [`UAV_SPARE`], falling back to [`Host::uav_buffer`] (`ahead::card_if_ready`
 /// for 64 KiB, then fresh creation).
 pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    let taken = take_uav_from(host, size);
+    if let Some(buffer) = &taken {
+        crate::cardledger::retag(buffer, crate::cardledger::Kind::Scratch);
+        // All of it, until the taker says less (the ledger's waste line).
+        crate::cardledger::asked(buffer, size);
+    }
+    taken
+}
+
+/// [`take_uav`], before the card ledger is told whose the buffer is now.
+fn take_uav_from(host: &Host, size: u64) -> Option<ID3D12Resource> {
     if uav_pool()
         && size <= UAV_SPARE_MAX_ITEM
         && let Some(buffer) = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -101,7 +114,18 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    host.uav_buffer(size)
+    // None kept: one made ahead, resident and mapped already (`reserve`),
+    // else one made now, waited for on this thread.
+    if !super::reserve::card_lane(size) {
+        return host.uav_buffer(size);
+    }
+    if let Some(buffer) = super::reserve::take_card() {
+        return Some(buffer);
+    }
+    let started = std::time::Instant::now();
+    let made = host.uav_buffer(size);
+    super::reserve::made_by_list(started);
+    made
 }
 
 /// Returns `COMMON`-state UAV buffers whose GPU work has completed to
@@ -117,6 +141,9 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
         let mut spare = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, size) in buffers {
             let rejected = if pool_on && size <= UAV_SPARE_MAX_ITEM {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::UavPool);
+                // Asked for by no one while it is kept; the next taker says what it needs.
+                crate::cardledger::asked(&buffer, size);
                 spare.give(buffer, size, limit)
             } else {
                 Some(buffer)
@@ -175,6 +202,17 @@ pub(super) fn drain_retired_uavs(finished: u64) {
     }
 }
 
+/// Whether [`UAV_SPARE`] keeps the buffer `raw` (its interface pointer) of `size` bytes.
+#[cfg(test)]
+pub(super) fn spare_holds(raw: usize, size: u64) -> bool {
+    UAV_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kept
+        .iter()
+        .any(|(b, s)| b.as_raw() as usize == raw && *s == size)
+}
+
 fn high_vram_usage() -> (bool, bool) {
     let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) else {
         return (false, false);
@@ -187,7 +225,8 @@ fn high_vram_usage() -> (bool, bool) {
 }
 
 fn maybe_window_trim() {
-    if allocator_trim().is_none() {
+    // (`OCHIN_POOL_TRIM` trims on the same window: `crate::pool::trim_on`.)
+    if allocator_trim().is_none() && !crate::pool::trim_on() {
         return;
     }
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -235,13 +274,15 @@ pub(super) fn trim_uav_spare_pressure() {
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit()
-        || vram_critical
-        || (crate::residency::pressured() && !keeps_under_pressure())
-    {
+    if crate::residency::critical_commit() || vram_critical {
         trim_uav_spare_to(0);
     } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
+        let floor = if vram_high || !keeps_under_pressure() {
+            0
+        } else {
+            UAV_SPARE_WARM_FLOOR
+        };
+        window_trim_uav_spare(floor);
     } else {
         maybe_window_trim();
     }

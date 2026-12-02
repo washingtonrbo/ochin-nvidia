@@ -1,6 +1,6 @@
 //! What a recorded frame (`OCHIN_RECORD`, `docs/replay.md`) bound for one
 //! pipeline, read from the capture's files alone: no device is made and
-//! nothing is run (`victory replay` hangs some cards).
+//! nothing is run (`darner replay` hangs some cards).
 //!
 //!     cargo run --release -p ochin-gpu --example capture_probe -- <capture-n folder> <text> [ids]
 //!

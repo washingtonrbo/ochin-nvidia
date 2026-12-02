@@ -1244,7 +1244,7 @@ mod tests {
             208,
         ];
         words.resize(5 + 4 * 7, 0);
-        let dir = std::env::temp_dir().join(format!("victory-dump-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dump_description_dir(&dir, words.as_ptr().cast(), 7);
         dump_description_dir(&dir, words.as_ptr().cast(), 7);

@@ -1,4 +1,4 @@
-# Starts your own copy of the title on VIctory-NVIDIA with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Starts your own copy of the title on Darner with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -21,7 +21,7 @@
 # ochin-settings.txt under OCHIN_HOME, or in the repository folder by default. The script reads it at each start.
 #
 # Build first (README). Run from a normal window, not as administrator. Each run writes a log to
-# the logs folder under OCHIN_HOME (default %LOCALAPPDATA%\victory).
+# the logs folder under OCHIN_HOME (default %LOCALAPPDATA%\darner).
 # Every OCHIN_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -46,7 +46,7 @@ param(
     # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
     # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (OCHIN_FIDELITYFX_DIR, else
     # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them) and DLSS for the upscaling, on either console.
-    # fsr4 (experimental, as `victory play --fg-type fsr4`): AMD's PC upscaler in place of DLSS (FSR 4 on RDNA 4,
+    # fsr4 (experimental, as `darner play --fg-type fsr4`): AMD's PC upscaler in place of DLSS (FSR 4 on RDNA 4,
     # OCHIN_PC_FSR), its scene at -Dlss's size (quality where -Dlss is off), and with -FrameGen FSR 4 frame
     # generation (OCHIN_FSR_FRAMEGEN=4, 2X). Same DLLs.
     [ValidateSet('auto', 'dlss', 'fsr', 'fsr4')][string]$FgType = 'auto',
@@ -58,12 +58,12 @@ param(
     # ran fast. -FixedStep: our clock alone (OCHIN_FRAME_INTERVAL_US), as before.
     [switch]$FixedStep,
     [switch]$ForceMfg,
-    # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
+    # Every shader and the loading pipelines made first (`darner preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
     # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
     # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
-    # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
+    # http(s) URL fetched once into %LOCALAPPDATA%\darner\splash. -NoPreloadWindow: in this window only.
     [string]$Splash = '',
     [switch]$NoPreloadWindow,
     [switch]$WarmUsed,
@@ -83,7 +83,7 @@ $preloadWindow = $null
 # switches below are cleared).
 $preload = $Preload -or $env:OCHIN_PRELOAD -eq '1'
 # Its "CLEAR SHADER CACHE" restarts this with OCHIN_CLEAR_SHADERS=1 (read here too): the shaders and pipelines
-# made so far are deleted before the game starts (`victory clear-shaders`).
+# made so far are deleted before the game starts (`darner clear-shaders`).
 $clearShaders = $env:OCHIN_CLEAR_SHADERS -eq '1'
 # What the F1 menu saved: its own choices (OCHIN_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
@@ -134,38 +134,40 @@ $settings = @{
     OCHIN_WC_NO_BACK = '1'; OCHIN_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     OCHIN_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
-    OCHIN_TEXTURE_POOL = '1'; OCHIN_RIPE_BLOCKS = '0'; OCHIN_TEXTURE_NO_WAIT = '1'; OCHIN_TEXTURE_CATCHUP = '0'
-    OCHIN_TEXTURE_STAGE_MS = '32'; OCHIN_LEVELS_ON_DEMAND = 'auto'
+    # Textures: pool with no blocks made ahead, 24 ms a pass with catch-up, levels not on demand (as play mode, #205)
+    OCHIN_TEXTURE_POOL = '1'; OCHIN_RIPE_BLOCKS = '0'; OCHIN_TEXTURE_NO_WAIT = '1'; OCHIN_TEXTURE_CATCHUP = '1'
+    OCHIN_TEXTURE_STAGE_MS = '24'; OCHIN_LEVELS_ON_DEMAND = '0'
     # OCHIN_POOL_SMALL at its default (textures of 64 KiB and less at 4 KiB multiples in the pool): the 64 KiB
     # placement was for device losses on an AMD card. On the RTX 5070 Ti the same ~18,000 textures took 1.52 GB
     # instead of 2.24 and the pool's blocks 2.8 GB instead of 3.9; no device loss in six minutes.
     # Small textures at 4 KiB. RTX 2060, Series S, one switch: about 10 fps to 13, about 800 MB less on the card (2026-11-28)
-    OCHIN_PRELUDE_UPLOADS = '1'; OCHIN_SHOW_NEW_LATER = '1'; OCHIN_POOL_SMALL = '1'; OCHIN_TABLED_REREAD = '1'
+    OCHIN_PRELUDE_UPLOADS = '1'; OCHIN_SHOW_NEW_LATER = '1'; OCHIN_POOL_SMALL = '0'; OCHIN_TABLED_REREAD = '1'
     OCHIN_QUEUE_HOST_TEXTURES = '0'
     # Descriptor heaps' records
     OCHIN_HEAP_SYNC_FIRST = '1'; OCHIN_SYNC_IN_PLACE = '1'; OCHIN_SPANS_QUICK = '1'; OCHIN_SYNC_FINE = '1'
     OCHIN_HEAP_SYNC_AT_SUBMIT = '1'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
-    # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
+    # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `darner play`.
     OCHIN_TEXSPK_PASS_MS = '8'; OCHIN_PASSES_HOT = '1'; OCHIN_HELPER_PRIORITY = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    OCHIN_AMBIENT = '0.8'; OCHIN_AMBIENT_AIR = '1.5'; OCHIN_AMBIENT_SPECULAR = '1'
+    OCHIN_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     OCHIN_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     OCHIN_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down, so `victory warm` can make them ahead
+    # Pipelines the title makes are written down, so `darner warm` can make them ahead
     OCHIN_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
     # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
     # a face needs is dropped.
-    OCHIN_PIPELINE_LOWEST = '0'; OCHIN_PIPELINE_WORKERS = $pipelineWorkers; OCHIN_PIPELINE_SLOW = '0'
+    OCHIN_PIPELINE_WORKERS = $pipelineWorkers
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     OCHIN_SLOT_EVICT = '1'
     OCHIN_ALLOCATOR_TRIM = '1'
     OCHIN_BUDGET_PACK = '1'
+    # (Not OCHIN_WAIT_RESIDENT, OCHIN_AHEAD_CARD_PCT, OCHIN_BUFFERS_KEPT or OCHIN_AHEAD_NORMAL any more:
+    # `darner play` does not set them, and a player's GPU hang after 25 minutes had them on, #205.)
 }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
@@ -182,14 +184,14 @@ if (-not $SeriesS) {
     elseif ($Res -eq '1080to1440') { $settings.OCHIN_RENDER_1080P = '1' }
 }
 # Where ochin-nvidia.exe keeps NVIDIA's and AMD's files (its get-dlss and get-fsr, and its first start): OCHIN_HOME,
-# else %LOCALAPPDATA%\victory. Looked in after this repository's own folders, as ochin-nvidia.exe looks there before
+# else %LOCALAPPDATA%\darner. Looked in after this repository's own folders, as ochin-nvidia.exe looks there before
 # its own: without it, a PC set up with ochin-nvidia.exe ran this launcher without DLSS and said so only in this
 # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
-$victoryHome = if ($env:OCHIN_HOME) { $env:OCHIN_HOME } else { Join-Path $env:LOCALAPPDATA 'ochin-nvidia' }
+$darnerHome = if ($env:OCHIN_HOME) { $env:OCHIN_HOME } else { Join-Path $env:LOCALAPPDATA 'ochin-nvidia' }
 if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where OCHIN_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else ochin-nvidia.exe's.
     $sl = if ($env:OCHIN_STREAMLINE_DIR) { $env:OCHIN_STREAMLINE_DIR } else {
-        @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
+        @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $darnerHome 'nvidia-sdk\Streamline\bin\x64')) |
             Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
     }
     if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
@@ -214,12 +216,12 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 }
 # AMD's FidelityFX DLLs: where OCHIN_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else ochin-nvidia.exe's.
 $fx = if ($env:OCHIN_FIDELITYFX_DIR) { $env:OCHIN_FIDELITYFX_DIR } else {
-    @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
+    @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $darnerHome 'amd-fidelityfx')) |
         Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
-# -FgType fsr4: AMD's PC upscaler takes the title's upscalings, as `victory play --fg-type fsr4` sets it up
+# -FgType fsr4: AMD's PC upscaler takes the title's upscalings, as `darner play --fg-type fsr4` sets it up
 # (play.rs). Its scene at -Dlss's size, quality where that is off: with frame generation and no mode named the
 # layer keeps the scene at the output's size, which on an RX 9070 XT (2026-11-29) rendered 2560x1440 with
 # nothing upscaled and fell from about 22 to 3 fps once a save was loaded.
@@ -257,10 +259,19 @@ elseif ($fpsWanted -ge 1000) {
     $settings.OCHIN_FRAME_INTERVAL_MS = '0'; $settings.OCHIN_TITLE_FPS = '59'
 }
 else { $settings.OCHIN_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+$asked = @{}   # switches the F1 menu or -More set: play mode's defaults never replace them
 foreach ($k in $menu.Keys) {
     if ($k -like 'OCHIN_MENU_*') { continue }
+    $asked[$k] = $true
     if ($k -eq 'OCHIN_TEXTURE_ROOM_PERCENT') { $settings.Remove('OCHIN_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
+}
+# F1's RAY TRACING row, as ochin-nvidia.exe play does it (play.rs): one of the two switches, over older
+# lines. Left out here, the choice never reached the game and the row showed nothing (#155).
+if ($menu['OCHIN_MENU_RT'] -in 'off', 'software', 'hardware') {
+    $settings.Remove('OCHIN_BVH_BUILDER'); $settings.Remove('OCHIN_HW_RT')
+    if ($menu['OCHIN_MENU_RT'] -eq 'software') { $settings.OCHIN_BVH_BUILDER = '1' }
+    elseif ($menu['OCHIN_MENU_RT'] -eq 'hardware') { $settings.OCHIN_HW_RT = '1' }
 }
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over
@@ -283,13 +294,14 @@ foreach ($item in $More) {
     }
 }
 foreach ($k in $moreSettings.Keys) {
+    $asked[$k] = $true
     if ($k -eq 'OCHIN_TEXTURE_ROOM_PERCENT') { $settings.Remove('OCHIN_FRAMEGEN_ROOM_RESERVE') }
     if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
 }
 # A held mouse that is not put back in the middle stops at the window's edge, and with it the turning.
 if ($settings.OCHIN_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('OCHIN_MOUSE_WARP')) { $settings.OCHIN_MOUSE_WARP = '1' }
 # Mouse and keyboard (F1, MOUSE AND KEYBOARD), as ochin-nvidia.exe play does it (play.rs): the keys and
-# sensitivity in bindings.ini in %LOCALAPPDATA%\victory (OCHIN_HOME if set), written with the
+# sensitivity in bindings.ini in %LOCALAPPDATA%\darner (OCHIN_HOME if set), written with the
 # repository's defaults the first time, and the game started with it. Without that file named, the game
 # had no mouse and keyboard however the menu was set, and KEY BINDINGS asked to turn them on (#1369).
 # A OCHIN_MNK_BINDINGS given with -More names another file.
@@ -314,7 +326,7 @@ $settings.OCHIN_MENU_CONSOLE = $console
 $settings.OCHIN_MENU_RES = $Res
 $settings.OCHIN_MENU_DLSS = if ($hasSavedDlss -or $settings.OCHIN_DLSS -eq '1') { $Dlss } else { 'off' }
 if ($ForceMfg -and $settings.OCHIN_DLSS -eq '1') {
-    $mfgDir = Join-Path $env:LOCALAPPDATA 'victory\mfg-unlocker'
+    $mfgDir = Join-Path $env:LOCALAPPDATA 'darner\mfg-unlocker'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1') -To $mfgDir
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
     if (Test-Path -LiteralPath $mfgDll) {
@@ -325,6 +337,7 @@ if ($ForceMfg -and $settings.OCHIN_DLSS -eq '1') {
 }
 $settings.OCHIN_MENU_FRAMEGEN = if ($settings.OCHIN_FRAMEGEN -eq '1' -or $settings.OCHIN_FSR_FRAMEGEN -in '1', '4') { [string]$settings.OCHIN_FRAMEGEN_X } else { '0' }
 $settings.OCHIN_MENU_FG_TYPE = $FgType
+$settings.OCHIN_MENU_RT = if ($settings.OCHIN_HW_RT -eq '1') { 'hardware' } elseif ($settings.OCHIN_BVH_BUILDER -eq '1') { 'software' } else { 'off' }
 $settings.OCHIN_MENU_FPS = [string]$fpsWanted
 $settings.OCHIN_MENU_FILE = $menuFile
 $settings.OCHIN_MENU_PLAY = $MyInvocation.MyCommand.Path
@@ -332,44 +345,51 @@ $settings.OCHIN_MENU_CWD = $PWD.ProviderPath
 $settings.OCHIN_MENU_ARGS = "-Exe `$env:OCHIN_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
-$victory = Join-Path $repo "target\$Build\ochin-nvidia.exe"
-if (-not (Test-Path $victory)) {
+$darner = Join-Path $repo "target\$Build\ochin-nvidia.exe"
+if (-not (Test-Path $darner)) {
     # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $darner, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p ochin-nvidia --features diagnostics }
         else { cargo build --release --locked -p ochin-nvidia }
     } finally { Pop-Location }
-    if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
+    if (-not (Test-Path $darner)) { Write-Host "The build did not make $darner."; exit 1 }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
 # Absolute before the folder changes below: the title is started from the repository's folder, where a
 # relative path would not be found (the check above looks from the folder the launcher was started in).
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 # Every translated shader is SM 6.6. Windows 10's own Direct3D 12 stops at 6.5, and with no D3D12\D3D12Core.dll
-# beside ochin-nvidia.exe it makes no device at all ("none"); `victory get-d3d12` fetches Microsoft's newer runtime
-# there, as `victory play` does. Asked only while that folder is missing; nothing is fetched at 6.6 or above.
-if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $victory) 'D3D12\D3D12Core.dll'))) {
-    $model = "$(& $victory shader-model 2>$null | Select-Object -Last 1)".Trim()
+# beside ochin-nvidia.exe it makes no device at all ("none"); `darner get-d3d12` fetches Microsoft's newer runtime
+# there, as `darner play` does. Asked only while that folder is missing; nothing is fetched at 6.6 or above.
+if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $darner) 'D3D12\D3D12Core.dll'))) {
+    $model = "$(& $darner shader-model 2>$null | Select-Object -Last 1)".Trim()
     if ($model -notmatch '^\d+\.\d+$' -or [version]$model -lt [version]'6.6') {
         Write-Host "Direct3D 12 here runs shader model $(if ($model -match '^\d+\.\d+$') { $model } else { 'none (no device)' }); the game's translated shaders need 6.6."
-        & $victory get-d3d12
+        & $darner get-d3d12
         if ($LASTEXITCODE -ne 0 -and $model -match '^\d+\.\d+$') {
-            Write-Host "Microsoft's Direct3D 12 runtime did not arrive: every shader would be refused. ``$victory get-d3d12`` tries again."
+            Write-Host "Microsoft's Direct3D 12 runtime did not arrive: every shader would be refused. ``$darner get-d3d12`` tries again."
             exit 1
         }
     }
+}
+# Play mode's own defaults (`darner play-defaults`, play.rs's SETTINGS) under this start's options, the F1 menu's
+# choices and -More: the two ways in start the game alike and cannot drift apart again (#205).
+$defaults = & $darner play-defaults 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $defaults) { throw "$darner play-defaults gave no settings: rebuild ochin-nvidia.exe" }
+foreach ($line in $defaults) {
+    if ("$line" -match '^(OCHIN_[A-Z0-9_]+)=(.*)$' -and -not $asked.ContainsKey($Matches[1])) { $settings[$Matches[1]] = $Matches[2] }
 }
 $settings.OCHIN_MENU_EXE = $Exe
 # The optional ReShade host has its own application directory. DXGI and its
 # add-ons are discovered next to that executable, including at process start.
 # For an RTX 40, install the full add-on edition of ReShade and the optional
 # mavismmg/MFGAdaUnlock-RenoDx add-on in target/<build>/ada-mfg. In a new
-# PowerShell session set $env:GTA6_ADA_MFG='1' and $env:GTA6_FRAMEGEN_X='4',
+# PowerShell session set $env:NVIDIA_ADA_MFG='1' and $env:NVIDIA_FRAMEGEN_X='4',
 # then run .\PLAY_FRAMEGEN.cmd 3. The multiplier override accepts 2 through 6.
-if ($env:GTA6_ADA_MFG -eq '1') {
+if ($env:NVIDIA_ADA_MFG -eq '1') {
     $hostDir = Join-Path $repo "target\$Build\ada-mfg"
     foreach ($file in 'dxgi.dll', 'renodx-mfgunlock.addon64') {
         if (-not (Test-Path -LiteralPath (Join-Path $hostDir $file) -PathType Leaf)) {
@@ -377,37 +397,37 @@ if ($env:GTA6_ADA_MFG -eq '1') {
         }
     }
     $hostExe = Join-Path $hostDir 'ochin-nvidia.exe'
-    if (-not (Test-Path -LiteralPath $hostExe) -or (Get-FileHash $victory).Hash -ne (Get-FileHash $hostExe).Hash) {
-        Copy-Item -LiteralPath $victory -Destination $hostExe -Force -ErrorAction Stop
+    if (-not (Test-Path -LiteralPath $hostExe) -or (Get-FileHash $darner).Hash -ne (Get-FileHash $hostExe).Hash) {
+        Copy-Item -LiteralPath $darner -Destination $hostExe -Force -ErrorAction Stop
     }
-    $victory = $hostExe
+    $darner = $hostExe
 }
 # Switches left over in this window are cleared; path settings and the card stay, as the launcher's KEPT
-# keeps them (apps\victory\src\play.rs; ochin-nvidia.toml gives the paths otherwise). Cleared, OCHIN_HOME sent
+# keeps them (apps\darner\src\play.rs; ochin-nvidia.toml gives the paths otherwise). Cleared, OCHIN_HOME sent
 # the preload's and the game's caches to %LOCALAPPDATA% (#751).
 $paths = 'OCHIN_MENU_PAD', 'OCHIN_HOME', 'OCHIN_ADAPTER', 'OCHIN_CONFIG', 'OCHIN_GAME_DIR', 'OCHIN_CACHE_DIR', 'OCHIN_DATA_DIR', 'OCHIN_STREAMLINE_DIR', 'OCHIN_FIDELITYFX_DIR', 'OCHIN_LOG'
 Get-ChildItem Env:OCHIN_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-# Play mode's defaults that are part of the shader translation key (apps\victory\src\play.rs): without them
-# a cache made by `victory preload` is never hit and every shader is translated again in play (#4067).
+# Play mode's defaults that are part of the shader translation key (apps\darner\src\play.rs): without them
+# a cache made by `darner preload` is never hit and every shader is translated again in play (#4067).
 foreach ($k in 'OCHIN_BVH_MISS', 'OCHIN_NAN_SCRUB', 'OCHIN_SAMPLED_MARKS') { if (-not $settings.ContainsKey($k)) { $settings[$k] = '1' } }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+$log = Join-Path $logs ('darner-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # ochin-nvidia.toml is read from here
 try {
     if ($clearShaders) {
-        & $victory clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }
+        & $darner clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }
     }
     if ($WarmUsed) {
         $warmArgs = @('warm', '--used')
         if ($settings.OCHIN_PRELOAD_JOBS -match '^[1-9][0-9]*$') {
             $warmArgs += @('--jobs', $settings.OCHIN_PRELOAD_JOBS)
         }
-        & $victory @warmArgs 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
+        & $darner @warmArgs 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
         exit $LASTEXITCODE
     }
     if ($preload) {
@@ -416,10 +436,10 @@ try {
         $began = Get-Date
         if (-not $NoPreloadWindow) {
             $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash) -Icon (Get-SplashIcon $Exe) `
-                -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
+                -StateFile (Join-Path $env:LOCALAPPDATA 'darner\preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
+        & $darner preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
             $line = "$_"; $writer.WriteLine("# preload: $line"); Update-PreloadWindow $preloadWindow $line; $line
         }
         $code = $LASTEXITCODE
@@ -431,7 +451,7 @@ try {
     }
     # DLSS Enabler (winmm.dll beside ochin-nvidia.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
-    $env:VFG_BIN = $victory; $env:VFG_EXE = $Exe
+    $env:VFG_BIN = $darner; $env:VFG_EXE = $Exe
     $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $repo
@@ -441,5 +461,5 @@ try {
     $global:LASTEXITCODE = $p.ExitCode
 }
 finally { Pop-Location; $writer.Dispose(); Close-PreloadWindow $preloadWindow }
-# What `victory run` returned: a title that failed is a failed start for whoever called this script.
+# What `darner run` returned: a title that failed is a failed start for whoever called this script.
 exit $LASTEXITCODE

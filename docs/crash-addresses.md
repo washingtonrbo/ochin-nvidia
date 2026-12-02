@@ -1,10 +1,10 @@
 # Known stops, by address
 
-When the game stops, `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` gets an
+When the game stops, `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log` gets an
 entry like this one:
 
 ```
-VIctory: unhandled exception 0x80000003 at victory-image-b99f876b74d4a77f.dll+0x2219650
+Darner: unhandled exception 0x80000003 at darner-image-b99f876b74d4a77f.dll+0x2219650
 ```
 
 The part after `+` is where in the game the stop happened. `b99f876b…` is the
@@ -22,7 +22,7 @@ that.
   `r8 = rsi = 0x10000`.
 - **What it is:** the Series S game stops when its scene is DLAA's 1920x1080
   (CONSOLE: SERIES S with DLSS at DLAA, or SERIES S PICTURE: 1920X1080 (DLAA)).
-- **What to do:** edit `%LOCALAPPDATA%\victory\ochin-settings.txt`:
+- **What to do:** edit `%LOCALAPPDATA%\darner\ochin-settings.txt`:
   - change `OCHIN_MENU_S_RES=1080` to `720`. On Series S that line sets the
     DLSS mode, so changing `OCHIN_MENU_DLSS` alone is not enough;
   - or change `OCHIN_MENU_CONSOLE=series-s` to `series-x`. Series X runs DLAA;
@@ -45,7 +45,7 @@ that.
   `appdata0.rpf` gives.
 - **What to do:**
   - Keep `game_scarlett_master.exe` in the folder that holds the package's
-    archives. VIctory maps the game's `G:` drive to the executable's folder. In
+    archives. Darner maps the game's `G:` drive to the executable's folder. In
     #1255 the executables were at the root and the package one folder deeper,
     so the game's lookup of `G:\appdata0.rpf` missed.
   - Check the archives are there under their own names: a download's second

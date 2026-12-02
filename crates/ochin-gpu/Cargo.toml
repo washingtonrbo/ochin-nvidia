@@ -16,6 +16,7 @@ tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
 ochin-formats.workspace = true
+ochin-simd.workspace = true
 ochin-pipeline.workspace = true
 ochin-shader = { workspace = true, features = ["host"] }
 
@@ -27,6 +28,10 @@ blake3.workspace = true
 diagnostics = []
 # The A/B switches (`OCHIN_AB`, crate::ab) without the rest of diagnostics.
 ab = []
+# The benchmark kit's remote block (`OCHIN_REMOTE`, crate::remote): an outside
+# tool reads and writes the game's state through it. A benchmark tool only, off by
+# default: without this feature the switch is not read and no block is opened.
+bench-remote = []
 
 [lints]
 workspace = true

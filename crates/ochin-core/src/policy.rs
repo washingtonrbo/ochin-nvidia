@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn resolves_dot_dot_in_a_path_that_does_not_exist_yet() {
-        let base = std::env::temp_dir().join("victory-policy-no-such");
+        let base = std::env::temp_dir().join("darner-policy-no-such");
         let path = base.join("a").join("..").join("b");
         let resolved = resolve(&path).expect("a `..` in the missing tail must resolve lexically");
         assert_eq!(resolved, resolve(&base.join("b")).unwrap());

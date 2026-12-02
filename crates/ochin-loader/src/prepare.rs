@@ -33,9 +33,9 @@ impl PreparedImage {
     /// set of title-code patches).
     pub fn file_name(&self) -> String {
         match &self.patched {
-            None => format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16]),
+            None => format!("darner-image-{}.dll", &self.original_hash.to_hex()[..16]),
             Some(p) => format!(
-                "victory-image-{}-p{}.dll",
+                "darner-image-{}-p{}.dll",
                 &self.original_hash.to_hex()[..16],
                 &p.to_hex()[..8]
             ),

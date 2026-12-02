@@ -34,15 +34,15 @@ if ($Safe) {
 if ($RayTracing) { $settings.OCHIN_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
-$victory = Join-Path $PSScriptRoot "..\target\$Build\ochin-nvidia.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
+$darner = Join-Path $PSScriptRoot "..\target\$Build\ochin-nvidia.exe"
+if (-not (Test-Path $darner)) { Write-Host "No $darner. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are, and which card, stay: the launcher's KEPT,
-# apps\victory\src\play.rs. Without OCHIN_HOME here the files went to %LOCALAPPDATA%, #751.)
+# apps\darner\src\play.rs. Without OCHIN_HOME here the files went to %LOCALAPPDATA%, #751.)
 $paths = 'OCHIN_MENU_PAD', 'OCHIN_HOME', 'OCHIN_ADAPTER', 'OCHIN_CONFIG', 'OCHIN_GAME_DIR', 'OCHIN_CACHE_DIR', 'OCHIN_DATA_DIR', 'OCHIN_STREAMLINE_DIR', 'OCHIN_FIDELITYFX_DIR', 'OCHIN_LOG'
 Get-ChildItem Env:OCHIN_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # ochin-nvidia.toml is looked for here
-try { & $victory run $Exe --console series-s --execute } finally { Pop-Location }
+try { & $darner run $Exe --console series-s --execute } finally { Pop-Location }
 exit $LASTEXITCODE

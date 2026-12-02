@@ -1,4 +1,4 @@
-//! `victory replay`: a captured frame run again (docs/replay.md).
+//! `darner replay`: a captured frame run again (docs/replay.md).
 
 use std::path::PathBuf;
 

@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
-use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+use crate::memcalls::sys::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
 
 struct Random(u64);
 
@@ -48,7 +48,7 @@ impl Title {
 #[test]
 fn the_pool_calls_every_number_once() {
     for threads in [1usize, 2, 4, 7] {
-        let pool = Pool::new("victory-land", threads);
+        let pool = Pool::new("darner-land", threads);
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| {
@@ -69,7 +69,7 @@ fn the_pool_calls_every_number_once() {
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {
-    let pool = Pool::new("victory-land", 3);
+    let pool = Pool::new("darner-land", 3);
     for bad in 0..8usize {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.each(8, &|i| assert_ne!(i, bad, "(expected)"));
@@ -218,7 +218,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 /// takes the card's bytes (`take`) or not.
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
@@ -448,7 +448,7 @@ fn what_landing_costs() {
             frame("as before, guards opened ahead", dense, 1, before);
             frame("as before, nothing guarded", dense, 0, before);
             for threads in [1usize, 2, 3, 4, 5, 6, 8] {
-                let pool = Pool::new("victory-land", threads);
+                let pool = Pool::new("darner-land", threads);
                 for beside in [false, true] {
                     frame(&format!("{threads} threads, beside {beside}"), dense, 2, &|landing| {
                         let cut: Vec<(usize, usize)> = landing.iter().map(|p| (p.0, BLOCK)).collect();

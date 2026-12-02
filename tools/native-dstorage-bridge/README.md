@@ -2,12 +2,12 @@
 
 Select the reader with `OCHIN_DSTORAGE_IO=windows`. The runner uses `handles` when no mode is specified. Native reads are restricted to Rust-owned `Vec` staging for compressed file sources. Native file and runtime initialization is lazy: raw-only files never open or initialize the native bridge. Raw or page-mapped guest destinations always use the original Win32 path and its guarded-memory retry behavior. Existing zlib/BCPack decoding and guest-copy logic remain in place.
 
-For a future packaged test, put all three x64 DLLs next to the **runner executable**, not merely the launcher: the locally compiled `victory-dstorage-bridge.dll`, plus Microsoft's signed `dstorage.dll` and `dstoragecore.dll` from the official DirectStorage SDK 1.4.0. The bridge finds the original file's final path and checks volume and file ID after reopening. A missing bridge/runtime or completed native error falls back to Win32. The bridge's dependencies in this build are `DSTORAGE.dll` and Windows `KERNEL32.dll`.
+For a future packaged test, put all three x64 DLLs next to the **runner executable**, not merely the launcher: the locally compiled `darner-dstorage-bridge.dll`, plus Microsoft's signed `dstorage.dll` and `dstoragecore.dll` from the official DirectStorage SDK 1.4.0. The bridge finds the original file's final path and checks volume and file ID after reopening. A missing bridge/runtime or completed native error falls back to Win32. The bridge's dependencies in this build are `DSTORAGE.dll` and Windows `KERNEL32.dll`.
 
 Build with Visual Studio x64 developer tools and DirectStorage SDK 1.4.0:
 
 ```
-cl /std:c++17 /EHsc /LD bridge.cpp /I <sdk>\native\include /link /LIBPATH:<sdk>\native\lib\x64 dstorage.lib /OUT:victory-dstorage-bridge.dll
+cl /std:c++17 /EHsc /LD bridge.cpp /I <sdk>\native\include /link /LIBPATH:<sdk>\native\lib\x64 dstorage.lib /OUT:darner-dstorage-bridge.dll
 cargo test --offline -j 1 -p ochin-hle --lib --no-run
 ```
 

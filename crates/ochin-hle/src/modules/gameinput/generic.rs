@@ -9,7 +9,7 @@
 //! button, so the layout is picked by vendor ([`Layout::for_pad`]; the
 //! PlayStation look-alike one was checked on a DragonRise "PC Controller",
 //! 0079:0126, the others follow those pads' usual numbering), and
-//! `OCHIN_PAD_BUTTONS` sets one of its own; `victory pads` shows the
+//! `OCHIN_PAD_BUTTONS` sets one of its own; `darner pads` shows the
 //! numbers a pad sends. These pads do not rumble (they have no common way
 //! to). A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away.
@@ -365,7 +365,7 @@ fn names(pad: &PadState) -> String {
     }
 }
 
-/// One line of `victory pads` for a pad's last reports: the buttons held by
+/// One line of `darner pads` for a pad's last reports: the buttons held by
 /// number, the axes and hat, and what the console pad gets.
 fn line(shape: &Shape, raw: &Raw, pad: &PadState) -> String {
     let mut parts = vec![format!("buttons {:?}", raw.buttons)];
@@ -757,7 +757,7 @@ mod host {
                 values = %shape.describe(),
                 buttons,
                 layout = %layout.text(),
-                "generic pad connected (OCHIN_PAD_BUTTONS sets another layout; `victory pads` shows its buttons)"
+                "generic pad connected (OCHIN_PAD_BUTTONS sets another layout; `darner pads` shows its buttons)"
             );
             lock().push(Pad {
                 id,
@@ -887,7 +887,7 @@ mod host {
         }
     }
 
-    /// `victory pads`: lists the generic pads found and, for `seconds`,
+    /// `darner pads`: lists the generic pads found and, for `seconds`,
     /// prints what each one sends whenever it changes.
     pub(in super::super) fn monitor(seconds: u64) {
         let found = Instant::now();

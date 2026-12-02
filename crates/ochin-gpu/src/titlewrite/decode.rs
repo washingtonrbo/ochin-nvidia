@@ -576,7 +576,7 @@ mod tests {
     /// What the processor makes of `code` with rax as the address, rcx and
     /// rdx as operands; against [`Store::run`].
     fn against_the_processor(code: &[u8], seed: u64) {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         static PLACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());

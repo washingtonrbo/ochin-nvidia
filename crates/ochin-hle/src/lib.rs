@@ -63,6 +63,13 @@ pub use ochin_gpu::save_share;
 pub use ochin_gpu::start_notice;
 #[cfg(windows)]
 pub use ochin_gpu::reserve_upload_space;
+/// The build's graphics heap for `OCHIN_HEAP_TWIN` (experimental, off by
+/// default; `xmem` and `ochin-gpu`'s `heap_twin`).
+#[cfg(windows)]
+pub use ochin_gpu::heap_twin_layout;
+/// `OCHIN_CBV_ALIGN`'s level (0 without `OCHIN_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub use ochin_gpu::cbv_align_level;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use ochin_gpu::replay;
 

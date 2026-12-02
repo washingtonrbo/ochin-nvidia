@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn reload_follows_file_changes() {
-        let path = std::env::temp_dir().join(format!("victory-hot-ab-test-{}.txt", std::process::id()));
+        let path = std::env::temp_dir().join(format!("darner-hot-ab-test-{}.txt", std::process::id()));
         std::fs::write(&path, "OCHIN_HOT_TEST_Y=1\n").unwrap();
         let now = Instant::now();
         let mut r = Run {

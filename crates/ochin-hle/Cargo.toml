@@ -13,6 +13,7 @@ ochin-gpu.workspace = true
 ochin-loader.workspace = true
 ochin-pe.workspace = true
 ochin-formats.workspace = true
+ochin-simd.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -75,6 +76,8 @@ windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 diagnostics = ["ochin-gpu/diagnostics", "ochin-loader/diagnostics"]
 # The A/B switches in a build without the rest of diagnostics (ochin-gpu's `ab`).
 ab = ["ochin-gpu/ab"]
+# The benchmark kit's remote block (ochin-gpu's `bench-remote`); off by default.
+bench-remote = ["ochin-gpu/bench-remote"]
 
 [lints]
 workspace = true

@@ -194,7 +194,7 @@ mod imp {
             Some(path) => Some(PathBuf::from(path)),
         };
         let hwnd = hwnd as usize;
-        let spawned = std::thread::Builder::new().name("victory-icon".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("darner-icon".into()).spawn(move || {
             if let Err(why) = run(hwnd as HWND, source) {
                 tracing::warn!("icon: not set ({why})");
             }

@@ -9,9 +9,26 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Records where the title's main image is mapped. The title expects
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+/// The remote block (`ochin_gpu::remote`) is told the image's extent too:
+/// the only memory its code patches may change.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    #[cfg(windows)]
+    if base != 0 {
+        let end = base as u64 + image_size(base) as u64;
+        ochin_gpu::remote::set_title_image(base as u64, end);
+    }
     crate::image_watch::start(base);
+}
+
+/// The `SizeOfImage` of the image mapped at `base`.
+fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
 }
 
 pub fn main_image() -> Option<usize> {
@@ -99,14 +116,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 /// these images, so it cannot answer this itself.
 pub fn image_containing(address: usize) -> Option<usize> {
     let me = std::thread::current().id();
-    let size = |base: usize| -> usize {
-        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
-        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-        unsafe {
-            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-            ((nt + 0x50) as *const u32).read_unaligned() as usize
-        }
-    };
+    let size = image_size;
     let bases: Vec<usize> = {
         let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
         paths

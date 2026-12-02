@@ -119,6 +119,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(windows)]
+            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -625,6 +627,33 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines created or loaded from the library since the start: each
+/// is the display driver at its cache of compiled programs (for
+/// `crate::ramtrim`'s pipeline gate; from KyleS98/VIctory-Neo 18231b9).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
+/// Whether the display driver is making pipelines now: host pipelines wait
+/// to be made, or a pipeline library call (load, make, store, serialise)
+/// runs on some thread. Takes the library's call list lock briefly.
+#[cfg(windows)]
+pub(crate) fn driver_busy() -> bool {
+    making() > 0 || library::calls_running()
+}
+
+/// The pipeline library's counters since the start, for the benchmark
+/// record: host pipelines created and their µs, loaded from the library and
+/// their µs.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [&library::MADE, &library::MAKE_US, &library::LOADED, &library::LOAD_US]
+        .map(|c| c.load(Relaxed))
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]
@@ -638,10 +667,10 @@ pub(crate) fn take_left_out() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(|c: char| c == ',' || c.is_whitespace())
+        .split(',')
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
@@ -658,27 +687,12 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let mut set: std::collections::HashSet<String> = std::env::var("OCHIN_SKIP_PIPELINES")
-            .map(|value| parse_skip_hashes(&value).into_iter().collect())
-            .unwrap_or_default();
-        for var in ["OCHIN_SKIP_PIPELINES_FILE", "OCHIN_DENY_PIPELINES_FILE"] {
-            if let Some(path) = std::env::var_os(var)
-                && let Ok(content) = std::fs::read_to_string(path)
-            {
-                set.extend(parse_skip_hashes(&content));
-            }
-        }
-        if !set.is_empty() {
-            tracing::info!(
-                skipped_pipelines = set.len(),
-                "pipelines skipped via OCHIN_SKIP_PIPELINES / _FILE"
-            );
-        }
-        set
+        let value = std::env::var("OCHIN_SKIP_PIPELINES").unwrap_or_default();
+        parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
         return None;
@@ -689,15 +703,9 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
-}
-
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub(crate) fn is_skipped(_this: This) -> bool {
-    false
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1370,7 +1378,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());

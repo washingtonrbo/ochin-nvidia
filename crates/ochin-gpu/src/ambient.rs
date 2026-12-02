@@ -179,7 +179,7 @@ fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> boo
 /// title's own light whenever the builder runs): the diffuse light the
 /// title's resolve leaves is kept between `least` and `most` times the
 /// estimate, its detail inside the band, its swings and black rooms not.
-/// The estimate is `OCHIN_AMBIENT`'s share (`victory play` sets 0.8): with
+/// The estimate is `OCHIN_AMBIENT`'s share (`darner play` sets 0.8): with
 /// it unset or a constant, the band does nothing, and says so once.
 /// (77137b9's third field, a share of its own, is not taken.)
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -814,7 +814,7 @@ fn pass() -> Option<&'static Pass> {
     static ASKED: std::sync::Once = std::sync::Once::new();
     ASKED.call_once(|| {
         let made = std::thread::Builder::new()
-            .name("victory-ambient".into())
+            .name("darner-ambient".into())
             .spawn(|| {
                 let began = std::time::Instant::now();
                 PASS.get_or_init(build);

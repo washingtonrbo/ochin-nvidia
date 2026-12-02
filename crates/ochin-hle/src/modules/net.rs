@@ -1168,7 +1168,7 @@ mod tests {
 
         // WinHTTP: no handle for a host that is not loopback.
         let session = WinHttpOpen(
-            w("victory-test").as_ptr(),
+            w("darner-test").as_ptr(),
             0,
             std::ptr::null(),
             std::ptr::null(),

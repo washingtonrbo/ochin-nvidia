@@ -53,16 +53,16 @@ static unsigned env_unsigned(const wchar_t* name, unsigned fallback, unsigned lo
 static unsigned slot_limit() { static const unsigned value = env_unsigned(L"OCHIN_DSTORAGE_NATIVE_SLOTS", 4, 1, 16); return value; }
 static unsigned slot_wait_ms() { static const unsigned value = env_unsigned(L"OCHIN_DSTORAGE_NATIVE_WAIT_MS", 0, 0, 20); return value; }
 // Optional runtime diagnostic ABI. Old callers can ignore this export.
-extern "C" __declspec(dllexport) void __stdcall victory_ds_get_limits(UINT32* slots, UINT32* wait_ms, UINT64* staging_bytes) noexcept {
+extern "C" __declspec(dllexport) void __stdcall darner_ds_get_limits(UINT32* slots, UINT32* wait_ms, UINT64* staging_bytes) noexcept {
     if (slots) *slots = slot_limit();
     if (wait_ms) *wait_ms = slot_wait_ms();
     if (staging_bytes) *staging_bytes = MAX_STAGING_BYTES;
 }
 #ifdef OCHIN_DS_TEST_OBSERVE
-extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_slot_limit() { return slot_limit(); }
-extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_wait_ms() { return slot_wait_ms(); }
-extern "C" __declspec(dllexport) unsigned __stdcall victory_ds_test_peak_slots() { return peak_slots.load(); }
-extern "C" __declspec(dllexport) unsigned long long __stdcall victory_ds_test_peak_bytes() { return peak_bytes.load(); }
+extern "C" __declspec(dllexport) unsigned __stdcall darner_ds_test_slot_limit() { return slot_limit(); }
+extern "C" __declspec(dllexport) unsigned __stdcall darner_ds_test_wait_ms() { return slot_wait_ms(); }
+extern "C" __declspec(dllexport) unsigned __stdcall darner_ds_test_peak_slots() { return peak_slots.load(); }
+extern "C" __declspec(dllexport) unsigned long long __stdcall darner_ds_test_peak_bytes() { return peak_bytes.load(); }
 #endif
 static bool try_acquire(unsigned size) {
     unsigned slots = active_reads.load(std::memory_order_relaxed);
@@ -94,9 +94,9 @@ static ThreadQueue* thread_queue() {
     auto q=std::make_unique<ThreadQueue>();
     DSTORAGE_QUEUE_DESC desc{}; desc.SourceType=DSTORAGE_REQUEST_SOURCE_FILE;
     desc.Capacity=DSTORAGE_MIN_QUEUE_CAPACITY; desc.Priority=DSTORAGE_PRIORITY_NORMAL;
-    desc.Name="victory-native-read";
+    desc.Name="darner-native-read";
     if (FAILED(f->CreateQueue(&desc,IID_PPV_ARGS(&q->queue)))) return nullptr;
-    if (FAILED(f->CreateStatusArray(1,"victory-native-status",IID_PPV_ARGS(&q->status)))) return nullptr;
+    if (FAILED(f->CreateStatusArray(1,"darner-native-status",IID_PPV_ARGS(&q->status)))) return nullptr;
     q->completion = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!q->completion) return nullptr;
 
@@ -107,7 +107,7 @@ static bool same_file(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_
 }
 // Open by the actual existing handle's final path, and fail closed if it was
 // replaced/renamed while reopened. Rust retains the original handle for fallback.
-extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_open(HANDLE handle, void** result) noexcept {
+extern "C" __declspec(dllexport) HRESULT __stdcall darner_ds_open(HANDLE handle, void** result) noexcept {
  try {
     if (!result || !handle || handle==INVALID_HANDLE_VALUE) return E_INVALIDARG;
     *result=nullptr;
@@ -138,7 +138,7 @@ struct Pending {
 #ifndef OCHIN_DS_TIMEOUT_MS
 #define OCHIN_DS_TIMEOUT_MS 5000
 #endif
-extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context, void* out, UINT32 size, UINT64 offset) noexcept {
+extern "C" __declspec(dllexport) HRESULT __stdcall darner_ds_read(void* context, void* out, UINT32 size, UINT64 offset) noexcept {
     if (!context || (!out && size)) return E_INVALIDARG;
     if (!size) return S_OK;
 #ifdef OCHIN_DS_TEST_BUSY_THEN_FAILURES
@@ -201,6 +201,6 @@ extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context
     (void)pending.release();
     return hr;
 }
-extern "C" __declspec(dllexport) void __stdcall victory_ds_close(void* context) noexcept {
+extern "C" __declspec(dllexport) void __stdcall darner_ds_close(void* context) noexcept {
     delete static_cast<FileContext*>(context);
 }

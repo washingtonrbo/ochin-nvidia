@@ -242,7 +242,7 @@ impl Pool {
         for i in 1..threads {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
-                if name == "victory-land" {
+                if name == "darner-land" {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
@@ -352,7 +352,7 @@ impl Pool {
 /// [`Pool::each`] on the threads kept for landing.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
+    POOL.get_or_init(|| Pool::new("darner-land", threads())).each(count, f);
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
@@ -361,7 +361,7 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("OCHIN_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
+        Pool::new("darner-under", threads.clamp(1, 16))
     })
     .each(count, f);
 }
@@ -376,7 +376,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     POOLS[usize::from(records)]
         .get_or_init(|| {
             let threads = std::env::var("OCHIN_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+            Pool::new(if records { "darner-records" } else { "darner-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
 }
@@ -746,6 +746,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    if dwords > 0 && crate::pagemap::on() {
+        crate::pagemap::gpu_wrote(title as u64, end as u64, crate::frame::current());
+    }
     dwords * 4
 }
 

@@ -17,7 +17,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[test]
 fn ignores_dlls_in_current_folder() {
-    let name = "msvcp140_victorytest.dll";
+    let name = "msvcp140_darnertest.dll";
     assert!(
         HostPolicy::default().allows(name),
         "test needs an allow-listed name"
@@ -38,7 +38,7 @@ fn ignores_dlls_in_current_folder() {
     };
     let found = HleResolver::default().classify(name, &symbol);
     let loaded_w = LoadLibraryW(wide(name).as_ptr());
-    let loaded_a = LoadLibraryA(c"msvcp140_victorytest.dll".as_ptr().cast());
+    let loaded_a = LoadLibraryA(c"msvcp140_darnertest.dll".as_ptr().cast());
     let loaded_app_dir = LoadLibraryExW(
         wide(name).as_ptr(),
         std::ptr::null_mut(),

@@ -74,7 +74,7 @@ fn hold(base: usize) {
     }
     let names: Vec<String> = held.iter().map(|(word, value)| format!("{}={value}", word.name)).collect();
     tracing::info!("the title's image: holding {} (OCHIN_IMAGE_HOLD)", names.join(" "));
-    let _ = std::thread::Builder::new().name("victory-image-hold".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("darner-image-hold".into()).spawn(move || {
         let mut failed = false;
         loop {
             for (word, value) in &held {
@@ -120,7 +120,7 @@ pub(crate) fn start(base: usize) {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-image-watch".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("darner-image-watch".into()).spawn(move || {
             let mut last = Vec::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));

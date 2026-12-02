@@ -683,7 +683,7 @@ mod tests {
             // Destinations in write-combined memory, as an upload heap's
             // mapping is on a card.
             let wc = |bytes: usize| -> &'static mut [u8] {
-                use windows_sys::Win32::System::Memory::*;
+                use crate::memcalls::sys::*;
                 // SAFETY: a fresh allocation of our own, never freed (a test).
                 unsafe {
                     let at = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE);

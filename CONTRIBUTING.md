@@ -12,7 +12,13 @@ go up.
 
 - **Anything from the game:** no files, code, shader dumps or disassembly
   ([docs/asset-policy.md](docs/asset-policy.md)). Screenshots must not be
-  committed, but you can attach them to an issue.
+  committed.
+- **Gameplay or cutscene videos:** don't attach them to issues, pull requests
+  or discussions.
+- **Screenshots:** describe the problem in words and attach the log first. Add
+  a screenshot only when the fault is visual and hard to describe (corruption,
+  wrong colours, missing surfaces), cropped to the fault, with the time it
+  happened so it can be matched to the log.
 - **Where to get the game:** don't ask for or share links or sources.
 - **Private information:** check logs for your Windows user name and PC name.
 
@@ -24,7 +30,7 @@ go up.
 3. Otherwise, open one issue per problem, with both logs (see the top of the
    [README](README.md)), your GPU, Windows version and release.
 
-Ask questions in [Discussions](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions).
+Ask questions in [Issues](https://codefloe.com/TrustNo1/Darner/issues).
 
 ## Sending a pull request
 
@@ -35,7 +41,7 @@ Ask questions in [Discussions](https://github.com/trustno1-coder/VIctory-NVIDIA/
 3. Make one change per pull request, on a branch from the latest `main`.
 4. Fill in the template. If it fixes an issue, write `Fixes #123`. Start the title
    with tags such as `[pr-fix][memory]`, which a bot turns into
-   [labels](https://github.com/trustno1-coder/VIctory-NVIDIA/labels).
+   [labels](https://codefloe.com/TrustNo1/Darner/labels).
 5. Say what you tested and what you didn't. For speed claims, give before and
    after numbers from the same scene, settings and hardware.
 6. Before opening another, update or close any of yours that conflict with `main`,

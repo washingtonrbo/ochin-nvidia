@@ -111,7 +111,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (victory-fork f85101b6, its window checker
+        // and charges nothing (darner-fork f85101b6, its window checker
         // found 90 of 2^24 vertices in one list).
         if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
@@ -245,7 +245,7 @@ unsafe impl Sync for Clamp {}
 fn clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     static ASKED: std::sync::Once = std::sync::Once::new();
-    crate::host::made_aside(&CLAMP, &ASKED, "victory-clamp", || match make() {
+    crate::host::made_aside(&CLAMP, &ASKED, "darner-clamp", || match make() {
         Ok(c) => Some(c),
         Err(e) => {
             tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
@@ -585,7 +585,7 @@ pub(crate) fn early() {
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     static ASKED: std::sync::Once = std::sync::Once::new();
-    crate::host::made_aside(&CLAMP, &ASKED, "victory-batch-clamp", || {
+    crate::host::made_aside(&CLAMP, &ASKED, "darner-batch-clamp", || {
         let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
         match made {
             Ok(c) => Some(c),

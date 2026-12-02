@@ -607,7 +607,7 @@ impl Memory {
             crate::watch::disown(at);
             // SAFETY: the reservation just made, which nothing else knows of.
             unsafe {
-                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+                crate::memcalls::sys::VirtualFree(at as *mut _, 0, crate::memcalls::sys::MEM_RELEASE)
             };
             return false;
         };

@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Memory::{
+use crate::memcalls::sys::{
     CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, UnmapViewOfFile,
 };
@@ -44,6 +44,12 @@ impl MappedStorage {
             at
         };
         Ok(Self { at, _file: file })
+    }
+
+    /// The view's first byte, for working-set questions only
+    /// (`crate::ramtrim`): nothing is read or written through it.
+    pub(crate) fn address(&self) -> usize {
+        self.at.Value as usize
     }
 
     /// The caller must restrict concurrent writes to disjoint ranges and

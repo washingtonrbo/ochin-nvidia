@@ -88,7 +88,7 @@ in that order of size:
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing
    without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
-   pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
+   pipelines were made. `darner warm`, and a quarter of the workers for the slow ones.
 4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
    budget, so that every later draw of it is empty. The log's frame line counts them;
    `OCHIN_INDIRECT_REST=0` is the experiment.
@@ -98,7 +98,7 @@ in that order of size:
 ## The other repositories, compared
 
 Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
-Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
+Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-DARNER. What was taken is in the history,
 each commit naming its source. In short:
 
 - Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
@@ -180,9 +180,9 @@ worth measuring, and the only one of these that can plausibly reach 15 fps at Se
 
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
 Windows 11 26300, NVMe SSD. Series X profile, 2560x1440 output, DLSS Performance, frame
-generation off, diagnostics build at `df2daaf`, pipelines made ahead with `victory warm`.
-Two runs over the same stretch of the title, from the same save: the cutscenes of Lucia's
-arrest, the café and the prison interview, then Jason's introduction on the boat and a
+generation off, diagnostics build at `df2daaf`, pipelines made ahead with `darner warm`.
+Two runs over the same stretch of the title, from the same save: the opening cutscenes,
+then the first stretch of open play and a
 minute standing still on it. Run A with the launcher's settings, run B the same plus
 `OCHIN_BVH_BUILDER=1` (and `OCHIN_BVH_TRACE=1`). Figures are the log's ten-second lines;
 "steady" is the last 70 s of each run, on the boat, where `draws/frame` agrees within 5 %.
@@ -229,7 +229,7 @@ builder's pipelines.
 
 ## The first minutes with the builder
 
-Run B was made twice; the second time after a `victory warm` that found nothing left to
+Run B was made twice; the second time after a `darner warm` that found nothing left to
 make (88,605 pipelines known, all made before). Both times the first three minutes of the
 cutscenes ran at 1-4 frames a second (frames of 270-930 ms), and both times the boat settled
 at the same figures (second run: 21-25 fps, 39-47 ms, `preparing` 27-31 ms). So the slow
@@ -256,7 +256,7 @@ used a stale size, or the trace does not tie them to their ask, is not settled b
 
 ## Shaders on 32-lane waves
 
-`victory shaders` with `OCHIN_HOST_WAVE=32`: 25,760 in the cache, 225 do not translate:
+`darner shaders` with `OCHIN_HOST_WAVE=32`: 25,760 in the cache, 225 do not translate:
 198 containers without a vertex, pixel, compute or mesh program, 22 wave64 programs with no
 wave32 lowering, 5 with a descriptor read only as data. Two of the 22 were created in these
 runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
@@ -266,11 +266,11 @@ runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
 One PC: Ryzen 7 9800X3D (8 cores, 16 threads), 48 GB, RTX 5090 D 32 GB (driver 621.14),
 Windows 11 28000, NVMe SSD. Series X profile, 3840x2160 output, DLSS Balanced (Preset K),
 DLSS Frame Generation 4x (Streamline 2.14.16, NGX 310.9.16), release build at `a4d05e7`,
-25,758 shaders translated ahead (`victory shaders`) and 4,010 used pipelines warmed ahead
-(`victory warm --used`) on one shared `ochin-nvidia.exe` path so every run hits the same driver
+25,758 shaders translated ahead (`darner shaders`) and 4,010 used pipelines warmed ahead
+(`darner warm --used`) on one shared `ochin-nvidia.exe` path so every run hits the same driver
 cache.
 
-Three runs over the same outdoor stretch from the Jason's House post-first-mission save
+Three runs over the same outdoor stretch from one early save
 (discussion #573), restored from an identical snapshot before each start and driven by the
 same 120 s `OCHIN_KEYS_FILE` camera and walk sequence. Run A is unmodified `a4d05e7`;
 run B adds #666 (splitting `VIEW_SHAPES` out of `VIEWS`, 64-bit `FxHasher` maps and a
@@ -340,10 +340,10 @@ In the same outdoor runs, `the texture queue's lock` (`TextureQueue` in
 
 ## Shaders on 32-lane waves (`a4d05e7`)
 
-`victory shaders` with `OCHIN_EARLY_DEPTH=1` on RTX 5090 D (`Wave32`): 25,758 in the
+`darner shaders` with `OCHIN_EARLY_DEPTH=1` on RTX 5090 D (`Wave32`): 25,758 in the
 cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 programs with no
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
-`victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
+`darner warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
 
 # Clipping GPU-read-only sub-ranges from shader UAV writes (2026-11-28)
@@ -426,3 +426,9 @@ run).
 ## Warm once per translator (OCHIN_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running ochin-nvidia.exe path. With OCHIN_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+- `OCHIN_KEY_STICK_MENU` (0.1..1.0, unset/invalid = 0.5; `1` = the full push, as before; F1 "MAP KEY SPEED", live): keys give a full stick push (1.0), far too fast for moving the map selection. While `mousehook::is_menu_or_paused()` is true the stick values that keys produce (the fixed key map; in the legacy mouse and keyboard sampler only the left stick, its right stick is the mouse) are multiplied by the factor. Real gamepad sticks, `OCHIN_MOUSE_STICK`, triggers and buttons are untouched; on foot nothing changes. Read in `gameinput.rs` (`scale_key_sticks`) through `ochin_gpu::key_stick_menu()`. Played on a local build of the first version of this change (2026-12-01, RTX 2070 SUPER, Series S, mouse and keyboard; one player's impression, not measured) at 0.4 and at 0.5: the map works with it, and 0.5 felt best, so 0.5 is the default.
+## NIS sharpening after DLSS (OCHIN_SHARPEN=0..1, off by default)
+
+- DLSS's own sharpness has done nothing since DLSS 2.5.1, and NVIDIA points developers to NVIDIA Image Scaling instead. `OCHIN_SHARPEN=<0..1>` runs NIS's NVSharpen (sharpening only, `NIS_SCALER=0`, same size in and out; the SDK's MIT shaders unchanged in `crates/ochin-gpu/src/sharpen/`, `NVSharpenUpdateConfig` ported to Rust) on the texture DLSS just wrote. It is recorded in the title's list right after the DLSS evaluation, so it comes before the title's tone mapping, before its interface plane is drawn and composed, and before frame generation tags its inputs at the present. Frame generation therefore gets the sharpened scene and never a sharpened interface. 0 or unset: nothing is recorded. It does nothing without DLSS. It is live through the F1 menu's SHARPEN (NIS) on the PICTURE page (OFF/0.2/0.35/0.5/0.7/1.0, saved at once) and through `OCHIN_HOT_AB`.
+- The DLSS output here is linear HDR (format 10, R16G16B16A16_FLOAT, `hdr=true` in the "DLSS: upscaling recorded" line), not the display-referred colour NIS asks for. Float outputs therefore use NIS's HDR linear mode (`NIS_HDR_MODE_LINEAR`, which also takes scene-referred linear input) and UNORM outputs use the SDR mode; `OCHIN_SHARPEN_HDR=0`/`1` forces one or the other. The tone mapping is unchanged. Not yet run in the game: how strong a value looks after the title's exposure and tone map, the cost (one output-sized copy and one dispatch per upscaling, plus 16 MB of card memory at 1080p RGBA16F), and whether frame generation shows artefacts with sharpened input are all unmeasured. Log lines: `OCHIN_SHARPEN: NIS NVSharpen on the DLSS output ...` at the first upscaling with it on, then the compile result (compiler, ms) and `first upscaling sharpened`.

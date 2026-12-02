@@ -678,12 +678,15 @@ mod tests {
         let Some(host) = host() else { return };
         let (dest, mapped) = host.shared_buffer(16).expect("test destination");
         let mut source = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut keep = None;
+        let mut keep = Vec::new();
         // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
         unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
         run(host, |list| {
             // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
-            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            let from = source.as_ptr() as usize;
+            // SAFETY: the ranges lie inside `source`.
+            let read = |a: usize, to: *mut u8, n: usize| unsafe { std::ptr::copy_nonoverlapping((from + a) as *const u8, to, n) };
+            unsafe { host.snapshot_private_ranges(list, &dest, read, &[(2, 5), (9, 13)], &mut keep) };
             source.fill(0xff);
         }).expect("GPU copy completed");
         // SAFETY: the fence in run completed and the mapping is still live.
@@ -735,7 +738,7 @@ mod tests {
     }
 
     fn title_of(resource: usize, view: bool, len: usize) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
         };
         const WRITE_WATCH: u32 = 0x20_0000;

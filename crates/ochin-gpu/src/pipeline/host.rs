@@ -763,34 +763,47 @@ impl HostPipeline {
             // new name keeps such entries, stored before, from being
             // looked up again.
             let mesh_shader = &stages[0].0;
-            let linked_ms;
-            let linked_ps;
+            // A mesh program whose outputs pass D3D12's 32 KiB is taken
+            // without those this pipeline's pixel program never reads, and
+            // that one with the inputs to match (`mesh_link`, #4672).
+            // shortcut: a pair that does not link, or passes the limit
+            // linked too, is made as translated (what every such pair got
+            // before linking): the driver may take it.
+            let linked;
             let mut ms = code(0);
             let mut ps = code(1);
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
-                linked_ps = stages
-                    .get(1)
-                    .map(|(pixel, _)| {
-                        linked_shader(
-                            &pixel.container,
-                            MeshLink::Pixel { masked: pixel.masked },
-                        )
+                let link = || -> Result<_, String> {
+                    let pixel = stages
+                        .get(1)
+                        .map(|(pixel, _)| {
+                            linked_shader(
+                                &pixel.container,
+                                MeshLink::Pixel { masked: pixel.masked },
+                            )
+                        })
+                        .transpose()
+                        .map_err(|error| format!("pixel: {error}"))?;
+                    let pixel_dxil = pixel.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    let mesh = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                        .map_err(|error| format!("mesh: {error}"))?;
+                    Ok((mesh, pixel))
+                };
+                linked = link()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, ?shaders, "mesh signature link failed: the pair as translated")
                     })
-                    .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
+                    .ok();
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
                     BytecodeLength: bytes.len(),
                 };
-                ms = bytecode(&linked_ms.dxil);
-                if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                if let Some((mesh, pixel)) = &linked {
+                    ms = bytecode(&mesh.dxil);
+                    if let Some(pixel) = pixel {
+                        ps = bytecode(&pixel.dxil);
+                    }
                 }
             }
             let name = super::library::name(
@@ -2948,7 +2961,7 @@ mod tests {
             .collect();
 
         // `keep_alive = true`: live gameplay (`Pending::made` holds every `HostPipeline`).
-        // `keep_alive = false`: `victory warm` (`known::make` drops each `HostPipeline` right
+        // `keep_alive = false`: `darner warm` (`known::make` drops each `HostPipeline` right
         // after compiling it, which without `ROOT_SIGNATURES` destroys the driver root
         // signature on every PSO and forces full driver recreation on the next!).
         let uncached_batch = |keep_alive: bool| {
@@ -3081,7 +3094,7 @@ mod tests {
         );
         eprintln!(
             "bench 500 HostPipeline root signatures (25 unique layouts, {ROUNDS} rounds):\n  \
-             OCHIN_ROOT_CACHE=0 (victory warm drop-each): median {med_off_drop:.3} ms\n  \
+             OCHIN_ROOT_CACHE=0 (darner warm drop-each): median {med_off_drop:.3} ms\n  \
              OCHIN_ROOT_CACHE=0 (live keep-alive):        median {med_off_keep:.3} ms\n  \
              OCHIN_ROOT_CACHE=1 (cold 25 misses+475 hits): median {med_cold:.3} ms ({:.2}x vs drop-each, {:.2}x vs keep-alive)\n  \
              OCHIN_ROOT_CACHE=1 (warm 500 hits):           median {med_warm:.3} ms ({:.1}x vs drop-each, {:.1}x vs keep-alive)",

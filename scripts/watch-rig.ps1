@@ -1,5 +1,5 @@
-# Live performance watch for a VIctory run, in a window of its own (play-rig.ps1 -Watch opens it), read-only:
-# the newest play log in %LOCALAPPDATA%\victory\logs, Windows' commit, the game's processes, nvidia-smi. It waits
+# Live performance watch for a Darner run, in a window of its own (play-rig.ps1 -Watch opens it), read-only:
+# the newest play log in %LOCALAPPDATA%\darner\logs, Windows' commit, the game's processes, nvidia-smi. It waits
 # for ochin-nvidia.exe, reports every -ReportEvery seconds (rendered fps, stalls, memory, GPU), alerts at once on low
 # commit, out-of-memory, errors in the log, stalls and GPU heat, and ends with a line for the whole run.
 #
@@ -58,7 +58,7 @@ $logical = [Environment]::ProcessorCount
 
 while ((Get-Date) -lt $deadline) {
     # --- processes
-    $procs = @(Get-Process victory -ErrorAction SilentlyContinue)
+    $procs = @(Get-Process darner -ErrorAction SilentlyContinue)
     foreach ($p in $procs) { if (-not $cmdOf.ContainsKey($p.Id)) { $cmdOf[$p.Id] = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine } }
     $preloading = @($procs | Where-Object { $cmdOf[$_.Id] -match '\spreload\s' }).Count -gt 0
     if ($procs.Count) {
@@ -89,7 +89,7 @@ while ((Get-Date) -lt $deadline) {
     $wasPreloading = $preloading
 
     # --- the newest play log since the watch began
-    $newest = Get-ChildItem $logsDir -Filter 'victory-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
+    $newest = Get-ChildItem $logsDir -Filter 'ochin-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest -and $newest.FullName -ne $s.Log) {
         if ($s.Log) { Emit "new run log $($newest.Name): the game restarted (warm-up restart or F1 menu)" }
         $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $partial = ''; $s.Suspended = $false

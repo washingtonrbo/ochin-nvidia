@@ -22,6 +22,7 @@ Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and 
 
 | Area | Implementation | Benefit on 6 GB GPUs |
 | :--- | :--- | :--- |
+| **Darner v2026.12.02.01 VRAM & Runtime Stack** | `crates/ochin-simd`, `OCHIN_PAGE_BUFFERS=3`, `OCHIN_TEX_PARK`, `OCHIN_HEAP_TWIN=1`, `OCHIN_CBV_ALIGN=1`, `OCHIN_WRITE_SITES=auto`, `OCHIN_ALIAS_SHARE=1`, `OCHIN_SAMPLED_MARKS=0`, `OCHIN_NONCOHERENT_NO_BACK=1`, `OCHIN_EXACT64=1`, `OCHIN_TITLE_AFFINITY=free`, `OCHIN_ASK_JOIN_COST=1` | Cuts 2+ GB shared-GPU RAM, removes per-texture shader atomic marks (-10 ms GPU), enables write-only GPU heap twins & HDR alias sharing, parks idle textures safely against RAM floors, and adds dedicated shader Preload GUI. |
 | **Groupshared Tiled Ambient Compute** | `crates/ochin-gpu/src/ambient.rs` | Parallelizes `mean` (64-thread tree reduction), tiles `gather` via `groupshared` memory (64× fewer global reads), steps AO spirals without per-tap `sin`/`cos`, and uses targeted per-buffer UAV barriers. |
 | **AVX2 Descriptor Scan & Per-Heap Page Writes** | `crates/ochin-gpu/src/descriptor/host.rs` | AVX2 SIMD fast path for 32-byte descriptor diffing, per-heap DirectStorage physical-page write tracking across multiple view heaps, and full 2,048-slot host sampler heaps. |
 | **Batched Indirect Clamp Fast-Path** | `crates/ochin-gpu/src/indirect/batch.rs` | Coalesces initial job/count/budget reads and uses a lock-free single-group `InterlockedAdd` fast path when jobs fit in the remaining frame budget. |
@@ -74,4 +75,4 @@ Settings, shader caches, and logs are stored in `%LOCALAPPDATA%\ochin-nvidia\` (
 ## Asset Policy & Acknowledgments
 
 - **GPL-3.0-or-later open-source code only:** No proprietary files, keys, executables, or copyrighted assets are hosted or linked in this repository.
-- **Dedicated credits & thanks:** Ochin-NVIDIA builds upon the open-source Xbox-to-PC D3D12 runtime ecosystem under GPL-3.0, with optimizations, fixes, and architectural foundations gratefully credited to **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**, **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**, and the many open-source contributors across the community.
+- **Dedicated credits & thanks:** Ochin-NVIDIA builds upon the open-source Xbox-to-PC D3D12 runtime ecosystem under GPL-3.0, with core architecture, VRAM reworks, and optimizations gratefully credited to **[TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner)**, **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**, **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**, and the many open-source contributors listed in [CREDITS.md](CREDITS.md).

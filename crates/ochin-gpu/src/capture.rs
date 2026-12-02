@@ -954,7 +954,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let marker = std::env::temp_dir().join(format!("victory-capture-{}-{stamp}.request", std::process::id()));
+        let marker = std::env::temp_dir().join(format!("darner-capture-{}-{stamp}.request", std::process::id()));
         assert_eq!(requests.consume(&marker, 39).unwrap(), None);
         assert!(!requests.contains(0));
         std::fs::File::create_new(&marker).unwrap();

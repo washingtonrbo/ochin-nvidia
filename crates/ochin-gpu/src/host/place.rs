@@ -56,6 +56,11 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync:
 /// Constants read on the card directly from a placed copy's host copy.
 pub(super) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The buffers of placed constants ([`HostList::place_constant`]) that went
+/// back to the card's scratch pool once their list had run, and those still
+/// shown by a descriptor slot then, which were let go as before.
+pub(super) static PLACED_POOL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether constant buffers reading bytes written earlier in the same list by
 /// [`HostList::place_copy`] are snapshotted on the GPU (`OCHIN_PLACED_CONSTANTS=0`: off).
 fn placed_constants() -> bool {
@@ -576,7 +581,7 @@ impl HostList {
                         return false;
                     };
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, into between"); self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64); }
                         if narrow {
                             let mut mid = [
                                 buf_barrier(
@@ -608,15 +613,15 @@ impl HostList {
                             crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                             wait_for_all(host, self);
                         }
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64); }
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    { let _m = crate::marks::copy(&*self.list, "title: buffer copy"); unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) }; }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from upload"); self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64); }
             },
             (None, None) => return false,
         }
@@ -708,26 +713,35 @@ impl HostList {
             (from, slot)
         };
         if cbv_slot.is_none() {
-            let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            // From the card's scratch pool (it writes what it reads, before
+            // it reads it); the list gives it back once it has run
+            // ([`HostList::placed_common`]). Each list made one of its own
+            // before, and waited for it to be resident and mapped.
+            let cap = uav_pool::uav_bucket_size(alloc.max(64 << 10));
+            let buf = uav_pool::take_uav(host, cap)?;
             name(&buf, || "placed constants on the card".into());
-            let old = {
+            let unused = {
                 let mut deferred = self.deferred();
                 match deferred.placed_cbv.as_mut() {
                     Some((existing, existing_cap, used)) if *used + alloc <= *existing_cap => {
                         let at = *used;
                         *used += alloc;
                         cbv_slot = Some((existing.clone(), at, true));
-                        None
+                        Some(buf)
                     }
                     _ => {
                         cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+                        // (The one before stays the list's until it is reset.)
+                        deferred.placed_uavs.push((buf.clone(), cap));
+                        deferred.placed_cbv = Some((buf, cap, alloc));
+                        None
                     }
                 }
             };
-            if let Some(old) = old {
-                self.keep(&old);
+            // Another thread of the list's filled one meanwhile: this one is
+            // as it came, in the common state, and no list has named it.
+            if let Some(buf) = unused {
+                uav_pool::give_uavs(vec![(buf, cap)]);
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
@@ -743,7 +757,7 @@ impl HostList {
                 )]);
             }
             wait_for_all(host, self);
-            self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
+            { let _m = crate::marks::copy(&*self.list, "ours: constants snapshot"); self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64); }
             crate::barstat::rb(&self.list, &[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -783,7 +797,7 @@ impl HostList {
                 if !ok {
                     wait_for_all(host, self);
                 }
-                self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
                 let mut post = [
                     buf_barrier(
                         &between,
@@ -809,7 +823,7 @@ impl HostList {
                 }
             } else {
                 wait_for_all(host, self);
-                self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
                 crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait_for_all(host, self);
             }
@@ -825,6 +839,49 @@ impl HostList {
         self.deferred().between_uavs.push((buffer.clone(), size));
         Some(buffer)
     }
+
+    /// Before the list closes: the buffers of [`HostList::place_constant`]
+    /// go back to the common state, as those of [`HostList::between`] do,
+    /// and to the card's scratch pool once the list has run
+    /// ([`placed_back`]). With `OCHIN_CLOSE_LEAN=2` the move is left out:
+    /// a buffer decays to common when its submission finishes.
+    pub(super) fn placed_common(&self) {
+        let placed = {
+            let mut deferred = self.deferred();
+            deferred.placed_cbv = None;
+            std::mem::take(&mut deferred.placed_uavs)
+        };
+        if placed.is_empty() {
+            return;
+        }
+        if close_lean() < 2 {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = placed
+                .iter()
+                .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON))
+                .collect();
+            // SAFETY: an open list and live buffers this recording left in
+            // `GENERIC_READ` (every placed constant ends with that move).
+            unsafe { crate::barstat::rb(&self.list, &barriers) };
+        }
+        self.deferred().placed_done.extend(placed);
+    }
+}
+
+/// The buffers of placed constants of a list that was reset (its submissions
+/// have run, or [`uav_pool::retire_uavs`] waits for them): back to the card's
+/// scratch pool if nothing else holds them, else let go as before. A
+/// descriptor slot that showed the constants holds its buffer until the slot
+/// is written again (`HostHeap::keep_ref`): such a one is not given to
+/// another list while the slot may still be read.
+pub(super) fn placed_back(done: Vec<(ID3D12Resource, u64)>) {
+    if done.is_empty() {
+        return;
+    }
+    let (free, held): (Vec<_>, Vec<_>) = done.into_iter().partition(|(b, _)| references(b) == 1);
+    PLACED_POOL[0].fetch_add(free.len() as u64, Ordering::Relaxed);
+    PLACED_POOL[1].fetch_add(held.len() as u64, Ordering::Relaxed);
+    uav_pool::retire_uavs(free);
+    drop(held);
 }
 
 #[cfg(test)]
@@ -935,7 +992,7 @@ mod tests {
 
     #[test]
     fn place_constant_reads_what_place_copy_wrote() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = super::host() else {
             return;
         };
@@ -982,6 +1039,64 @@ mod tests {
         let expected = unsafe { std::slice::from_raw_parts(src as *const u8, 512) };
         assert_eq!(got, expected);
         crate::shadow::unregister(0x501a_ce01, base as u64);
+        // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The buffers placed constants are snapshotted into come from the card's scratch pool
+    /// and go back to it once their list has run and was reset; one that something else
+    /// still holds (a descriptor slot that shows the constants) is let go as before.
+    #[test]
+    fn placed_constants_buffers_go_back_to_the_card_pool_once_their_list_has_run() {
+        use std::sync::atomic::Ordering;
+        use windows::core::Interface;
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(host) = super::host() else {
+            return;
+        };
+        if !super::uav_pool::uav_pool() {
+            return;
+        }
+        const LEN: usize = 1 << 20;
+        // A size no other test asks the pool for: its bucket is 256 KiB.
+        const N: usize = 160 << 10;
+        const BUCKET: u64 = 256 << 10;
+        assert_eq!(super::uav_pool::uav_bucket_size(N as u64), BUCKET);
+        // SAFETY: a fresh page-aligned allocation for the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(base != 0);
+        let (src, dst) = (base + 4096, base + (512 << 10));
+        // SAFETY: `src..src + N` is committed read-write memory.
+        unsafe { std::ptr::write_bytes(src as *mut u8, 0x5a, N) };
+        crate::shadow::register(0x501a_ce02, base as u64, LEN as u64);
+        let _shadow = crate::shadow::find(dst as u64, N as u64).expect("a host copy of the registered buffer");
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(dst, src, N));
+        let (held, _) = list.place_constant(dst, N).expect("the first snapshot");
+        // Past what is left of the first buffer: a second one.
+        let (freed, _) = list.place_constant(dst, N).expect("the second snapshot");
+        let (held_raw, freed_raw) = (held.as_raw() as usize, freed.as_raw() as usize);
+        assert_ne!(held_raw, freed_raw);
+        // SAFETY: live buffers.
+        assert_eq!(unsafe { (held.GetDesc().Width, freed.GetDesc().Width) }, (BUCKET, BUCKET));
+        // `held` stands for a descriptor slot that still shows its constants.
+        drop(freed);
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "both moved back to common at the close");
+        list.reset();
+        // (Back once every submission started before has finished.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !super::uav_pool::spare_holds(freed_raw, BUCKET) && std::time::Instant::now() < deadline {
+            super::uav_pool::drain_retired_uavs(super::FINISHED.load(Ordering::Acquire));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(super::uav_pool::spare_holds(freed_raw, BUCKET), "the one nothing holds is back in the pool");
+        assert!(!super::uav_pool::spare_holds(held_raw, BUCKET), "the one a slot holds is not");
+        drop(held);
+        crate::shadow::unregister(0x501a_ce02, base as u64);
         // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);

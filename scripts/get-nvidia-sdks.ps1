@@ -5,7 +5,7 @@
 # Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
 param(
     [string]$StreamlineTag = 'v2.14.16',
-    # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
+    # Another folder for them than nvidia-sdk here (`darner get-dlss` names one under %LOCALAPPDATA%\darner).
     [string]$To = '',
     # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
     [switch]$SkipSignatureCheck

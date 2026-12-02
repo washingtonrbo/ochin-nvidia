@@ -854,6 +854,10 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    line.push_str("\tcalls=");
+    for (i, (name, n)) in census.calls.iter().enumerate() {
+        line.push_str(&format!("{}{name}:{n}", if i == 0 { "" } else { "," }));
+    }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }
@@ -1167,7 +1171,7 @@ mod tests {
     fn emit_dump_inside_repo_is_refused() {
         // SAFETY: no other test in this binary touches the environment.
         unsafe { std::env::set_var("OCHIN_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
-        let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
+        let missing = std::env::temp_dir().join("darner-translate-no-such-dir");
         let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
         // SAFETY: as above; unset so a later test's `run` is not refused.
         unsafe { std::env::remove_var("OCHIN_EMIT_DUMP") };

@@ -664,7 +664,7 @@ fn in_memory(
     present: &mut [u64; 10],
     present_by_base: &mut HashMap<usize, u64>,
 ) {
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use crate::memcalls::ps::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
@@ -703,7 +703,7 @@ fn in_memory(
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
 fn log_memory_map() {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
         VirtualQuery,
     };
@@ -899,7 +899,7 @@ fn format_biggest_groups(
 /// and protection, the biggest of them, and what came, grew and went since
 /// the last map.
 fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole: &HashMap<usize, usize>) {
-    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_PRIVATE};
+    use crate::memcalls::sys::{GetWriteWatch, MEM_PRIVATE};
     const HOST: usize = 1 << 40;
     let mb = |v: u64| v >> 20;
     // Committed bytes and the first committed region's protection, by allocation.
@@ -1066,7 +1066,7 @@ fn census_for_line() -> Option<Census> {
         return Some(c);
     }
     if !RUNNING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("victory-census".into()).spawn(|| {
+        let walk = std::thread::Builder::new().name("darner-census".into()).spawn(|| {
             let c = take_census(false);
             *CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
             RUNNING.store(false, Relaxed);
@@ -1080,7 +1080,8 @@ fn census_for_line() -> Option<Census> {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+/// With `OCHIN_SWEEP_OFF_THREAD=1` on the sweep's thread ([`log`]).
+pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     crate::memprobe::start();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
@@ -1108,7 +1109,7 @@ fn log_memory() {
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
+        let walk = std::thread::Builder::new().name("darner-memory-map".into()).spawn(|| {
             log_memory_map();
             WALKING.store(false, Relaxed);
         });
@@ -1738,7 +1739,7 @@ pub(crate) fn presented() {
 }
 
 fn page_faults() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{
+    use crate::memcalls::ps::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -2097,12 +2098,18 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  list calls by method, all threads (OCHIN_CALL_STATS=1): {}", top.join(", "));
     }
-    log_memory();
+    // The census (45-60 ms every ~5 s, much of it under the table of
+    // textures' lock, walking, 5600X, 2026-11-30) was the submitting
+    // thread's, or the present's; with `OCHIN_SWEEP_OFF_THREAD=1` it is the
+    // sweep's thread's, its lines a moment after these.
+    if !crate::host::sweeper::ask_census() {
+        log_memory();
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.

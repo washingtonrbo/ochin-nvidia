@@ -138,12 +138,13 @@ pub(super) unsafe fn send(
                 slot.bounce = None;
                 let size = bounce_size(total);
                 let buffer = host.uav_buffer(size).ok_or_else(windows::core::Error::empty)?;
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
                 slot.bounce = Some((buffer, size));
             }
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
-            slot.list.CopyBufferRegion(bounce, 0, source, 0, total);
+            { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); slot.list.CopyBufferRegion(bounce, 0, source, 0, total); }
             slot.list.Close()?;
             let list = slot.list.cast()?;
             q.queue.ExecuteCommandLists(&[Some(list)]);

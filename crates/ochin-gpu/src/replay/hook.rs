@@ -58,7 +58,7 @@ pub(super) unsafe fn state<T>(this: *mut c_void) -> &'static T {
 /// Bytes readable from `at` on (up to a limit): what is copied of a table
 /// must not run past its module's data.
 fn readable(at: usize, most: usize) -> usize {
-    use windows_sys::Win32::System::Memory::*;
+    use crate::memcalls::sys::*;
     let mut end = at;
     while end < at + most {
         // SAFETY: a plain query.

@@ -347,6 +347,8 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // RAY TRACING on the card's cores where it has them, for both launchers.
+        crate::play::prefer_hardware_rt_env();
     }
     // A title that relaunched itself: the old process must be gone first.
     ochin_hle::modules::lifecycle::wait_for_previous();
@@ -357,7 +359,10 @@ pub fn run(
     if std::env::var("OCHIN_CARD_CPU_FILE").as_deref() == Ok("1") {
         // cache_subdir enforces the asset policy; the absolute path survives
         // a title changing its process working directory after startup.
-        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        let folder = match crate::play::linux_tmpfs_mirrors() {
+            Some(folder) => folder,
+            None => cfg.cache_subdir("cpu-mirrors")?.canonicalize()?,
+        };
         ochin_hle::cpu_mirror_files(folder)?;
     }
     // DLSS and frame generation (`OCHIN_DLSS`, `OCHIN_FRAMEGEN`): Streamline
@@ -706,10 +711,47 @@ pub fn run(
     } else if execute {
         println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
     }
+    // The known build's graphics heap, for `OCHIN_HEAP_TWIN=1` (experimental,
+    // off by default): with the switch off, or for another build, nothing
+    // changes (`ochin-gpu`'s `heap_twin`).
+    #[cfg(windows)]
+    if execute && let Some(heap) = build.and_then(|b| b.graphics_heap) {
+        ochin_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+    }
+    // `OCHIN_CBV_ALIGN=1|2` with `OCHIN_HEAP_TWIN=1` (experimental, off by
+    // default): the known build's constant buffers placed at 256 bytes
+    // (`ochin_loader::cbv_align`), each place checked first.
+    #[cfg(windows)]
+    if execute
+        && let Some(cbv) = build.and_then(|b| b.cbv_align)
+        && ochin_hle::cbv_align_level() > 0
+    {
+        use ochin_loader::cbv_align::{Detour, Plan, Swap, install};
+        let swap = |p: &ochin_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
+        let plan = Plan {
+            pool: cbv.pool.iter().map(swap).collect(),
+            view_block: Some(swap(&cbv.view_block)),
+            heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+            heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
+        };
+        let level = ochin_hle::cbv_align_level();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the original executable's hash matched this build; the
+        // image stays mapped and nothing of it has run yet.
+        let done = unsafe { install(image.base(), size, level, &plan) };
+        println!(
+            "constants      at 256 bytes (OCHIN_CBV_ALIGN={level}): {} of {} pool places{}",
+            done.pool,
+            plan.pool.len(),
+            if level >= 2 { format!(", per-view block {}, material heap {}", if done.view_block { "changed" } else { "left" }, if done.heap { "changed" } else { "left" }) } else { String::new() }
+        );
+    }
     if execute {
         let size = image.info().size_of_image as usize;
+        // (`auto`: the known build's places, from `ochin-game`.)
+        let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { ochin_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe { ochin_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
     // Descriptor heap hooks (OCHIN_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -879,6 +921,12 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
+    // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in
+    // pad's own keys whatever was bound (codeberg #76). Read once, here: a key bound
+    // while playing shows after the next start.
+    if let Some(keys) = ochin_hle::modules::gameinput::prompt_keys() {
+        ochin_game::prompts::use_bound_keys(keys);
+    }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
     match unsafe { ochin_game::prompts::hook::install(image, build.key_prompts) } {
@@ -893,6 +941,15 @@ fn show_keys_in_prompts(
 fn diagnostics(image: &ochin_loader::LoadedImage, cfg: &ochin_core::Config) {
     ochin_loader::dump_stacks_on_schedule();
     ochin_loader::profile_on_schedule(ochin_hle::frame_phase);
+    // `OCHIN_PROFILE=1`: the sampling profiler, its files beside the log
+    // (`darner play` names one), else in `<cache>/logs`.
+    ochin_loader::sample_on_request(|| {
+        let beside_log = std::env::var_os("OCHIN_LOG_FILE")
+            .filter(|p| !p.is_empty())
+            .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
+            .filter(|dir| !dir.as_os_str().is_empty());
+        beside_log.or_else(|| cfg.cache_subdir("logs").ok())
+    });
     ochin_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
@@ -1014,7 +1071,7 @@ fn quiet_title_watchdog(base: usize, size: usize) {
          (OCHIN_TITLE_WATCHDOG=1: left alone)"
     );
     let flag = base + QUIT;
-    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+    let started = std::thread::Builder::new().name("darner-watchdog-off".to_owned()).spawn(move || {
         loop {
             // SAFETY: a byte of the image's writable data (the flag the watchdog reads), checked above.
             let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
@@ -1281,7 +1338,7 @@ mod package_tests {
     fn a_missing_required_file_stops_the_run_unless_skipped() {
         let build = &ochin_game::KNOWN_BUILDS[0];
         assert!(!build.required_files.is_empty());
-        let dir = std::env::temp_dir().join(format!("victory-package-check-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-package-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
         assert!(err.contains("ttdb_graphics.ttpf") && err.contains("OCHIN_SKIP_FILE_CHECK=1"), "{err}");
@@ -1342,7 +1399,7 @@ mod tests {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
-                .join(format!("victory-late-dll-{tag}-{}-{n}", std::process::id()));
+                .join(format!("darner-late-dll-{tag}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -1817,7 +1874,7 @@ mod tests {
     /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).
     #[test]
     fn a_changed_executable_is_told_what_starts_without_the_patch() {
-        let dir = std::env::temp_dir().join(format!("victory-changed-exe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-changed-exe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("game_scarlett_master.exe");
         std::fs::write(&exe, b"not the retail build").unwrap();
@@ -1894,7 +1951,7 @@ mod startup_archive_tests {
     fn the_startup_archive_is_checked_before_the_title_runs() {
         let build = ochin_game::identify("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93").unwrap();
         assert_eq!((build.label, build.startup_archive), ("Xbox Series master", "appdata0.rpf"));
-        let dir = std::env::temp_dir().join(format!("victory-startup-archive-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-startup-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str, bytes: &[u8]| {
             let path = dir.join(name);
@@ -1919,7 +1976,7 @@ mod startup_archive_tests {
     /// relative to the folder; other files and folders are not looked at.
     #[test]
     fn damaged_archives_of_the_package_are_named() {
-        let dir = std::env::temp_dir().join(format!("victory-archives-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-archives-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["pack/story000_restofworld", "pack/story000/data", "backup"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
@@ -1946,7 +2003,7 @@ mod startup_archive_tests {
         assert!(error.starts_with("3 of the game's archives") && error.contains("audio.rpf"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
         // a whole package passes
-        let whole = std::env::temp_dir().join(format!("victory-archives-whole-{}", std::process::id()));
+        let whole = std::env::temp_dir().join(format!("darner-archives-whole-{}", std::process::id()));
         std::fs::create_dir_all(whole.join("pack/a")).unwrap();
         std::fs::write(whole.join("common.rpf"), b"9FPR\0\0\0\0").unwrap();
         std::fs::write(whole.join("pack/a/b.rpf"), b"9FPR\0\0\0\0").unwrap();
@@ -1962,7 +2019,7 @@ mod startup_archive_tests {
         let build = ochin_game::identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
         assert_eq!(build.archives.len(), 12);
         assert!(build.archives.contains(&build.startup_archive));
-        let dir = std::env::temp_dir().join(format!("victory-archives-missing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-archives-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in build.archives.iter().filter(|n| !["appdata0.rpf", "levels.rpf", "data.rpf"].contains(n)) {

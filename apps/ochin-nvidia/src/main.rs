@@ -1,4 +1,4 @@
-//! `victory`: the command-line front end.
+//! `darner`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -25,7 +27,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside ochin-nvidia.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is
 /// older: Windows 10's stops at shader model 6.5, and the translated shaders
-/// are 6.6 (`victory play` fetches it there; 2026-11-27, an RTX 3060 on
+/// are 6.6 (`darner play` fetches it there; 2026-11-27, an RTX 3060 on
 /// Windows 10 22H2 had every pipeline refused). Without the folder, nothing changes.
 ///
 /// A `D3D12Core.dll` there of another version (other forks' guides put 1.618
@@ -158,7 +160,7 @@ pub(crate) fn on_wine() -> bool {
 
 /// Asks Windows for the Agility SDK version of the `D3D12\D3D12Core.dll`
 /// beside this program, or for its own runtime where there is none. First
-/// thing in `main`, and again after `victory play` fetched the file: Windows
+/// thing in `main`, and again after `darner play` fetched the file: Windows
 /// reads `D3D12SDKVersion` when Direct3D 12 is first used.
 #[cfg(windows)]
 pub(crate) fn match_d3d12_core() {
@@ -511,6 +513,16 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\play-nvidia.ps1`
+    /// starts the game with before its options, the F1 menu's choices and `-More` (#205).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PlayDefaults,
+    /// Print whether the card the game runs on runs DXR 1.1, as hardware ray tracing needs
+    /// (`play` asks it in a process of its own, as for the shader model).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    HardwareRt,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -592,6 +604,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Settings, saves and caches kept under the project's earlier name are found under this one.
+    // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+    let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+    ochin_core::renamed::carry_over_with(!only_looking);
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -620,6 +636,7 @@ fn main() -> Result<()> {
         let preload = options.preload || std::env::var_os("OCHIN_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("OCHIN_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let named_cache = std::env::var_os("OCHIN_CACHE_DIR").is_some();
+        let own_console = play::console_is_ours();
         let done = play::prepare(options).and_then(|ready| {
             // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
             play::clear_stale_shaders(named_cache);
@@ -639,19 +656,22 @@ fn main() -> Result<()> {
             // Other mods, each in its own place: after MFG's slot, before the title runs.
             play::load_mods();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+            // Every question is asked and answered: the console goes out of the way.
+            play::minimise_console(own_console);
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
             && bare
         {
             eprintln!("Error: {e:#}");
+            play::restore_console();
             play::hold_window();
         }
         return done;
     }
     // Their shader cache key and pipelines must be the ones a start uses,
     // and standalone shaders/warm/preload clear stale translator artifacts and
-    // stamp `translator.txt` so the next `victory play` keeps what they built.
+    // stamp `translator.txt` so the next `darner play` keeps what they built.
     #[cfg(windows)]
     if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
         let named_cache = std::env::var_os("OCHIN_CACHE_DIR").is_some();
@@ -750,8 +770,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        Command::PlayDefaults => {
+            play::print_defaults();
+            Ok(())
+        }
+        #[cfg(windows)]
         Command::ShaderModel => {
-            // The card asked: the game's (`victory play` reads the last line, the model).
+            // The card asked: the game's (`darner play` reads the last line, the model).
             if let Some(card) = ochin_hle::streamline::adapter_name() {
                 println!("card {card}");
             }
@@ -762,6 +787,15 @@ fn main() -> Result<()> {
             match model {
                 Some((major, minor)) => println!("{major}.{minor}"),
                 None => println!("none"),
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::HardwareRt => {
+            match ochin_hle::streamline::card_hardware_rt() {
+                Some(true) => println!("dxr 1.1"),
+                Some(false) => println!("no dxr 1.1"),
+                None => println!("no device"),
             }
             Ok(())
         }
@@ -776,11 +810,11 @@ fn main() -> Result<()> {
             ochin_hle::runtime::set_title_args(title_args);
             // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // OCHIN_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
-            // MFG Unlocker when the F1 menu (or ochin-settings.txt) turned it on: `victory play`
+            // MFG Unlocker when the F1 menu (or ochin-settings.txt) turned it on: `darner play`
             // names the DLL itself in `OCHIN_MFG_UNLOCKER_DLL`, while this path — what
             // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `OCHIN_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
-            // game. Only a start that runs the title loads it (`victory run` without `--execute`
+            // game. Only a start that runs the title loads it (`darner run` without `--execute`
             // binds the image and stops).
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
@@ -976,7 +1010,7 @@ mod tests {
 
     #[test]
     fn config_policy_accepts_outside_paths() {
-        let outside = std::env::temp_dir().join("victory-config-policy-outside");
+        let outside = std::env::temp_dir().join("darner-config-policy-outside");
         let mut lines = Vec::new();
         super::report_policy_violations([&outside], |line| lines.push(line.to_owned())).unwrap();
         assert!(lines.is_empty());

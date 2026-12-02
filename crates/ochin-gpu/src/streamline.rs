@@ -55,7 +55,7 @@ pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
-const ENGINE_VERSION: &CStr = c"VIctory 0.1";
+const ENGINE_VERSION: &CStr = c"Darner 0.1";
 /// The viewport of the upscaling; frame generation wants 0.
 const VIEWPORT_DLSS: u32 = 1;
 const VIEWPORT_FG: u32 = 0;
@@ -292,6 +292,13 @@ unsafe impl Sync for Proxies {}
 static PROXIES: OnceLock<Proxies> = OnceLock::new();
 /// Our present goes through Streamline's swap chain.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether our swap chain is Streamline's proxy: its present is Streamline's
+/// to look at, whether or not frame generation runs (`crate::host`'s pace
+/// leaves such presents alone).
+pub(crate) fn swap_chain_proxied() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire)
+}
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -409,7 +416,7 @@ static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 ///
 /// FSR 3 frame generation needs DLSS *upscaling*, not just DLSS loaded. DLAA
 /// runs DLSS as anti-aliasing at scale 1.0, so it is not upscaling and leaves
-/// the title on its own FidelityFX path, which breaks at victory-image+0x2219650
+/// the title on its own FidelityFX path, which breaks at darner-image+0x2219650
 /// (issue #663). Count it as "no DLSS upscaling" for the frame-generation guard.
 fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool {
     fsr_framegen && (!available_dlss || mode == Mode::Dlaa)
@@ -994,12 +1001,12 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// (foxhound issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which ochin-nvidia.exe asks for) runs 6.6. Made in a process of
-/// its own (`victory shader-model`), since a process keeps the first runtime it loads.
+/// its own (`darner shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     // The card the title's device is made on ([`game_adapter`]), not Windows' first adapter:
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
-    // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
+    // and its answer stopped `darner play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
     let (adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
@@ -1015,6 +1022,26 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
         device?
     };
     device_shader_model(&device)
+}
+
+/// Whether the card the title's device is made on runs DXR 1.1 (`RayQuery`, as hardware ray
+/// tracing needs, `crate::hwrt::supported`), from a device made for the question as
+/// [`highest_shader_model`] does, and for the same reason in a process of its own
+/// (`darner hardware-rt`). `None`: no device.
+pub fn card_hardware_rt() -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain D3D12 call with an owned result.
+    let device = unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+        if device.is_none() {
+            let fallback = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&fallback, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
+        device?
+    };
+    Some(crate::hwrt::supported(&device))
 }
 
 /// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`
@@ -1122,7 +1149,19 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+        Err(format!("{} is not validly signed ({:#x}: {})", path.display(), code as u32, signature_trouble(code as u32)))
+    }
+}
+
+/// What a `WinVerifyTrust` failure means for the player: #134 read
+/// "not validly signed" for 0x80092003, a file Windows could not read.
+fn signature_trouble(code: u32) -> &'static str {
+    match code {
+        0x8009_2003 => "Windows could not read the file: it is missing, cut short or blocked; copy it again from its download",
+        0x800B_0100 => "the file has no signature: it is not the vendor's DLL",
+        0x8009_6010 => "the file was changed after it was signed: copy it again from its download",
+        0x800B_0109 | 0x800B_010A => "the signature's certificate is not trusted on this PC",
+        _ => "replace the file with the vendor's own copy",
     }
 }
 
@@ -1485,11 +1524,16 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            // Mode 2: DLSS frame generation reads depth and motion vectors
+            // at the present, after the title may have given their tiles to
+            // other textures: aliased ones are copied here, where the
+            // title's upscaling reads them, and the present reads the copies.
+            let snapshot = snapshot || (native_fg && fg_inputs_aliased(&up));
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
             let evaluated = dlss && evaluate(host, &up, id);
-            if snapshot && evaluated {
+            if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
             evaluated
@@ -1525,7 +1569,8 @@ pub fn record_host_upscale(
         return false;
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-    crate::list::external(up.list, Box::new(move |host| {
+    // (The title's upscaling, at its place: `crate::alias_rt::Site::HostUpscale`.)
+    crate::list::external(up.list, Box::new(move |host| crate::alias_rt::layer(crate::alias_rt::Site::HostUpscale, || {
         let mut textures = std::array::from_fn(|_| None);
         for (i, (resource, state)) in up.resources.into_iter().enumerate() {
             if resource.is_null() {
@@ -1551,7 +1596,7 @@ pub fn record_host_upscale(
         }
         // The SDK may have changed bindings before reporting a dispatch error.
         true
-    }))
+    })))
 }
 
 /// Waits for submitted host-upscaler work before destroying its context.
@@ -1625,6 +1670,16 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
     host.mark_upscale(id);
 }
 
+/// Mode 2: whether the upscaling's depth or motion vectors are aliased
+/// textures, whose tiles the title may give to other textures before the
+/// present (`crate::alias_rt::strict`).
+fn fg_inputs_aliased(up: &Upscale) -> bool {
+    crate::alias_rt::strict()
+        && [DEPTH, MOTION]
+            .iter()
+            .any(|&i| crate::resource::host_copy(up.resources[i].0).is_some_and(|t| t.aliased_rt.is_some()))
+}
+
 fn fg_snapshots_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("OCHIN_FRAMEGEN_SNAPSHOT").is_ok_and(|v| v.trim() == "1"))
@@ -1681,10 +1736,15 @@ fn snapshot_fg_inputs(
     let snapshot = fg_snapshot(device, sources)?;
     for (index, input) in [DEPTH, MOTION].into_iter().enumerate() {
         let (resource, state) = up.resources[input];
-        crate::list::ensure_state(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
-        // SAFETY: the source is in COPY_SOURCE and the matching snapshot is in COPY_DEST.
-        unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
-        crate::list::ensure_state(list, resource, plan::input_state(state));
+        // (The layer's own copy, made where the title's upscaling reads
+        // these: `crate::alias_rt::Site::FgSnapshot`.)
+        crate::alias_rt::layer(crate::alias_rt::Site::FgSnapshot, || {
+            crate::list::ensure_state(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            // SAFETY: the source is in COPY_SOURCE and the matching snapshot is in COPY_DEST.
+            unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
+            // (Back to the state the evaluation reads it in: no use.)
+            crate::alias_rt::restoring(|| crate::list::ensure_state(list, resource, plan::input_state(state)));
+        });
     }
     // The preceding list commands may still write the snapshots after their IDs
     // leave the pending queue. Hold them until this recording is reset.
@@ -1766,7 +1826,19 @@ pub(crate) struct Inputs {
 }
 
 impl Source {
+    /// A host texture read at the present where the console does not read
+    /// it: an aliased one must still hold its tiles (mode 2's check,
+    /// `crate::alias_rt::Site::FgPresent`; snapshots are ours).
+    fn check_present(&self) {
+        if let Source::Host(t) = self
+            && let Some(fp) = &t.aliased_rt
+        {
+            crate::alias_rt::present_read(t.serial, fp);
+        }
+    }
+
     fn current(&self) -> (ID3D12Resource, u32) {
+        self.check_present();
         match self {
             Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
             Source::Snapshot(s, index) => (s.textures[*index].clone(), COPY_DEST),
@@ -1983,6 +2055,7 @@ enum Source {
 
 impl Source {
     fn tagged(&self) -> abi::Resource {
+        self.check_present();
         match self {
             Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
             Source::Snapshot(s, index) => abi::Resource::texture(s.textures[*index].as_raw(), COPY_DEST),
@@ -2058,27 +2131,45 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
     let mut textures: Textures = Default::default();
-    for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
-        if !used(i) {
-            continue;
+    // (Recorded where the title's FidelityFX dispatch is, in its list's
+    // order: these are the dispatch's own inputs, read where the console
+    // reads them, `crate::alias_rt::Site::Dlss`; not at the frame's end.)
+    let prepared = crate::alias_rt::layer(crate::alias_rt::Site::Dlss, || {
+        for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
+            if !used(i) {
+                continue;
+            }
+            let (resource, state) = up.resources[i];
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return Err("an input could not be prepared");
+            }
+            let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+            let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
+                return Err("a texture has no host copy");
+            };
+            if legal != wanted {
+                return Err("a texture cannot be in the state DLSS needs");
+            }
+            textures[i] = Some((texture, legal));
         }
-        let (resource, state) = up.resources[i];
-        if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-            return fail("an input could not be prepared");
-        }
-        let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-        let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-            return fail("a texture has no host copy");
-        };
-        if legal != wanted {
-            return fail("a texture cannot be in the state DLSS needs");
-        }
-        textures[i] = Some((texture, legal));
+        Ok(())
+    });
+    if let Err(why) = prepared {
+        return fail(why);
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // (`OCHIN_CARD_TIMES=1`: the evaluation's own time on the card.)
+    let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    crate::cardmeter::end(&host.list, timed);
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    // OCHIN_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
+    // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
+    if let Some((output, state)) = textures[OUTPUT].as_ref() {
+        crate::sharpen::after_dlss(host, output, *state, camera.output);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -2465,11 +2556,18 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
+    // Mode 2: an aliased target is read only if this list shows it still
+    // holds its tiles (the scene's composite drew it in this list, nothing
+    // on its pages since); else no copy for this frame (counted).
+    if !list.layer_may_read(target, crate::alias_rt::Site::HudCopy) {
+        return;
+    }
     let Some(copy) = hudless_texture(texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::ensure_state(list, target, COPY_SOURCE);
+    // (The layer's own copy, `crate::alias_rt::Via::Layer`.)
+    crate::alias_rt::layer(crate::alias_rt::Site::HudCopy, || crate::list::ensure_state(list, target, COPY_SOURCE));
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
@@ -2742,7 +2840,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         // The state is asked with the options the switch sets: the back buffers and the
         // picture's size, which the driver takes into what it says it generates.
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::swap_buffers_now();
         options.num_frames_to_generate = wanted.max(2) - 1;
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.color_width = planes.size[0];
@@ -2761,7 +2859,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::swap_buffers_now();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
@@ -2904,6 +3002,13 @@ fn framegen_wanted() -> u32 {
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
+/// Whether frame generation can run and is asked for now (menu, switch or
+/// cycle): the swap chain keeps all its back buffers then
+/// (`crate::host::swap_buffers_now`).
+pub(crate) fn framegen_asked() -> bool {
+    framegen_live() && framegen_wanted() != 0
+}
+
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
@@ -3106,7 +3211,7 @@ pub(crate) fn resizing() {
     }
 }
 
-/// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
+/// `darner upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
 /// this PC, without the title. Always: the library loads (signature,
 /// `slInit`) and says what this GPU supports. With `device`: the host device
 /// is made and handed over (versions, the queue through the device proxy
@@ -3463,7 +3568,9 @@ fn texture(
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
     };
-    made.ok_or_else(windows::core::Error::empty)
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::cardledger::made(device, &made, crate::cardledger::Kind::Streamline);
+    Ok(made)
 }
 
 /// The end of the DLSS line for the upscalings recorded with the card's
@@ -3548,6 +3655,13 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_dll_is_not_called_badly_signed() {
+        assert!(signature_trouble(0x8009_2003).starts_with("Windows could not read the file"));
+        assert!(signature_trouble(0x800B_0100).contains("no signature"));
+        assert!(signature_trouble(0x1234).contains("vendor's own copy"));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -42,7 +42,7 @@ public static class Program {
             child.WaitForExit();
         }
         int pid = Process.GetCurrentProcess().Id;
-        string log = Path.Combine(home, "logs", "victory-nvidia-play-20261128-000000-" + pid + ".log");
+        string log = Path.Combine(home, "logs", "ochin-nvidia-play-20261128-000000-" + pid + ".log");
         using (StreamWriter w = new StreamWriter(log)) {
             w.WriteLine("# console=series-x build=release switches: OCHIN_MENU_CONSOLE=series-x OCHIN_MENU_RES=1440 OCHIN_MENU_DLSS=quality OCHIN_MENU_FRAMEGEN=2");
             DateTime t = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
@@ -58,7 +58,7 @@ public static class Program {
 
 function Invoke-Launcher([string[]]$more) {
     $env:OCHIN_HOME = $home_
-    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-Exe', $game, '-Victory', $fake, '-NoFullscreen', '-Yes') + $more
+    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-Exe', $game, '-Darner', $fake, '-NoFullscreen', '-Yes') + $more
     $out = & powershell @all 2>&1 | ForEach-Object { "$_" }
     return ($out -join "`n")
 }
@@ -100,8 +100,8 @@ try {
 
     Describe '-Summary' {
         It 'calls a run with out-of-memory errors and a crash record a crash' {
-            $log = New-Log 'victory-nvidia-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN ochin_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
-            Set-Content (Join-Path $home_ 'data\7952987A\crashes.log') @('unix time 1795886387, process 4196', 'VIctory: host GPU failure: out of memory') -Encoding ASCII
+            $log = New-Log 'ochin-nvidia-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN ochin_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
+            Set-Content (Join-Path $home_ 'data\7952987A\crashes.log') @('unix time 1795886387, process 4196', 'Darner: host GPU failure: out of memory') -Encoding ASCII
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it crashed'
             $out | Should Match 'host GPU failure'
@@ -109,7 +109,7 @@ try {
             $out | Should Match '1 s under 10 fps'
         }
         It 'leaves menus out and calls a run with its closing line closed' {
-            $log = New-Log 'victory-nvidia-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO ochin_hle::modules::lifecycle: title suspended; ending the title')
+            $log = New-Log 'ochin-nvidia-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO ochin_hle::modules::lifecycle: title suspended; ending the title')
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it was closed'
             $out | Should Match 'of it 3 s in the game'
@@ -141,9 +141,9 @@ try {
             $out | Should Match '--set OCHIN_LEAVE_OUT=aa,bb --set OCHIN_AMBIENT=0'
         }
         It 'starts nothing' {
-            $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'victory-nvidia-play-*.log').Count
+            $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'ochin-nvidia-play-*.log').Count
             [void](Invoke-Launcher @('-Check'))
-            @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'victory-nvidia-play-*.log').Count | Should Be $before
+            @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'ochin-nvidia-play-*.log').Count | Should Be $before
         }
     }
 

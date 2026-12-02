@@ -307,11 +307,52 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// [`next_pressure`]'s commit half alone, with the same lines.
+fn next_commit_pressure(was: bool, commit: u64) -> bool {
+    if was { commit < 6 * GIB } else { commit <= 4 * GIB }
+}
+
+/// Commit headroom is low ([`next_commit_pressure`]), as of the last [`refresh`].
+static COMMIT_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether texture prefetch is held to its low-memory share
+/// ([`prefetch_limit`]'s `pressure`).
+///
+/// What that limit guards against is commit running out (an allocation that
+/// fails aborts the process: [`has_upload_reserve`]). Taken from
+/// [`pressured`], it also held textures back whenever little physical memory
+/// was free, though commit was plentiful: on a 32 GB PC with a large page file
+/// (2026-11-28: 1.2 GB free, 30 GB left to commit) the layer stayed pressured
+/// for a whole session, and the textures picked by index waited with 160 slots
+/// due at the median and 2,551 at most, the oldest up to 3,897 frames, while
+/// their staging held 55-110 MB. So it follows commit alone now; the rest of
+/// what [`pressured`] does (spare scratch and idle upload storage given back)
+/// is as before. `OCHIN_PREFETCH_PRESSURE=physical`: as before.
+pub(crate) fn texture_pressured() -> bool {
+    static PHYSICAL: OnceLock<bool> = OnceLock::new();
+    if *PHYSICAL.get_or_init(|| std::env::var("OCHIN_PREFETCH_PRESSURE").is_ok_and(|v| v.trim() == "physical")) {
+        return pressured();
+    }
+    COMMIT_PRESSURED.load(Ordering::Relaxed)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    // `OCHIN_RAM_TRIM` (off unless asked for): handing untouched memory back.
+    crate::ramtrim::second(physical, status.ullTotalPhys);
+    let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
+    let commit_now = next_commit_pressure(commit_was, commit);
+    if commit_now != commit_was {
+        COMMIT_PRESSURED.store(commit_now, Ordering::Relaxed);
+        tracing::info!(
+            available_commit_mib = commit >> 20,
+            "texture prefetch {} (commit headroom)",
+            if commit_now { "limited" } else { "no longer limited" }
+        );
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -326,7 +367,7 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
+                "host memory pressure: limiting idle upload storage (texture prefetch too, while commit is low)"
             );
         } else {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
@@ -762,6 +803,26 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Texture prefetch is held back for low commit, not for low physical
+    /// memory: the commit half of the pressure rule, with its hysteresis.
+    #[test]
+    fn texture_prefetch_follows_commit_with_hysteresis() {
+        // Plenty of commit: not limited, however little is free physically
+        // (the overall pressure still turns on there, for its other uses).
+        assert!(!next_commit_pressure(false, 30 * GIB));
+        assert!(next_pressure(false, GIB, 30 * GIB));
+        // Turns on at 4 GiB, stays on until 6 GiB.
+        assert!(next_commit_pressure(false, 4 * GIB));
+        assert!(!next_commit_pressure(false, 4 * GIB + 1));
+        assert!(next_commit_pressure(true, 6 * GIB - 1));
+        assert!(!next_commit_pressure(true, 6 * GIB));
+        // The limit itself is as before.
+        assert_eq!(prefetch_limit(192 << 20, true, false, true, 0), 64 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, true, 0), 192 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, true, GIB), 64 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, true, true, 0), 16 << 20);
+    }
 
     #[test]
     fn heap_classes_come_from_the_heap_the_api_reports() {

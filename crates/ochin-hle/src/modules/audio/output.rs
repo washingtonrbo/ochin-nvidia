@@ -32,7 +32,7 @@ pub const NO_OUTPUT_NOTICE: [&str; 3] = [
 /// is left for the title to choose.
 pub fn has_playback_device() -> Option<bool> {
     std::thread::Builder::new()
-        .name("victory audio output check".into())
+        .name("darner audio output check".into())
         .spawn(ask)
         .ok()?
         .join()

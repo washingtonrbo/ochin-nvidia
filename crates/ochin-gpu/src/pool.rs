@@ -57,21 +57,40 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
+    // `OCHIN_POOL_TRIM`: no empty texture block is kept while the card is
+    // over its target; the textures waiting for room get its bytes. So too
+    // with `OCHIN_TEXTURE_QUALITY` below full: the blocks its smaller
+    // copies empty are given back, not kept as spares.
+    let texture_trim = trim_on() || quality_trim();
+    // So too with `OCHIN_TEX_PARK=1` over the park's own target: its
+    // texture blocks are shut to new copies then ([`CARD_OVER`]) and go as
+    // they empty.
+    let park_trim = park_on() && card_over(memory, park_card_target());
+    let texture_limit = if texture_trim && card_over_target(memory) || park_trim { 0 } else { texture_limit };
+    if texture_trim || park_trim {
+        SPARES.store(texture_limit, Ordering::Relaxed);
+    }
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    // (A pool passed by is counted on the sweep's thread's line,
+    // `crate::host::sweeper`.)
     for textures in [&TEXTURES, &SMALL] {
-        if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
-        }
+        reclaim_outside_lock(textures, tick, texture_limit);
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+    // The parked pools are the PC's memory: one empty block each at most,
+    // and none under host or shared-GPU-memory pressure.
+    if park_on() {
+        refresh_park_shared_room(memory);
     }
+    let park_spare = park_spares(pressure, host_low, critical, PARK_SHARED_ROOM.load(Ordering::Relaxed));
+    PARK_SPARES.store(park_spare, Ordering::Relaxed);
+    for parked in [&PARKED, &PARKED_SMALL] {
+        reclaim_outside_lock(parked, tick, park_spare);
+    }
+    reclaim_outside_lock(&STAGING, tick, trimmed(staging_limit, &STAGING, tick));
     for buffers in [&UPLOADS, &SHARED] {
-        if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
-        }
+        reclaim_outside_lock(buffers, tick, trimmed(buffers_limit, buffers, tick));
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -79,6 +98,148 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             stats();
         }
     }
+}
+
+/// Whether empty texture blocks go while the card is over its target for
+/// `OCHIN_TEXTURE_QUALITY` below full ([`room`]).
+#[cfg(windows)]
+fn quality_trim() -> bool {
+    crate::resource::quality::mode() != crate::resource::quality::Quality::Full
+}
+
+#[cfg(not(windows))]
+fn quality_trim() -> bool {
+    false
+}
+
+fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
+    let retired = match pool.try_lock() {
+        Ok(mut pool) => pool.reclaim(tick, limit, true),
+        Err(_) => {
+            // Passed by when busy: counted on the sweep's thread's line.
+            crate::host::sweeper::skipped();
+            return;
+        }
+    };
+    // D3D12 Release may enter the driver for milliseconds. The allocator
+    // lock has gone, so other threads can allocate/return pieces meanwhile.
+    drop(retired);
+}
+
+// Pools that only grew give memory back (`OCHIN_POOL_TRIM=1`; off by default).
+
+/// Whether the PC-side pools (staging of textures, blocks of upload and of
+/// shared buffers) cut [`TRIM_BLOCK`] blocks instead of [`BLOCK`] ones and keep
+/// their empty ones only while they grew lately ([`trimmed`]), and no empty
+/// texture block is kept while the card is over its target
+/// ([`card_over_target`]); `host::uav_pool` trims its spares on its window
+/// as with `OCHIN_ALLOCATOR_TRIM`.
+///
+/// What it is for (card ledger, RTX 5070, Series X downtown): the staging
+/// pool held 576 MB of blocks for some 78 MB of pieces, and the upload and
+/// shared blocks 64 and 320 MB. A 64 MiB block stays while one piece in it
+/// lives; pieces cut from the fullest block first ([`fullest_first`]) leave
+/// the sparse blocks to empty and go, and a block of 16 MiB empties four
+/// times as often as one of 64. Empty blocks are kept as before while the
+/// pool grew in the last [`trim_ms`] (a load burst finds them), one after
+/// that (the next burst's first block is there, made on no one's time), and
+/// what the pressure rules say ([`host_spares`]) when that is fewer.
+pub(crate) fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("OCHIN_POOL_TRIM");
+        if on {
+            tracing::info!(
+                block_mb = TRIM_BLOCK >> 20,
+                idle_ms = trim_ms(),
+                card_target_mb = card_target() >> 20,
+                "pools give memory back: staging and buffer blocks of 16 MiB, their empty ones kept only while they grew lately, no \
+                 empty texture block over the card's target (OCHIN_POOL_TRIM=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The bytes of a block of the PC-side pools with [`trim_on`].
+const TRIM_BLOCK: u64 = 16 << 20;
+
+/// The block of the PC-side pools: [`TRIM_BLOCK`] with [`trim_on`], else [`BLOCK`].
+fn host_block() -> u64 {
+    if trim_on() { TRIM_BLOCK } else { BLOCK }
+}
+
+/// Milliseconds after a pool last grew that it keeps its empty blocks
+/// (`OCHIN_POOL_TRIM_SECS`, else 10 s).
+fn trim_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("OCHIN_POOL_TRIM_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10).saturating_mul(1000)
+    })
+}
+
+/// The card's memory above which no empty texture block is kept
+/// (`OCHIN_POOL_TRIM_CARD_MB`, else 10,000 MB).
+fn card_target() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("OCHIN_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
+    })
+}
+
+/// Whether the process uses more of the card's own memory than [`card_target`].
+fn card_over_target(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[_, used, ..]| used > card_target())
+}
+
+/// The empty blocks `pool` keeps now of the `limit` the rules give
+/// ([`trim_on`]): all of them while it grew in the last [`trim_ms`], else
+/// one at most. A pool busy now is passed by ([`reclaim_outside_lock`]).
+fn trimmed<B>(limit: usize, pool: &Mutex<Pool<B>>, now: u64) -> usize {
+    if !trim_on() {
+        return limit;
+    }
+    let Ok(pool) = pool.try_lock() else {
+        return limit;
+    };
+    kept_after_growth(limit, pool.grew, now, trim_ms())
+}
+
+/// [`trimmed`]'s rule: `limit` within `window` ms of the last growth at
+/// `grew`, else at most one.
+fn kept_after_growth(limit: usize, grew: u64, now: u64, window: u64) -> usize {
+    if now.saturating_sub(grew) < window { limit } else { limit.min(1) }
+}
+
+/// The PC-side pools for the card ledger's report (`crate::cardledger`):
+/// for each, the MB of its blocks against the MB of the pieces taken in them
+/// (resting ones count as taken), its blocks and its empty ones. Pools busy
+/// now are left out.
+pub(crate) fn ledger_line() -> String {
+    let mut line = String::from("card ledger pools of the PC, MB of blocks / of pieces in them (blocks, empty):");
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 20) as f64);
+    fn census_of<B: Clone>(pool: &Mutex<Pool<B>>) -> Option<(u64, u64, u64, u64)> {
+        let pool = pool.try_lock().ok()?;
+        let mut sizes = 0;
+        let c = pool.census();
+        for block in pool.blocks.iter().flatten() {
+            sizes += block.size;
+        }
+        Some((sizes, sizes - c.free, c.blocks, c.empty))
+    }
+    for (name, figures) in [
+        ("staging", census_of(&STAGING)),
+        ("upload-blocks", census_of(&UPLOADS)),
+        ("pc-blocks", census_of(&SHARED)),
+    ] {
+        match figures {
+            Some((blocks, held, n, empty)) => line.push_str(&format!(" {name} {}/{} ({n}, {empty}),", mb(blocks), mb(held))),
+            None => line.push_str(&format!(" {name} busy,")),
+        }
+    }
+    line.pop();
+    line.push_str(&format!("; trim {}", if trim_on() { "on" } else { "off" }));
+    line
 }
 
 /// Caps empty texture blocks by the DXGI budget only with OCHIN_SPARE_SCALE=1.
@@ -245,6 +406,38 @@ impl Ranges {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        Some(self.split(start, size, at, len))
+    }
+
+    /// The free range that holds `len` bytes at a multiple of `align` with
+    /// the least left over: where it begins, and what it leaves.
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size {
+                let left = size - len;
+                if best.is_none_or(|(_, b)| left < b) {
+                    best = Some((start, left));
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// `len` bytes at a multiple of `align` from the free range that begins
+    /// at `start`: where they are; `None` if they do not fit there.
+    fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
+        let size = *self.0.get(&start)?;
+        let at = start.next_multiple_of(align);
+        (at + len <= start + size).then(|| self.split(start, size, at, len))
+    }
+
+    /// Takes `len` bytes at `at` out of the free range `start`, `size`.
+    fn split(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -252,7 +445,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -312,15 +505,117 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    /// How a piece's place is chosen ([`Fit`]).
+    fit: Fit,
+    /// When a block was last added (ms, [`now`]): with [`trim_on`] its
+    /// empty blocks are kept a while after ([`trimmed`]).
+    grew: u64,
 }
+
+/// How [`Pool::cut`] chooses where a piece goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    /// The fullest block with room first ([`fullest_first`]), its lowest
+    /// place that fits.
+    Fullest,
+    /// As [`Fit::Best`] with `OCHIN_TEX_COMPACT=1` ([`tex_compact`]), else
+    /// as [`Fit::Fullest`]: the pools of textures.
+    Textures,
+    /// The free range with the least left over ([`Pool::best_fit`]), while
+    /// the blocks that hold something have [`COMPACT_SLACK`] free.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Best,
+}
+
+/// `OCHIN_TEX_COMPACT=1` (off by default): textures are cut from the free
+/// range of their pool that fits them closest ([`Pool::best_fit`]) instead of
+/// the lowest place of the fullest block. The card's figures in a downtown
+/// drive (RTX 5070, Series X, card ledger): 600 to 860 MB free inside texture
+/// blocks that hold something, while textures waited for card room. A hole
+/// filled by the texture that fits it best leaves the wide ranges for the
+/// wide textures, which otherwise opened new blocks; blocks under a quarter
+/// full come last, so they still empty and go ([`Pool::reclaim`]).
+fn tex_compact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("OCHIN_TEX_COMPACT");
+        if on {
+            tracing::info!(
+                "texture blocks: textures go to the free range that fits them closest while {} MiB or more are free in blocks that hold something (OCHIN_TEX_COMPACT=1)",
+                COMPACT_SLACK >> 20
+            );
+        }
+        on
+    })
+}
+
+/// Free bytes in the blocks that hold something under which [`Fit::Best`]
+/// cuts as [`Fit::Fullest`] does: a block's worth.
+const COMPACT_SLACK: u64 = BLOCK;
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Self::with_budget(most, &SPARES)
     }
 
+    /// A pool of textures ([`Fit::Textures`]).
+    const fn textures(most: usize) -> Pool<B> {
+        let mut pool = Self::new(most);
+        pool.fit = Fit::Textures;
+        pool
+    }
+
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Pool {
+            blocks: Vec::new(),
+            free_bytes: 0,
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            budget,
+            retry_growth_at: 0,
+            making_ahead: 0,
+            fit: Fit::Fullest,
+            grew: 0,
+        }
+    }
+
+    /// Whether a piece is placed by [`Pool::best_fit`] now.
+    fn best_fits(&self) -> bool {
+        let best = match self.fit {
+            Fit::Fullest => false,
+            Fit::Textures => tex_compact(),
+            Fit::Best => true,
+        };
+        best && self.slack() >= COMPACT_SLACK
+    }
+
+    /// The free bytes of the blocks that hold something (not those of
+    /// empty blocks).
+    fn slack(&self) -> u64 {
+        let empty: u64 = self.blocks.iter().flatten().filter(|b| b.free.whole(b.size)).map(|b| b.size).sum();
+        self.free_bytes.saturating_sub(empty)
+    }
+
+    /// Where `len` bytes at a multiple of `align` go in a ripe block: the
+    /// free range that fits them with the least left over, of a block a
+    /// quarter full or more; of the sparser ones (the empty ones among
+    /// them) only if none of those fits; between ranges that leave the
+    /// same, the fuller block. The block and the place, cut; `None`: no
+    /// ripe block has room.
+    fn best_fit(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut best: Option<(bool, u64, std::cmp::Reverse<u64>, usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
+            let Some((start, left)) = block.free.tightest(len, align) else { continue };
+            let key = (block.held * 4 < block.size, left, std::cmp::Reverse(block.held), i, start);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+        let (.., i, start) = best?;
+        let at = self.blocks[i].as_mut()?.free.take_in(start, len, align)?;
+        Some((i, at))
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -389,19 +684,23 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if self.best_fits() {
+            found = self.best_fit(len, align, ripe);
+        } else {
+            // The fullest block with room first ([`fullest_first`]), else the
+            // first one with room.
+            let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+            if fullest_first() {
+                order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+            }
+            for i in order {
+                if let Some(block) = self.blocks[i].as_mut()
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -468,8 +767,10 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        let since = crate::host::now_ms();
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since, held: 0 });
         self.free_bytes += size;
+        self.grew = since;
         i
     }
 
@@ -480,10 +781,11 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
+        drop(self.reclaim(now, self.budget.load(Ordering::Relaxed), false));
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
+        let mut retired = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -508,11 +810,12 @@ impl<B: Clone> Pool<B> {
                         self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
-                        *block = None;
+                        if let Some(empty) = block.take() { retired.push(empty.memory); }
                     }
                 }
             }
         }
+        retired
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -525,7 +828,9 @@ impl<B: Clone> Pool<B> {
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
-            c.empty += u64::from(block.free.whole(block.size));
+            c.bytes += block.size;
+            let empty = block.free.whole(block.size);
+            c.empty += u64::from(empty);
             let mut free = 0;
             for &len in block.free.0.values() {
                 free += len;
@@ -538,6 +843,9 @@ impl<B: Clone> Pool<B> {
             c.free += free;
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((block.size - free) * 4 / block.size).min(3) as usize] += 1;
+            let b = fill_bucket(block.size, free, empty);
+            c.fill[b] += 1;
+            c.fill_free[b] += free;
         }
         c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
         c
@@ -574,6 +882,8 @@ fn fullest_first() -> bool {
 #[derive(Default)]
 struct Census {
     blocks: u64,
+    /// The blocks' own sizes, added.
+    bytes: u64,
     empty: u64,
     free: u64,
     ranges: u64,
@@ -581,6 +891,53 @@ struct Census {
     wide: u64,
     resting: u64,
     full: [u64; 4],
+    /// The blocks by fill in six ([`fill_bucket`]): empty, under a quarter,
+    /// to a half, to three quarters, to less than whole, whole; and the bytes
+    /// free in each.
+    fill: [u64; 6],
+    fill_free: [u64; 6],
+}
+
+/// Which of [`Census::fill`]'s six a block of `size` bytes with `free` bytes
+/// free (resting pieces counted as taken) falls in: 0 empty, 1 to 4 by the
+/// quarter its held bytes reach, 5 nothing free at all.
+fn fill_bucket(size: u64, free: u64, empty: bool) -> usize {
+    if empty {
+        0
+    } else if free == 0 {
+        5
+    } else {
+        1 + ((size - free) * 4 / size).min(3) as usize
+    }
+}
+
+/// A pool's blocks for the card ledger (`crate::cardledger`): count, bytes,
+/// free and resting bytes, and [`Census::fill`] with the bytes free in each.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct BlockCensus {
+    pub(crate) blocks: u64,
+    pub(crate) bytes: u64,
+    pub(crate) free: u64,
+    pub(crate) resting: u64,
+    pub(crate) fill: [u64; 6],
+    pub(crate) fill_free: [u64; 6],
+}
+
+impl BlockCensus {
+    fn of(c: &Census) -> Self {
+        BlockCensus { blocks: c.blocks, bytes: c.bytes, free: c.free, resting: c.resting, fill: c.fill, fill_free: c.fill_free }
+    }
+
+    fn and(self, o: BlockCensus) -> Self {
+        BlockCensus {
+            blocks: self.blocks + o.blocks,
+            bytes: self.bytes + o.bytes,
+            free: self.free + o.free,
+            resting: self.resting + o.resting,
+            fill: std::array::from_fn(|i| self.fill[i] + o.fill[i]),
+            fill_free: std::array::from_fn(|i| self.fill_free[i] + o.fill_free[i]),
+        }
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -589,10 +946,10 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::textures(SPARE_KEPT));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::textures(SPARE_KEPT));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -615,6 +972,565 @@ fn small_apart() -> bool {
 fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
     let small = apart && alignment < 64 << 10;
     (if small { &SMALL } else { &TEXTURES }, small)
+}
+
+// Parked textures (`OCHIN_TEX_PARK=1`; off by default).
+
+/// Whether host copies of title textures the card has no room for are made
+/// whole in the PC's memory ("parked") instead of from their small levels,
+/// and whether texture blocks on the card grow only while the card has room.
+///
+/// Why (card ledger and census, RTX 5070, Series X downtown, 2026-12-01
+/// runs n10/n11): the texture queue's room is the card's whole use against
+/// its line, and the card's use outside textures (6.6 GB with 1.7 GB the
+/// ledger cannot name) leaves about 3.1 GB of the line to textures while
+/// they hold 4.6 GB of blocks. So every new texture was made from its small
+/// levels (10,000-60,000 waiting to grow), and the blocks still grew: a
+/// grown copy that fit no hole of the fragmented blocks took a new block
+/// whatever the room, and the card stood at 11.2 GB of a 10.75 GB budget.
+///
+/// Parked, a texture is whole from the first frame it is shown (the shaders
+/// read it over the bus; slower, never blurred). A card block is made only
+/// while the texture pass found room ([`park_card_room`]); a texture that
+/// fits no hole then is parked. The parked pools' blocks are the PC's memory
+/// ([`parked_heap`]): `D3D12_HEAP_TYPE_CUSTOM`, `MEMORY_POOL_L0`, no CPU
+/// access, which a discrete card's shaders sample from like its own.
+pub(crate) fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("OCHIN_TEX_PARK");
+        if on {
+            tracing::info!(
+                "texture park: a texture the card has no room for is made whole in the PC's memory, never from its small levels; \
+                 texture blocks on the card are made only while the card has room and is under {} MB (OCHIN_TEX_PARK=1)",
+                park_card_target() >> 20
+            );
+        }
+        on
+    })
+}
+
+/// The card's budget as the last texture pass had it (DXGI's figure, the
+/// player's video memory limit applied); 0 before the first pass.
+static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// The park's card target for a card of `budget` bytes (0: not known yet)
+/// with the player's limit `limit_mb` and `OCHIN_TEX_PARK_CARD_MB` as
+/// `given_mb`: what is given; else nine tenths of the budget, and of the
+/// limit where that is lower; 9600 MB while the budget is not known.
+///
+/// It was 9600 MB whatever the card: a 16 GB card with a 14.6 GB budget
+/// stopped taking textures at 9.6 GB and parked the rest in the PC's memory
+/// until that ran out (discussion #4986, 2026-12-01).
+#[cfg(test)]
+pub(crate) fn park_target_of(budget: u64, limit_mb: Option<u64>, given_mb: Option<u64>) -> u64 {
+    park_target_with(budget, limit_mb, given_mb, 90)
+}
+
+/// [`park_target_of`] with `percent` of the budget (and of the limit) for
+/// textures and all else of ours, at most nine tenths: the play settings ask
+/// for less with frame generation loaded (`OCHIN_TEXTURE_ROOM_PERCENT`, 80
+/// on, 86 ready), which takes 1.5 to 2 GB of the card for itself. At nine
+/// tenths with DLSS frame generation on, a 12 GB card ran at 135 to 165 ms of
+/// card time a frame, its overflow in the PC's shared memory (user's runs of
+/// 2026-12-01, v2026.12.01.02).
+pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Option<u64>, percent: u64) -> u64 {
+    if let Some(mb) = given_mb {
+        return mb.max(1024) << 20;
+    }
+    let percent = percent.clamp(50, 90);
+    let of_limit = limit_mb.map(|mb| (mb * percent / 100) << 20);
+    let of_budget = (budget != 0).then(|| budget / 100 * percent);
+    match (of_budget, of_limit) {
+        (Some(b), Some(l)) => b.min(l),
+        (Some(b), None) => b,
+        (None, Some(l)) => l.min(9600 << 20),
+        (None, None) => 9600 << 20,
+    }
+    .max(1024 << 20)
+}
+
+/// The card's use (DXGI's figure) over which no texture block is made on it
+/// with [`park_on`] ([`park_target_of`]; `OCHIN_TEX_PARK_CARD_MB` sets it).
+pub(crate) fn park_card_target() -> u64 {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
+    let &(limit, given, percent) = SET.get_or_init(|| {
+        let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
+        // `OCHIN_TEX_PARK_PERCENT`: the park's own share, under the queue's
+        // (`OCHIN_TEXTURE_ROOM_PERCENT`). Textures are placed while the world loads, before
+        // the render targets, the card's copies of title buffers and frame generation have
+        // taken their part (2.3 GB more on an RTX 5070 at 1440p), and a texture placed stays:
+        // with frame generation on from the start the launcher sets it lower, so that the
+        // card is not past its budget once they have (frame generation then answered "out
+        // of VRAM" and showed no frame).
+        let percent = mb("OCHIN_TEX_PARK_PERCENT").or_else(|| mb("OCHIN_TEXTURE_ROOM_PERCENT")).unwrap_or(90);
+        PARK_LESS.store(mb("OCHIN_TEX_PARK_LESS_MB").unwrap_or(0) << 20, Ordering::Relaxed);
+        (mb("OCHIN_VRAM_BUDGET_MB"), mb("OCHIN_TEX_PARK_CARD_MB"), percent)
+    });
+    // `OCHIN_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
+    // the world loads, taken off as megabytes. It is the same on every card (render targets,
+    // copies of title buffers and frame generation came to 2.3 GB at 1440p), so a share of
+    // the budget left a 12 GB card too little and a 16 GB card more than it needed.
+    park_target_less_kept(park_target_with(CARD_BUDGET.load(Ordering::Relaxed), limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
+}
+
+/// `OCHIN_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
+static PARK_LESS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a card block may be made for a texture now ([`park_on`]): set by
+/// each texture pass ([`park_card_room`]).
+static CARD_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The card's bytes texture blocks may still take before the next texture
+/// pass weighs the card again ([`park_card_room`]): each block made takes
+/// [`BLOCK`] of it ([`card_block_allowed`]). The pass's word alone let one
+/// pass make blocks past the target, DXGI's figure lagging the blocks made.
+static CARD_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The card is over the park's target ([`park_card_target`]): no texture is
+/// placed in a card hole either, so its texture blocks empty and go
+/// ([`room`] keeps none spare then) while new copies are parked, whole.
+/// `OCHIN_TEX_PARK_HOLES=1`: holes used all the same, as before.
+static CARD_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bytes texture blocks may take now for a pass that found `room` with
+/// the card at `memory`: what a block more leaves under `target`
+/// ([`card_may_grow`]); none without room.
+pub(crate) fn card_headroom(room: bool, memory: Option<[u64; 4]>, target: u64) -> u64 {
+    match memory {
+        _ if !room => 0,
+        None => u64::MAX,
+        Some([_, used, ..]) => target.saturating_sub(used),
+    }
+}
+
+/// Takes a block's bytes from `headroom` if it has them ([`CARD_HEADROOM`]).
+fn take_headroom(headroom: &AtomicU64) -> bool {
+    headroom
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+            u64::MAX => Some(u64::MAX),
+            left if left >= BLOCK => Some(left - BLOCK),
+            _ => None,
+        })
+        .is_ok()
+}
+
+/// Whether the card's use is over `target` ([`CARD_OVER`]).
+pub(crate) fn card_over(memory: Option<[u64; 4]>, target: u64) -> bool {
+    memory.is_some_and(|[_, used, ..]| used > target)
+}
+
+fn park_holes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On unless `OCHIN_TEX_PARK_HOLES=0`. With holes shut over the target the
+    // card never came back under it (what is not texture keeps it there), so
+    // every new copy was parked for the rest of the run: 73,277 textures and
+    // 7.1 GB in PC memory with 2.1 GB free in the card's own blocks, 12.9 fps
+    // and 41.5 GB committed (run q-base, 2026-12-01); with holes used: 2,382
+    // parked (692 MB), 14.0 fps, 33.3 GB, and still no slot refused or held
+    // (run q-holes).
+    *ON.get_or_init(|| std::env::var("OCHIN_TEX_PARK_HOLES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a texture pass that found `room` (`crate::resource::room`) with
+/// the card at `memory` lets texture blocks be made on the card: room, and
+/// a block more keeps the card's use at or under `target`.
+pub(crate) fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64) -> bool {
+    room && memory.is_none_or(|[_, used, ..]| used.saturating_add(BLOCK) <= target)
+}
+
+/// The park's target with the room kept for buffer copies taken off, and never under 1 GiB.
+pub(crate) fn park_target_less_kept(target: u64, kept: u64) -> u64 {
+    target.saturating_sub(kept).max(1024 << 20)
+}
+
+/// The texture pass's word on card blocks ([`card_may_grow`]) and parked
+/// blocks ([`refresh_park_shared_room`]).
+pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
+    if let Some([budget, _, shared_budget, shared_used]) = memory {
+        CARD_BUDGET.store(budget, Ordering::Relaxed);
+        PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
+        PC_SHARED[1].store(shared_used, Ordering::Relaxed);
+    }
+    // Less the room kept for card copies of title buffers not made yet, as the queue's own
+    // rule counts it (`resource::queue_use`): the park counted none, so textures filled the
+    // card to the line and every copy made after that was turned down. With the line at 80 %
+    // (frame generation on) 798 MB of copies had their second side in the PC's memory, the
+    // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
+    // f-base and f-room80, 2026-12-01).
+    let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
+    CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
+    CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
+    refresh_park_shared_room(memory);
+}
+
+/// Minimum and maximum default reserve kept free under Windows' DXGI shared
+/// GPU memory budget (`non_local`) before [`parked_heap`] stops growing:
+/// 25% of the shared budget clamped to `[1.5 GiB, 3 GiB]` (at most half of
+/// very small budgets). Stops `OCHIN_TEX_PARK=1` from pushing shared GPU
+/// memory past 100% and exhausting physical RAM into driver/title OOM while
+/// local VRAM sits under `OCHIN_TEXTURE_ROOM_PERCENT`.
+const PARK_SHARED_KEEP_MIN: u64 = 1536 << 20;
+const PARK_SHARED_KEEP_MAX: u64 = 3072 << 20;
+/// Default physical RAM floor (`ullAvailPhys`) below which no new parked
+/// blocks are allocated (matches `memguard`'s 1024 MiB physical floor).
+const PARK_PHYS_FLOOR_DEFAULT_MB: u64 = 1024;
+/// Default instant OS commit floor (`ullAvailPageFile`, without speculative
+/// pagefile growth) below which no new parked blocks are allocated.
+const PARK_COMMIT_FLOOR_DEFAULT_MB: u64 = 2048;
+
+/// Whether a new parked block may be allocated in PC shared GPU memory now.
+static PARK_SHARED_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Bytes new parked blocks may still take before the next pass/sweep weighs
+/// shared GPU memory and host RAM again ([`refresh_park_shared_room`]).
+static PARK_SHARED_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Default shared-GPU-memory reserve kept free for the driver, command
+/// allocators, staging buffers, and Streamline.
+pub(crate) fn default_park_shared_keep_free(shared_budget: u64) -> u64 {
+    (shared_budget / 4)
+        .clamp(PARK_SHARED_KEEP_MIN, PARK_SHARED_KEEP_MAX)
+        .min(shared_budget / 2)
+}
+
+/// Empty parked blocks kept per parked pool (`0` under host or shared-GPU
+/// pressure, else [`PARK_SPARE`]).
+fn park_spares(pressure: bool, host_low: bool, critical: bool, shared_room: bool) -> usize {
+    if critical || pressure || host_low || !shared_room { 0 } else { PARK_SPARE }
+}
+
+/// Bytes new parked blocks may take given DXGI `memory`, current parked-block
+/// bytes, optional caps, and host RAM / instant-commit status.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn park_shared_headroom(
+    memory: Option<[u64; 4]>,
+    parked_blocks_bytes: u64,
+    max_park_bytes: Option<u64>,
+    keep_free_override: Option<u64>,
+    phys_free: Option<u64>,
+    phys_floor: u64,
+    instant_commit: Option<u64>,
+    commit_floor: u64,
+    critical_commit: bool,
+) -> u64 {
+    if critical_commit {
+        return 0;
+    }
+    if phys_floor > 0 && phys_free.is_some_and(|free| free < phys_floor) {
+        return 0;
+    }
+    if commit_floor > 0 && instant_commit.is_some_and(|free| free < commit_floor) {
+        return 0;
+    }
+    let mut headroom = u64::MAX;
+    if let Some([_, _, shared_budget, shared_used]) = memory
+        && shared_budget > 0
+    {
+        let keep_free = keep_free_override.unwrap_or_else(|| default_park_shared_keep_free(shared_budget));
+        let cap = shared_budget.saturating_sub(keep_free);
+        headroom = headroom.min(cap.saturating_sub(shared_used));
+    }
+    if let Some(cap) = max_park_bytes {
+        headroom = headroom.min(cap.saturating_sub(parked_blocks_bytes));
+    }
+    headroom
+}
+
+fn park_limits() -> (Option<u64>, Option<u64>, u64, u64) {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64, u64)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|v| v << 20);
+        let max_park = mb("OCHIN_TEX_PARK_MAX_MB");
+        let keep_free = mb("OCHIN_TEX_PARK_SHARED_KEEP_FREE_MB");
+        let phys_floor = mb("OCHIN_TEX_PARK_PHYS_FLOOR_MB").unwrap_or(PARK_PHYS_FLOOR_DEFAULT_MB << 20);
+        let commit_floor = mb("OCHIN_TEX_PARK_COMMIT_FLOOR_MB").unwrap_or(PARK_COMMIT_FLOOR_DEFAULT_MB << 20);
+        (max_park, keep_free, phys_floor, commit_floor)
+    })
+}
+
+fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
+    let (max_park, keep_free, phys_floor, commit_floor) = park_limits();
+    let parked_bytes = if max_park.is_some() {
+        (lock(&PARKED).blocks.iter().flatten().count() + lock(&PARKED_SMALL).blocks.iter().flatten().count()) as u64 * BLOCK
+    } else {
+        0
+    };
+    let status = crate::residency::memory_status();
+    let phys_free = status.map(|s| s.ullAvailPhys);
+    let instant_commit = status.map(|s| s.ullAvailPageFile);
+    let critical = crate::residency::critical_commit();
+    let headroom = park_shared_headroom(
+        memory,
+        parked_bytes,
+        max_park,
+        keep_free,
+        phys_free,
+        phys_floor,
+        instant_commit,
+        commit_floor,
+        critical,
+    );
+    PARK_SHARED_HEADROOM.store(headroom, Ordering::Relaxed);
+    PARK_SHARED_ROOM.store(headroom >= BLOCK, Ordering::Relaxed);
+}
+
+/// Whether the parked pools still have shared-GPU-memory and host-RAM room
+/// for new blocks.
+pub(crate) fn park_shared_room() -> bool {
+    PARK_SHARED_ROOM.load(Ordering::Relaxed) && PARK_SHARED_HEADROOM.load(Ordering::Relaxed) >= BLOCK
+}
+
+fn park_block_allowed() -> bool {
+    PARK_SHARED_ROOM.load(Ordering::Relaxed) && take_headroom(&PARK_SHARED_HEADROOM)
+}
+
+/// Free bytes inside existing parked texture blocks.
+pub(crate) fn parked_room() -> u64 {
+    lock(&PARKED).free_bytes + lock(&PARKED_SMALL).free_bytes
+}
+
+/// Widest free range a parked texture of `bytes` can take without a new block.
+fn parked_widest_free(bytes: u64) -> u64 {
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let small = (small_apart() && small_placement()).then(|| widest(&lock(&PARKED_SMALL)));
+    widest_for(bytes, widest(&lock(&PARKED)), small)
+}
+
+/// Whether a texture of `bytes` can be placed with `OCHIN_TEX_PARK=1`
+/// without breaching the shared-GPU-memory or host-RAM ceiling: either card
+/// or parked blocks may still grow, or an existing block already has a hole
+/// wide enough to hold it.
+pub(crate) fn park_has_room(bytes: u64) -> bool {
+    if CARD_ROOM.load(Ordering::Relaxed) && CARD_HEADROOM.load(Ordering::Relaxed) >= BLOCK {
+        return true;
+    }
+    if park_shared_room() {
+        return true;
+    }
+    let need = if small_placement() { bytes.max(4096) } else { bytes.max(64 << 10) };
+    if parked_room() >= need && parked_widest_free(need) >= need {
+        return true;
+    }
+    card_hole_allowed() && texture_room() >= need && texture_widest_free(need) >= need
+}
+
+/// Empty parked blocks kept per parked pool (the PC's memory).
+const PARK_SPARE: usize = 1;
+static PARK_SPARES: AtomicUsize = AtomicUsize::new(PARK_SPARE);
+/// Blocks of parked textures made ahead at most ([`Ripe`]).
+const PARK_AHEAD: usize = 1;
+
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+/// The parked textures placed at multiples of 4 KiB, apart as on the card
+/// ([`small_apart`]).
+static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+
+/// The parked pool for a texture of `alignment`.
+fn parked_pool_for(alignment: u64, apart: bool) -> &'static Mutex<Pool<ID3D12Heap>> {
+    if apart && alignment < 64 << 10 { &PARKED_SMALL } else { &PARKED }
+}
+
+fn is_parked_pool(pool: &'static Mutex<Pool<ID3D12Heap>>) -> bool {
+    std::ptr::eq(pool, &PARKED) || std::ptr::eq(pool, &PARKED_SMALL)
+}
+
+/// Counters of [`park_on`], since the start, by the indices below.
+pub(crate) static PARK: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Textures parked (made in the PC's memory), and their pieces' bytes.
+pub(crate) const PARK_MADE: usize = 0;
+pub(crate) const PARK_MADE_BYTES: usize = 1;
+/// Parked textures gone, and their pieces' bytes.
+pub(crate) const PARK_GONE: usize = 2;
+pub(crate) const PARK_GONE_BYTES: usize = 3;
+/// Card blocks not made for want of room.
+pub(crate) const PARK_CARD_REFUSED: usize = 4;
+/// Parked blocks made.
+pub(crate) const PARK_BLOCKS_MADE: usize = 5;
+/// Textures placed on the card in a hole while card blocks could not grow.
+pub(crate) const PARK_HOLE_USED: usize = 6;
+/// Textures parked though a card hole had room, the card being over the
+/// target ([`CARD_OVER`]).
+pub(crate) const PARK_HOLE_SHUT: usize = 7;
+/// Parked blocks not made because shared GPU memory or host RAM was at its ceiling.
+pub(crate) const PARK_SHARED_REFUSED: usize = 8;
+
+/// Parked textures now: how many and their pieces' bytes.
+pub(crate) fn parked_now() -> [u64; 2] {
+    let n = |i: usize| PARK[i].load(Ordering::Relaxed);
+    [n(PARK_MADE).saturating_sub(n(PARK_GONE)), n(PARK_MADE_BYTES).saturating_sub(n(PARK_GONE_BYTES))]
+}
+
+/// The parked pools' blocks and the bytes free in them; the card's texture
+/// blocks and the bytes free in them. For the park's line.
+pub(crate) fn park_blocks() -> [u64; 4] {
+    let figures = |pools: [&'static Mutex<Pool<ID3D12Heap>>; 2]| {
+        let mut out = [0u64; 2];
+        for pool in pools {
+            let p = lock(pool);
+            out[0] += p.blocks.iter().flatten().count() as u64;
+            out[1] += p.free_bytes;
+        }
+        out
+    };
+    let [pb, pf] = figures([&PARKED, &PARKED_SMALL]);
+    let [cb, cf] = figures([&TEXTURES, &SMALL]);
+    [pb, pf, cb, cf]
+}
+
+/// A block of the card's memory for textures (`None`: refused, said).
+fn card_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap {
+        // (Whole and spare until textures are placed in it.)
+        crate::cardledger::heap(h, crate::cardledger::Kind::TextureBlockSpare);
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident_soon(device, h, true)
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
+/// The heap properties of parked blocks: the PC's memory, which the CPU
+/// does not map (a texture of the card's own layout may lie there).
+fn parked_properties() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        CreationNodeMask: 0,
+        VisibleNodeMask: 0,
+    }
+}
+
+/// The PC's memory shared with the card as the system counts it: its budget and what is in
+/// use, from the texture pass's last look ([`park_card_room`]).
+static PC_SHARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Parked blocks not made because the PC's memory was nearly used up ([`pc_shared_has_room`]).
+static PARK_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the PC's memory has room for another block of parked textures: under 85 % of the
+/// budget the system gives the memory shared with the card (`used + BLOCK`), and the PC not
+/// about to run out of memory (`critical`). The park had no ceiling: it filled that memory
+/// to its end (15.4 of 15.4 GB on PCs with 32 GB, 7.7 GB on one with 16 GB), and then a
+/// command list failed to close with 0x8007000E or the driver stopped (codeberg #19, #32,
+/// #35). A texture refused here waits for room like one the card has none for.
+pub(crate) fn pc_shared_has_room(shared_budget: u64, shared_used: u64, critical: bool) -> bool {
+    !critical && (shared_budget == 0 || shared_used.saturating_add(BLOCK) <= shared_budget / 100 * 85)
+}
+
+/// A block of the PC's memory for parked textures ([`park_on`]).
+fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let (budget, used) = (PC_SHARED[0].load(Ordering::Relaxed), PC_SHARED[1].load(Ordering::Relaxed));
+    if !pc_shared_has_room(budget, used, crate::residency::critical_commit()) {
+        let n = PARK_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n.is_power_of_two() {
+            tracing::warn!(
+                refused_so_far = n,
+                shared_used_mb = used >> 20,
+                shared_budget_mb = budget >> 20,
+                "no more parked textures for now: the PC's memory shared with the card is nearly used up; new textures wait (lower TEXTURE QUALITY in F1 for more room)"
+            );
+        }
+        return None;
+    }
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: parked_properties(),
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of the PC's memory for parked textures");
+    }
+    if let Some(h) = &heap {
+        // (The ledger counts it as the PC's memory by its properties.)
+        crate::cardledger::heap(h, crate::cardledger::Kind::TextureBlockSpare);
+        PARK[PARK_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident_soon(device, h, true)
+    {
+        tracing::warn!(error = %e, "a block of parked textures is not resident");
+        return None;
+    }
+    heap
+}
+
+/// [`Ripe::now`] for the parked pools: fewer blocks made ahead.
+fn park_ripe() -> Ripe {
+    let r = Ripe::now();
+    Ripe { ahead: r.ahead.min(PARK_AHEAD), ..r }
+}
+
+thread_local! {
+    /// The texture this thread makes now goes to the parked pools whatever
+    /// the card's room ([`parked_next`]).
+    static PARK_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the textures it makes in blocks parked ([`park_on`]).
+pub(crate) fn parked_next<T>(f: impl FnOnce() -> T) -> T {
+    let was = PARK_NEXT.with(|p| p.replace(true));
+    let out = f();
+    PARK_NEXT.with(|p| p.set(was));
+    out
+}
+
+/// Whether `texture` lies in a parked block (`Some(true)`), a card block
+/// (`Some(false)`), or in no block of the pools (`None`).
+pub(crate) fn is_parked(texture: &ID3D12Resource) -> Option<bool> {
+    let (pool, _) = block_of(texture)?;
+    let at = |p: &'static Mutex<Pool<ID3D12Heap>>| std::ptr::from_ref(p) as usize;
+    Some(pool == at(&PARKED) || pool == at(&PARKED_SMALL))
+}
+
+/// The card's texture blocks (both pools, as [`block_of`] names them) and the
+/// thousandths of each that pieces hold.
+pub(crate) fn card_block_fullness() -> std::collections::HashMap<(usize, usize), u64> {
+    let mut out = std::collections::HashMap::new();
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let p = lock(pool);
+        for (i, block) in p.blocks.iter().enumerate() {
+            if let Some(block) = block {
+                out.insert((at, i), block.held.saturating_mul(1000) / block.size.max(1));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a texture made now goes straight to the parked pools.
+fn park_forced() -> bool {
+    park_on() && PARK_NEXT.with(std::cell::Cell::get)
+}
+
+/// Whether a block of the card may be made for a texture now: always without
+/// [`park_on`]; with it, while the last texture pass said so.
+fn card_block_allowed() -> bool {
+    !park_on() || CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM)
+}
+
+/// Whether a texture may go in a card hole now: always without
+/// [`park_on`]; with it, while the card is not over the target ([`CARD_OVER`]).
+fn card_hole_allowed() -> bool {
+    !park_on() || park_holes() || !CARD_OVER.load(Ordering::Relaxed)
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
@@ -645,6 +1561,7 @@ enum BlockGrowth<B> {
 ///
 /// Two threads that both find no room may each make a block; the second
 /// is a block made ahead, or a spare that [`Pool::reclaim`] lets go.
+#[cfg(test)]
 fn take_from<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     len: u64,
@@ -727,12 +1644,77 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
-/// wider is placed without a new block. Unlike [`texture_room`], pieces that
-/// rest are not in it, nor is free space split into ranges too small to use.
-pub(crate) fn texture_widest_free() -> u64 {
+/// The widest free range a texture of `bytes` can take without a new block:
+/// in the pool it goes to ([`pool_for`], told by its size: [`widest_for`]).
+/// Unlike [`texture_room`], pieces that rest are not in it, nor is free space
+/// split into ranges too small to use. Taking the wider of the two pools for
+/// every texture let small faces through on the large pool's room while their
+/// own pool grew a block for each burst: 2026-11-30, 1.25 million faces over
+/// the line in 20 minutes with none refused at the whole card, and the card at
+/// 13.7 GB of a 10.6 GB budget.
+pub(crate) fn texture_widest_free(bytes: u64) -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
+    widest_for(bytes, widest(&lock(&TEXTURES)), small)
+}
+
+/// The bytes a texture of `bytes` that would get no new block can take: its
+/// pool's widest range after the start is aligned (`large`, `small`: each
+/// pool's widest range; `small` is `None` when small textures share the large
+/// pool). The host places a texture at 4 KiB, in the small pool, only when
+/// its most detailed level is 64 KiB or less: a texture of 64 KiB or less in
+/// all goes there, one over 256 KiB cannot (its first level is over 64 KiB
+/// whatever its levels and layers), and between the two, where the size alone
+/// does not tell, it must fit in either. Before, a large texture was refused
+/// on the small pool's room (#4199 review).
+fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
+    const LARGE_ALIGN: u64 = 64 << 10;
+    const SMALL_ALIGN: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let large = large.saturating_sub(LARGE_ALIGN - 1);
+    let Some(small) = small.map(|s| s.saturating_sub(SMALL_ALIGN - 1)) else {
+        return large;
+    };
+    match bytes {
+        0..=0x1_0000 => small,
+        0x1_0001..=0x4_0000 => large.min(small),
+        _ => large,
+    }
+}
+
+
+/// The texture blocks (both pools) that hold nothing: how many, and their
+/// bytes. For the card ledger's report.
+pub(crate) fn empty_texture_blocks() -> [u64; 2] {
+    let mut empty = [0; 2];
+    for pool in [&TEXTURES, &SMALL] {
+        for block in lock(pool).blocks.iter().flatten().filter(|b| b.held == 0) {
+            empty[0] += 1;
+            empty[1] += block.size;
+        }
+    }
+    empty
+}
+
+/// For the card ledger (`crate::cardledger`): the blocks shared buffers are
+/// cut from ([`SHARED`]), non-blocking (`None` while another thread holds the pool).
+pub(crate) fn shared_census() -> Option<BlockCensus> {
+    Some(BlockCensus::of(&SHARED.try_lock().ok()?.census()))
+}
+
+/// The same for the blocks textures are cut from ([`TEXTURES`] and [`SMALL`]),
+/// non-blocking (`None` while another thread holds either pool).
+pub(crate) fn texture_census() -> Option<BlockCensus> {
+    let a = BlockCensus::of(&TEXTURES.try_lock().ok()?.census());
+    let b = BlockCensus::of(&SMALL.try_lock().ok()?.census());
+    Some(a.and(b))
+}
+
+/// The same for parked texture blocks in the PC's memory ([`PARKED`] and
+/// [`PARKED_SMALL`]), non-blocking.
+pub(crate) fn parked_texture_census() -> Option<BlockCensus> {
+    let a = BlockCensus::of(&PARKED.try_lock().ok()?.census());
+    let b = BlockCensus::of(&PARKED_SMALL.try_lock().ok()?.census());
+    Some(a.and(b))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -871,8 +1853,10 @@ impl StagingGrowth {
         mut make: impl FnMut(u64) -> windows::core::Result<T>,
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
+        // ([`trim_on`]: blocks of 16 MiB, or what the piece needs up to [`BLOCK`].)
+        let full = if trim_on() { host_block().max(minimum.next_power_of_two()).min(BLOCK) } else { BLOCK };
         let mut size = if now >= self.retry_full_at {
-            BLOCK
+            full
         } else if self.preferred >= minimum {
             self.preferred
         } else {
@@ -925,6 +1909,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
                     *lock(&STAGING_GROWTH) = growth;
                 }
                 crate::host::name(&buffer, || "staging of textures (a block)".into());
+                crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexStaging);
                 Some((Upload(buffer, data), size))
             }
             Err((size, error)) => {
@@ -994,7 +1979,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                crate::cardledger::unplace(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, gone.piece.len);
                 counted(gone.piece, gone.small, false);
+            } else if is_parked_pool(gone.to) {
+                PARK[PARK_GONE].fetch_add(1, Ordering::Relaxed);
+                PARK[PARK_GONE_BYTES].fetch_add(gone.piece.len, Ordering::Relaxed);
             }
             lock(gone.to).give(gone.piece, now());
         }
@@ -1022,8 +2011,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// in use against 5,839 MB with it off, the settled frame 12.5-13 fps
 /// (77-80 ms, the card about 93 % busy) against about 10 fps and 100 ms.
 /// No device loss. The texture queue was still just over its line (5,044
-/// against 4,579). Logs victory-nvidia-play-20261128-202800 and
-/// victory-nvidia-play-20261128-194556.
+/// against 4,579). Logs ochin-nvidia-play-20261128-202800 and
+/// ochin-nvidia-play-20261128-194556.
 fn small_placement() -> bool {
     // `OCHIN_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("OCHIN_POOL_SMALL") {
@@ -1198,6 +2187,182 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None).is_ok() }
 }
 
+/// The block `texture` was cut from, as (its pool's address, the block's
+/// index); `None` when it was not cut from a block. For
+/// [`sparse_texture_blocks`]: no pool is locked.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<(usize, usize)> {
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    let mut unknown: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the private data under `KEY` is only ever a `Reclaim` of ours
+    // (`give_back_to`); D3D12 hands the interface back with a reference
+    // added, which `release` takes away again. The texture keeps its own
+    // reference throughout, so this never frees the piece.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).ok()?;
+        if unknown.is_null() {
+            return None;
+        }
+        let reclaim = &*unknown.cast::<Reclaim>();
+        let at = (std::ptr::from_ref(reclaim.to) as usize, reclaim.piece.block);
+        release(unknown);
+        Some(at)
+    }
+}
+
+/// The blocks of textures (both pools) that hold something but are less than
+/// `per_mille` thousandths full, as [`block_of`] names them: those that
+/// letting their idle textures go may empty and give back
+/// (`crate::resource`'s compaction under the PC's commit).
+pub(crate) fn sparse_texture_blocks(per_mille: u64) -> std::collections::HashSet<(usize, usize)> {
+    sparse_blocks_in([&TEXTURES, &SMALL], per_mille)
+}
+
+/// The parked blocks (both pools) that hold something but are less than
+/// `per_mille` thousandths full, as [`block_of`] names them, so compaction can
+/// empty and return sparse shared-GPU-memory blocks under host pressure.
+pub(crate) fn sparse_parked_blocks(per_mille: u64) -> std::collections::HashSet<(usize, usize)> {
+    sparse_blocks_in([&PARKED, &PARKED_SMALL], per_mille)
+}
+
+fn sparse_blocks_in(pools: [&'static Mutex<Pool<ID3D12Heap>>; 2], per_mille: u64) -> std::collections::HashSet<(usize, usize)> {
+    let mut sparse = std::collections::HashSet::new();
+    for pool in pools {
+        let at = std::ptr::from_ref(pool) as usize;
+        let pool = lock(pool);
+        for (i, block) in pool.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && block.held > 0
+                && block.held.saturating_mul(1000) < block.size.saturating_mul(per_mille)
+            {
+                sparse.insert((at, i));
+            }
+        }
+    }
+    sparse
+}
+
+/// For the defragmentation of texture blocks (`OCHIN_TEX_DEFRAG=1`,
+/// `crate::resource`'s `texres`): free bytes inside the blocks of textures
+/// that hold something (both pools), and the blocks that hold something
+/// and are under `per_mille` thousandths full, emptiest first, at most
+/// `most`, as [`block_of`] names them, with the bytes they hold.
+pub(crate) fn texture_blocks_sparse(per_mille: u64, most: usize) -> (u64, Vec<((usize, usize), u64)>) {
+    let mut slack = 0;
+    let mut sparse = Vec::new();
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let pool = lock(pool);
+        slack += pool.slack();
+        for (i, block) in pool.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && block.held > 0
+                && block.held.saturating_mul(1000) < block.size.saturating_mul(per_mille)
+            {
+                sparse.push(((at, i), block.held));
+            }
+        }
+    }
+    sparse.sort_by_key(|&(at, held)| (held, at));
+    sparse.truncate(most);
+    (slack, sparse)
+}
+
+/// Where a texture moved out of block `from` goes ([`texture_moved`]): of
+/// `blocks` (index, bytes held, ripe), the one that holds more than `held`
+/// (never `from`, never an empty one) whose free range fits `len` at
+/// `align` closest, the fuller first among equals; its index and that
+/// range's start.
+fn moved_place<'a>(
+    blocks: impl Iterator<Item = (usize, u64, bool, &'a Ranges)>,
+    from: usize,
+    held: u64,
+    len: u64,
+    align: u64,
+) -> Option<(usize, u64)> {
+    let mut best: Option<(u64, std::cmp::Reverse<u64>, usize, u64)> = None;
+    for (i, block_held, ripe, free) in blocks {
+        if i == from || !ripe || block_held == 0 || block_held <= held {
+            continue;
+        }
+        let Some((start, left)) = free.tightest(len, align) else { continue };
+        let key = (left, std::cmp::Reverse(block_held), i, start);
+        if best.is_none_or(|b| key < b) {
+            best = Some(key);
+        }
+    }
+    best.map(|(.., i, start)| (i, start))
+}
+
+/// A texture of `desc` for one that lies in block `from` ([`block_of`]):
+/// placed in another block of the same pool that holds more than `from`
+/// does, in the free range that fits it closest; never in a new or an empty
+/// block. `None`: no such room, another pool, or the host refused.
+///
+/// # Safety
+/// `desc` is a valid description of a texture of the pools ([`texture`]).
+pub(crate) unsafe fn texture_moved(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    from: (usize, usize),
+) -> Option<ID3D12Resource> {
+    if !on() {
+        return None;
+    }
+    // SAFETY: the caller's description.
+    let mut d = unsafe { *desc };
+    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    // SAFETY: plain queries.
+    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+        d.Alignment = 0;
+        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    }
+    if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    let (pool, _) = pool_for(align, small_apart());
+    if std::ptr::from_ref(pool) as usize != from.0 {
+        return None;
+    }
+    let (piece, heap) = {
+        let mut p = lock(pool);
+        p.rested(now());
+        let held = p.blocks.get(from.1)?.as_ref()?.held;
+        let ripe = Ripe::now();
+        let (i, start) = moved_place(
+            p.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b.held, ripe.is(b), &b.free))),
+            from.1,
+            held,
+            len,
+            align,
+        )?;
+        let at = p.blocks[i].as_mut()?.free.take_in(start, len, align)?;
+        p.free_bytes -= len;
+        let (piece, heap, _) = p.taken(i, at, len, ripe)?;
+        (piece, heap)
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of
+    // it is taken.
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            HELD.fetch_add(piece.len, Ordering::Relaxed);
+            crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
+            counted(piece, 0, true);
+            give_back_to(&made, piece, 0, pool);
+            made_now(&made);
+            Some(made)
+        }
+        _ => {
+            lock(pool).give(piece, now());
+            None
+        }
+    }
+}
+
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
@@ -1214,8 +2379,30 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static
     }
 }
 
-/// A texture of `desc` (no target, depth or unordered access) in a block;
-/// `None`: not pooled, or the host refused.
+/// Outcome of placing a texture in the texture or parked pool ([`texture`]).
+pub(crate) enum Pooled {
+    /// Placed inside a pool block (card or parked).
+    Made(ID3D12Resource),
+    /// Intentionally deferred under `OCHIN_TEX_PARK` because both card and
+    /// parked pools are at their memory ceilings (do not fall back to a
+    /// committed card allocation).
+    Deferred,
+    /// Not poolable (pool disabled, unsupported size, or non-parked refusal);
+    /// caller may fall back to a committed allocation.
+    Unpooled,
+}
+
+#[cfg(test)]
+impl Pooled {
+    fn into_option(self) -> Option<ID3D12Resource> {
+        match self {
+            Pooled::Made(t) => Some(t),
+            Pooled::Deferred | Pooled::Unpooled => None,
+        }
+    }
+}
+
+/// A texture of `desc` (no target, depth or unordered access) in a block.
 ///
 /// # Safety
 /// `desc` is a valid description.
@@ -1223,9 +2410,9 @@ pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Pooled {
     if !on() {
-        return None;
+        return Pooled::Unpooled;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
@@ -1240,7 +2427,7 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
-        return None;
+        return Pooled::Unpooled;
     }
     // For the census ([`stats_on`]): what its piece would be at multiples of
     // 4 KiB, if it does not lie at those and the host would have it there.
@@ -1254,37 +2441,65 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (card, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    // With `OCHIN_TEX_PARK=1` ([`park_on`]): a card block is made only
+    // while the card has room; what fits no hole then is parked, whole.
+    let on_card = if park_forced() {
+        None
+    } else if !card_hole_allowed() {
+        PARK[PARK_HOLE_SHUT].fetch_add(1, Ordering::Relaxed);
+        None
+    } else {
+        take_from_with_growth(card, len, align, Ripe::now, || {
+            if !card_block_allowed() {
+                PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
+                return BlockGrowth::Deferred;
+            }
+            BlockGrowth::Attempted(card_block(device).map(|heap| (heap, BLOCK)))
+        })
+    };
+    let parked = on_card.is_none() && park_on();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+    let (pool, (piece, heap, again)) = match on_card {
+        Some(taken) => {
+            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) {
+                PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
+            }
+            (card, taken)
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident_soon(device, h, true)
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+        None if parked => {
+            let pool = parked_pool_for(align, small_apart());
+            let ripe = park_ripe();
+            let poolable = len > 0 && len <= if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 };
+            let taken = take_from_with_growth(pool, len, align, park_ripe, || {
+                if !park_block_allowed() {
+                    PARK[PARK_SHARED_REFUSED].fetch_add(1, Ordering::Relaxed);
+                    return BlockGrowth::Deferred;
+                }
+                BlockGrowth::Attempted(parked_heap(device).map(|heap| (heap, BLOCK)))
+            });
+            match taken {
+                Some(taken) => (pool, taken),
+                None => return if poolable { Pooled::Deferred } else { Pooled::Unpooled },
+            }
         }
-        heap
-    })?;
+        None => return Pooled::Unpooled,
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            counted(piece, small, true);
+            if parked {
+                PARK[PARK_MADE].fetch_add(1, Ordering::Relaxed);
+                PARK[PARK_MADE_BYTES].fetch_add(piece.len, Ordering::Relaxed);
+            } else {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+                crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
+                counted(piece, small, true);
+            }
             give_back_to(&made, piece, small, pool);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -1306,11 +2521,11 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Pooled::Made(made)
         }
         _ => {
             lock(pool).give(piece, now());
-            None
+            if parked { Pooled::Deferred } else { Pooled::Unpooled }
         }
     }
 }
@@ -1389,7 +2604,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
     };
-    let (piece, heap, again) = take_from(pool, len, ALIGN, || Ripe::ALL, || {
+    let block = host_block();
+    let (piece, heap, again) = take_from_with_growth(pool, len, ALIGN, || Ripe::ALL, || BlockGrowth::Attempted((|| {
         let properties = match kind {
             CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
@@ -1400,19 +2616,20 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block,
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, ?kind, "no block of buffers");
             return None;
         }
         let heap = heap?;
+        crate::cardledger::heap(&heap, crate::cardledger::Kind::Shared);
         let waited = crate::host::buffer_resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),
             CpuBuffer::Shared => crate::host::buffer_mapped(device),
@@ -1421,8 +2638,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
-        Some(heap)
-    })?;
+        Some((heap, block))
+    })()))?;
     let (flags, state) = match kind {
         CpuBuffer::Upload => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
         CpuBuffer::Shared => (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
@@ -1466,9 +2683,186 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     Some((made, data.cast()))
 }
 
+/// Frames between two lines of [`park_report`].
+const PARK_EVERY: u64 = 600;
+
+/// Counters read at the start of a period and what each grew by since: the
+/// period's figures of a line made from counters kept since the start.
+struct Period<const N: usize> {
+    from: u64,
+    last: [u64; N],
+}
+
+impl<const N: usize> Period<N> {
+    const fn new() -> Self {
+        Period { from: 0, last: [0; N] }
+    }
+
+    /// At `frame`, with the counters at `now`: `None` before [`PARK_EVERY`]
+    /// frames of the period passed; else its first frame and what each
+    /// counter grew by, and a new period begins.
+    fn close(&mut self, frame: u64, now: [u64; N]) -> Option<(u64, [u64; N])> {
+        if frame < self.from.saturating_add(PARK_EVERY) {
+            return None;
+        }
+        let grew = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]));
+        let from = std::mem::replace(&mut self.from, frame);
+        self.last = now;
+        Some((from, grew))
+    }
+}
+
+/// The line of `OCHIN_TEX_PARK=1` every [`PARK_EVERY`] frames (texture
+/// passes call it).
+pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
+    static PERIOD: Mutex<Period<22>> = Mutex::new(Period::new());
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let now = [
+        load(&PARK[PARK_MADE]),
+        load(&PARK[PARK_MADE_BYTES]),
+        load(&PARK[PARK_CARD_REFUSED]),
+        load(&PARK[PARK_HOLE_USED]),
+        load(&crate::resource::PARK_ADMITS[0]),
+        load(&crate::resource::PARK_ADMITS[1]),
+        load(&crate::draw::PARK_PASS_FULL),
+        load(&crate::resource::SMALL_COUNTS[0]),
+        load(&PARK[PARK_BLOCKS_MADE]),
+        load(&crate::resource::PARK_MOVES[0]),
+        load(&crate::resource::PARK_MOVES[1]),
+        load(&crate::resource::PARK_MOVES[2]),
+        load(&crate::resource::PARK_MOVES[3]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_MOVED_EARLY]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_OTHER_EARLY]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_FLIPPED]),
+        load(&crate::resource::SMALL_WHY[8]),
+        load(&crate::draw::SLOTS_HELD),
+        load(&PARK[PARK_HOLE_SHUT]),
+        load(&crate::draw::PARK_THROUGH),
+        load(&PARK[PARK_SHARED_REFUSED]),
+    ];
+    let Some((from, grew)) = lock(&PERIOD).close(frame, now) else { return };
+    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped, card_refused, held, hole_shut, through, shared_refused] =
+        grew;
+    let [parked, parked_bytes] = parked_now();
+    let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
+    let mb = |b: u64| b >> 20;
+    let (budget, used) = memory.map_or((0, 0), |[b, u, ..]| (b, u));
+    tracing::info!(
+        "texture park (OCHIN_TEX_PARK=1), frames {from} to {frame}: card {} MB used of a budget of {} MB (target {} MB); \
+         texture blocks on the card {} ({} MB, {} MB free in them); parked now {} textures, {} MB in {} blocks of the PC's \
+         memory ({} MB, {} MB free in them); this period: whole copies let be made with no card room {} (not parkable, went \
+         the old way {}; made with no texture the park weighs, never held {}), parked {} ({} MB), placed in a card hole with card blocks shut {}, parked with the card over the target (card holes shut) {}, card blocks refused {}, parked \
+         blocks made {} (refused for PC memory {}), slots left for the next pass by its byte cap {}; moves (OCHIN_TEX_PARK=2): card copies parked {} ({} MB), parked copies brought \
+         back to the card {} ({} MB); slot makes refused for card room {} (the aim: 0), slots held {} (the aim: 0); check: slots made at once from a copy not filled yet, of moved copies {} (the aim: 0), \
+         of others {}, slots of moved copies left on the old copy until the upload ran {}, made again then {}; made small {} (the aim: 0), waiting to grow now {} \
+         (the aim: 0)",
+        mb(used),
+        mb(budget),
+        mb(park_card_target()),
+        card_blocks,
+        mb(card_blocks * BLOCK),
+        mb(card_free),
+        parked,
+        mb(parked_bytes),
+        park_blocks,
+        mb(park_blocks * BLOCK),
+        mb(park_free),
+        admitted,
+        not_parkable,
+        through,
+        made,
+        mb(made_bytes),
+        hole,
+        hole_shut,
+        refused,
+        blocks_made,
+        shared_refused,
+        pass_full,
+        card_refused,
+        held,
+        out_n,
+        mb(out_bytes),
+        back_n,
+        mb(back_bytes),
+        early_moved,
+        early_other,
+        deferred,
+        flipped,
+        small,
+        crate::resource::small_waiting(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_park_stops_before_the_pcs_memory_is_used_up() {
+        const GIB: u64 = 1 << 30;
+        assert!(pc_shared_has_room(0, 0, false), "no figures yet: as before");
+        assert!(pc_shared_has_room(16 * GIB, 10 * GIB, false));
+        assert!(!pc_shared_has_room(16 * GIB, 16 * GIB * 85 / 100, false));
+        assert!(!pc_shared_has_room(16 * GIB, 15 * GIB, false));
+        assert!(!pc_shared_has_room(16 * GIB, GIB, true), "the PC is about to run out of memory");
+    }
+
+    #[test]
+    fn the_park_leaves_the_room_kept_for_buffer_copies() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(park_target_less_kept(10 * GIB, 0), 10 * GIB);
+        assert_eq!(park_target_less_kept(10 * GIB, GIB), 9 * GIB);
+        assert_eq!(park_target_less_kept(GIB + 5, GIB), GIB);
+    }
+
+    /// The park's card target follows the card: nine tenths of its budget
+    /// (it was 9600 MB whatever the card), of the player's limit where that
+    /// is lower, and what `OCHIN_TEX_PARK_CARD_MB` gives before either.
+    #[test]
+    fn the_parks_card_target_follows_the_cards_budget() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(park_target_of(0, None, None), 9600 * MB);
+        assert_eq!(park_target_of(14_600 * MB, None, None), 14_600 * MB / 10 * 9);
+        assert_eq!(park_target_of(5_000 * MB, None, None), 5_000 * MB / 10 * 9);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(0, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), Some(12_000)), 12_000 * MB);
+        assert_eq!(park_target_of(500 * MB, None, None), 1024 * MB);
+        // Frame generation loaded: the play settings' 80 % leaves it its room.
+        assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
+        assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
+        assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
+    }
+
+    #[test]
+    fn slow_block_release_keeps_the_allocator_lock_available() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        struct Release {
+            entered: mpsc::Sender<()>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.finish.lock().unwrap().recv().unwrap();
+            }
+        }
+        let (entered, entered_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel();
+        let pool = Arc::new(Mutex::new(Pool::new(0)));
+        pool.lock().unwrap().add(Arc::new(Release { entered, finish: Mutex::new(finish_rx) }), BLOCK, 0);
+        let working = pool.clone();
+        let thread = std::thread::spawn(move || reclaim_outside_lock(&working, REST, 0));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The simulated driver is still inside Release. Its block has
+        // already left the index, and an allocator can proceed meanwhile.
+        let observed = pool.try_lock().ok().map(|p| (p.blocks(), p.free_bytes));
+        finish.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(observed, Some((0, 0)));
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
@@ -1518,6 +2912,35 @@ mod tests {
         // A committed buffer is not one.
         let (own, _) = host.upload_buffer_own(4096).expect("a buffer");
         assert!(!in_block(&own));
+    }
+
+    /// [`block_of`] names the pool and block a resource was cut from, leaves
+    /// its reference count as it was (asked many times, the piece still
+    /// comes back once the resource goes), and is `None` for a committed one.
+    #[test]
+    fn block_of_names_the_block_and_keeps_the_count() {
+        let Some(host) = crate::host::host() else { return };
+        if !buffers_on() {
+            return;
+        }
+        let a = cpu_buffer(&host.device, CpuBuffer::Upload, 1000).expect("a buffer");
+        let b = cpu_buffer(&host.device, CpuBuffer::Upload, 1000).expect("a buffer");
+        let (pool_a, block_a) = block_of(&a.0).expect("cut from a block");
+        let (pool_b, _) = block_of(&b.0).expect("cut from a block");
+        assert_eq!(pool_a, std::ptr::from_ref(&UPLOADS) as usize);
+        assert_eq!(pool_a, pool_b);
+        for _ in 0..1000 {
+            assert_eq!(block_of(&a.0), Some((pool_a, block_a)));
+        }
+        // The last reference going gives the piece back (to its rest): had
+        // `block_of` kept one, nothing would come back.
+        let resting_before = lock(&UPLOADS).resting.len();
+        drop(a);
+        let resting_after = lock(&UPLOADS).resting.len();
+        assert_eq!(resting_after, resting_before + 1, "the piece did not come back");
+        drop(b);
+        let (own, _) = host.upload_buffer_own(4096).expect("a buffer");
+        assert_eq!(block_of(&own), None);
     }
 
     /// The card reads what the CPU wrote into an upload buffer cut from a
@@ -1634,6 +3057,54 @@ mod tests {
         assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
     }
 
+    /// A texture is judged by its own pool's room: a small face by the small
+    /// pool's (the 2026-11-30 flood), a large texture by the large pool's
+    /// whatever the small pool holds (#4199 review), between the two by both;
+    /// a range is only as wide as what is left after its start is aligned.
+    #[test]
+    fn widest_free_is_its_own_pools() {
+        const MIB: u64 = 1 << 20;
+        const KIB: u64 = 1 << 10;
+        // A 12 KiB face: the small pool full is no room, the large one's aside.
+        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(0)), 0);
+        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        // A 1 MiB texture: the small pool's room does not refuse it.
+        assert_eq!(super::widest_for(MIB, 300 * MIB, Some(0)), 300 * MIB - 64 * KIB + 1);
+        // 128 KiB: the size alone does not tell its pool, so it must fit in both.
+        assert_eq!(super::widest_for(128 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        // Small textures sharing the large pool.
+        assert_eq!(super::widest_for(12 * KIB, MIB, None), MIB - 64 * KIB + 1);
+        assert_eq!(super::widest_for(12 * KIB, 1000, None), 0);
+    }
+
+    #[test]
+    fn a_moved_texture_goes_to_the_tightest_hole_of_a_fuller_block() {
+        use super::{Ranges, moved_place};
+        let mib = 1u64 << 20;
+        // Block 0: the source, 8 MiB held. Block 1: 40 MiB held, a 3 MiB
+        // hole. Block 2: 60 MiB held, a 2 MiB hole. Block 3: empty.
+        let mut b1 = Ranges::new(64 * mib);
+        b1.split(0, 64 * mib, 0, 61 * mib);
+        let mut b2 = Ranges::new(64 * mib);
+        b2.split(0, 64 * mib, 0, 62 * mib);
+        let b0 = Ranges::new(64 * mib);
+        let b3 = Ranges::new(64 * mib);
+        let blocks = || {
+            [(0usize, 8 * mib, true, &b0), (1, 40 * mib, true, &b1), (2, 60 * mib, true, &b2), (3, 0, true, &b3)].into_iter()
+        };
+        // 2 MiB: the hole it fills exactly, in the fullest block.
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 2 * mib, 64 << 10), Some((2, 62 * mib)));
+        // 3 MiB: only block 1 has room (never the empty block 3, never 0).
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 3 * mib, 64 << 10), Some((1, 61 * mib)));
+        // 4 MiB: nowhere but the empty block or the source: none.
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 4 * mib, 64 << 10), None);
+        // From block 1 (40 MiB held): only fuller blocks take it.
+        assert_eq!(moved_place(blocks(), 1, 40 * mib, 1 * mib, 64 << 10), Some((2, 62 * mib)));
+        // An unripe block is passed over.
+        let unripe = [(2usize, 60 * mib, false, &b2)].into_iter();
+        assert_eq!(moved_place(unripe, 0, 8 * mib, 2 * mib, 64 << 10), None);
+    }
+
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
@@ -1689,15 +3160,125 @@ mod tests {
     }
 
     #[test]
+    fn ranges_give_the_tightest_fit_and_take_there() {
+        let mut r = Ranges::new(1 << 20);
+        let a = r.take(1 << 16, 1 << 16).unwrap();
+        let _b = r.take(1 << 17, 1 << 16).unwrap();
+        let c = r.take(1 << 16, 1 << 16).unwrap();
+        r.give(a, 1 << 16);
+        // Free: 64 KiB at 0 and the wide rest after `c`.
+        assert_eq!(r.tightest(1 << 16, 1 << 16), Some((0, 0)));
+        let rest = c + (1 << 16);
+        assert_eq!(r.tightest(1 << 17, 1 << 16), Some((rest, (1 << 20) - rest - (1 << 17))));
+        assert_eq!(r.take_in(0, 1 << 16, 1 << 16), Some(0));
+        assert_eq!(r.take_in(0, 1 << 16, 1 << 16), None);
+        assert_eq!(r.tightest(1 << 20, 1 << 16), None);
+    }
+
+    /// A pool of two blocks: the first full but for a hole of three pieces
+    /// of `BLOCK / 16` (at piece 4) and one of one piece (at piece 9); the
+    /// second a quarter full. A block's worth free in all.
+    fn holed(fit: Fit) -> Pool<u32> {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = fit;
+        let mut n = 0;
+        let mut pieces = Vec::new();
+        while pieces.len() < 20 {
+            pieces.push(
+                pool.take(BLOCK / 16, 65536, 0, || {
+                    n += 1;
+                    Some(n)
+                })
+                .unwrap()
+                .0,
+            );
+        }
+        assert_eq!(pool.blocks(), 2);
+        let first = pieces[0].block;
+        for p in pieces.iter().filter(|p| p.block == first && [4, 5, 6, 9].contains(&(p.start / (BLOCK / 16)))) {
+            pool.give(*p, 0);
+        }
+        pool.rested(REST);
+        pool
+    }
+
+    #[test]
+    fn best_fit_fills_the_closest_hole_and_keeps_wide_ranges() {
+        let mut best = holed(Fit::Best);
+        assert!(best.best_fits());
+        let p = best.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.start, 9 * (BLOCK / 16), "the hole that fits exactly");
+        // As before: the lowest place of the fullest block.
+        let mut fullest = holed(Fit::Fullest);
+        assert!(!fullest.best_fits());
+        let p = fullest.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.start, 4 * (BLOCK / 16));
+        // Textures follow the switch, off in tests.
+        assert!(!holed(Fit::Textures).best_fits());
+        // Under a block of slack, best fit is off.
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = Fit::Best;
+        let _ = pool.take(BLOCK / 2, 65536, 0, || Some(1)).unwrap();
+        let _ = pool.take(BLOCK / 4, 65536, 0, || None).unwrap();
+        assert!(!pool.best_fits());
+    }
+
+    #[test]
+    fn best_fit_passes_over_sparse_blocks_while_a_fuller_one_has_room() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = Fit::Best;
+        let mut n = 0;
+        let mut make = || {
+            n += 1;
+            Some(n)
+        };
+        // A full block but for a hole of two pieces, and a sparse block
+        // (one piece).
+        let mut dense = Vec::new();
+        while dense.len() < 16 {
+            dense.push(pool.take(BLOCK / 16, 65536, 0, &mut make).unwrap().0);
+        }
+        let sparse = pool.take(BLOCK / 16, 65536, 0, &mut make).unwrap().0;
+        assert_ne!(sparse.block, dense[0].block);
+        pool.give(dense[3], 0);
+        pool.give(dense[4], 0);
+        pool.rested(REST);
+        assert!(pool.best_fits());
+        // The sparse block's range would leave more, and it is under a
+        // quarter full: the hole of the dense block, both pieces.
+        for _ in 0..2 {
+            let p = pool.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+            assert_eq!(p.block, dense[0].block);
+        }
+        // Full now: the sparse block.
+        let p = pool.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.block, sparse.block);
+    }
+
+    #[test]
+    fn a_block_falls_in_one_of_six_by_fill() {
+        let size = BLOCK;
+        assert_eq!(fill_bucket(size, size, true), 0);
+        assert_eq!(fill_bucket(size, size - 1, false), 1);
+        assert_eq!(fill_bucket(size, size / 2 + 1, false), 2);
+        assert_eq!(fill_bucket(size, size / 2, false), 3);
+        assert_eq!(fill_bucket(size, size / 4, false), 4);
+        assert_eq!(fill_bucket(size, 1, false), 4);
+        assert_eq!(fill_bucket(size, 0, false), 5);
+    }
+
+    #[test]
     fn the_census_counts_what_is_free_resting_and_how_full_blocks_are() {
         let mut pool: Pool<u32> = Pool::new(2);
         let (kept, ..) = pool.take(BLOCK / 2, 64 << 10, 0, || Some(1)).unwrap();
         let (given, ..) = pool.take(1 << 20, 64 << 10, 0, || Some(1)).unwrap();
         assert_eq!((kept.start, given.start), (0, BLOCK / 2));
         let c = pool.census();
-        assert_eq!((c.blocks, c.empty, c.ranges, c.resting), (1, 0, 1, 0));
+        assert_eq!((c.blocks, c.bytes, c.empty, c.ranges, c.resting), (1, BLOCK, 0, 1, 0));
         assert_eq!(c.free, BLOCK / 2 - (1 << 20));
         assert_eq!(c.full, [0, 0, 1, 0]);
+        // Held: a half and 1 MiB, so a half to three quarters; its free bytes there.
+        assert_eq!((c.fill, c.fill_free[3]), ([0, 0, 0, 1, 0, 0], c.free));
         // A piece given back rests: neither held nor free.
         pool.give(given, 0);
         let c = pool.census();
@@ -1816,6 +3397,53 @@ mod tests {
             pool.reclaim(0, scaled, false);
             assert_eq!(pool.blocks(), expected);
         }
+    }
+
+    #[test]
+    fn trimmed_pools_keep_their_empty_blocks_only_after_growing_lately() {
+        // Within the window: what the rules give; after it, one at most.
+        assert_eq!(kept_after_growth(2, 1000, 5000, 10_000), 2);
+        assert_eq!(kept_after_growth(2, 1000, 11_000, 10_000), 1);
+        assert_eq!(kept_after_growth(0, 1000, 11_000, 10_000), 0);
+        assert_eq!(kept_after_growth(1, 1000, 1_000_000, 10_000), 1);
+        // A pool notes when it grew; reclaim with the trimmed limit lets the
+        // second empty block go and keeps one.
+        let mut pool: Pool<u32> = Pool::with_budget(2, &STAGING_SPARES);
+        let mut n = 0;
+        let mut pieces = Vec::new();
+        for _ in 0..3 {
+            let make = || {
+                n += 1;
+                Some(n)
+            };
+            pieces.push(pool.take(24 << 20, 512, 0, make).unwrap().0);
+        }
+        assert_eq!(pool.blocks(), 2);
+        for piece in pieces {
+            pool.give(piece, 0);
+        }
+        let grew = pool.grew;
+        assert_eq!(pool.reclaim(REST + 1, kept_after_growth(2, grew, grew + 1, 10_000), true).len(), 0, "kept while it grew lately");
+        let gone = pool.reclaim(REST + 1, kept_after_growth(2, grew, grew + 10_000, 10_000), true);
+        assert_eq!(gone.len(), 1, "one empty block kept after the window");
+        assert_eq!(pool.blocks(), 1);
+    }
+
+    #[test]
+    fn trimmed_staging_blocks_are_small_unless_the_piece_needs_more() {
+        // (The rule of `StagingGrowth::make` with `trim_on`.)
+        let full = |bytes: u64| TRIM_BLOCK.max(bytes.next_multiple_of(64 << 10).next_power_of_two()).min(BLOCK);
+        assert_eq!(full(4096), 16 << 20);
+        assert_eq!(full(20 << 20), 32 << 20);
+        assert_eq!(full(32 << 20), 32 << 20);
+        assert_eq!(full(BLOCK), BLOCK);
+    }
+
+    #[test]
+    fn the_card_over_its_target_keeps_no_empty_texture_block() {
+        assert!(!card_over_target(None));
+        assert!(!card_over_target(Some([12 << 30, card_target(), 0, 0])));
+        assert!(card_over_target(Some([12 << 30, card_target() + 1, 0, 0])));
     }
 
     #[test]
@@ -2121,13 +3749,13 @@ mod tests {
         let (small, big) = (square(256), square(2560));
         let stop = std::sync::atomic::AtomicBool::new(false);
         // SAFETY: valid descriptions, here and below.
-        let mut keep: Vec<ID3D12Resource> = (0..4).filter_map(|_| unsafe { texture(&host.device, &small, D3D12_RESOURCE_STATE_COMMON) }).collect();
+        let mut keep: Vec<ID3D12Resource> = (0..4).filter_map(|_| unsafe { texture(&host.device, &small, D3D12_RESOURCE_STATE_COMMON).into_option() }).collect();
         let mut ms = Vec::new();
         std::thread::scope(|s| {
             s.spawn(|| {
                 let mut held = std::collections::VecDeque::new();
                 while !stop.load(Ordering::Relaxed) {
-                    held.extend(unsafe { texture(&host.device, &big, D3D12_RESOURCE_STATE_COMMON) });
+                    held.extend(unsafe { texture(&host.device, &big, D3D12_RESOURCE_STATE_COMMON).into_option() });
                     if held.len() > 16 {
                         held.pop_front();
                     }
@@ -2136,7 +3764,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
             for _ in 0..1000 {
                 let began = std::time::Instant::now();
-                keep.extend(unsafe { texture(&host.device, &small, D3D12_RESOURCE_STATE_COMMON) });
+                keep.extend(unsafe { texture(&host.device, &small, D3D12_RESOURCE_STATE_COMMON).into_option() });
                 ms.push(began.elapsed().as_secs_f64() * 1e3);
             }
             stop.store(true, Ordering::Relaxed);
@@ -2208,7 +3836,7 @@ mod tests {
                     s.spawn(|| {
                         (0..24)
                             // SAFETY: a valid description.
-                            .filter_map(|_| unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) })
+                            .filter_map(|_| unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON).into_option() })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -2287,7 +3915,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: a valid description.
-        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON).into_option() }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         let resting = || lock(&TEXTURES).resting.len();
         let before = resting();
@@ -2306,6 +3934,179 @@ mod tests {
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+
+    #[test]
+    fn parked_blocks_respect_shared_gpu_budget_and_host_ram_floors() {
+        const MB: u64 = 1 << 20;
+        // Default shared keep-free reserve scales across 16 / 32 / 64 GB PCs.
+        assert_eq!(default_park_shared_keep_free(7_200 * MB), 1_800 * MB);
+        assert_eq!(default_park_shared_keep_free(15_167 * MB), 3_072 * MB);
+        assert_eq!(default_park_shared_keep_free(31_000 * MB), 3_072 * MB);
+        assert_eq!(default_park_shared_keep_free(2_000 * MB), 1_000 * MB);
+
+        // Replay of the 32 GB / RTX 4090 crash (shared budget 15,167 MB):
+        // leaves 3,072 MB free (cap = 12,095 MB).
+        let healthy = Some([22_162 * MB, 18_766 * MB, 15_167 * MB, 8_600 * MB]);
+        assert_eq!(
+            park_shared_headroom(healthy, 3_008 * MB, None, None, Some(2_000 * MB), 1_024 * MB, Some(8_000 * MB), 2_048 * MB, false),
+            (15_167 - 3_072 - 8_600) * MB,
+        );
+        // Once shared usage hits the reserve line (12,095 MB), no more parked blocks.
+        let at_cap = Some([22_162 * MB, 18_798 * MB, 15_167 * MB, 12_100 * MB]);
+        assert_eq!(
+            park_shared_headroom(at_cap, 5_312 * MB, None, None, Some(2_000 * MB), 1_024 * MB, Some(8_000 * MB), 2_048 * MB, false),
+            0,
+        );
+        // Physical RAM below floor stops parking even if shared budget still has room.
+        assert_eq!(
+            park_shared_headroom(healthy, 3_008 * MB, None, None, Some(827 * MB), 1_024 * MB, Some(8_000 * MB), 2_048 * MB, false),
+            0,
+        );
+        // Instant commit below floor stops parking even when commit_growth would hide it.
+        assert_eq!(
+            park_shared_headroom(healthy, 3_008 * MB, None, None, Some(2_000 * MB), 1_024 * MB, Some(1_090 * MB), 2_048 * MB, false),
+            0,
+        );
+        // Critical commit stops parking unconditionally.
+        assert_eq!(
+            park_shared_headroom(healthy, 3_008 * MB, None, None, Some(8_000 * MB), 1_024 * MB, Some(8_000 * MB), 2_048 * MB, true),
+            0,
+        );
+        // Explicit OCHIN_TEX_PARK_MAX_MB further caps total parked blocks.
+        assert_eq!(
+            park_shared_headroom(healthy, 3_008 * MB, Some(3_072 * MB), None, Some(8_000 * MB), 1_024 * MB, Some(8_000 * MB), 2_048 * MB, false),
+            64 * MB,
+        );
+        // Empty parked spares drop to 0 under any host or shared-GPU pressure.
+        assert_eq!(park_spares(false, false, false, true), PARK_SPARE);
+        assert_eq!(park_spares(true, false, false, true), 0);
+        assert_eq!(park_spares(false, true, false, true), 0);
+        assert_eq!(park_spares(false, false, true, true), 0);
+        assert_eq!(park_spares(false, false, false, false), 0);
+    }
+
+    #[test]
+    fn card_blocks_grow_only_with_room_and_under_the_target() {
+        let target = 9600 << 20;
+        let at = |used: u64| Some([10_800 << 20, used, 0, 0]);
+        assert!(card_may_grow(true, at(8000 << 20), target));
+        assert!(card_may_grow(true, at(target - BLOCK), target));
+        assert!(!card_may_grow(true, at(target - BLOCK + 1), target));
+        assert!(!card_may_grow(false, at(1 << 30), target));
+        // No figures from the system: the room alone.
+        assert!(card_may_grow(true, None, target));
+        assert!(!card_may_grow(false, None, target));
+    }
+
+    #[test]
+    fn card_blocks_made_between_passes_stop_at_the_target() {
+        let target = 9216 << 20;
+        let at = |used: u64| Some([10_240 << 20, used, 0, 0]);
+        // 3.5 blocks under the target: three blocks, then none until the
+        // next pass weighs the card again.
+        let headroom = AtomicU64::new(card_headroom(true, at(target - 7 * BLOCK / 2), target));
+        assert!(take_headroom(&headroom));
+        assert!(take_headroom(&headroom));
+        assert!(take_headroom(&headroom));
+        assert!(!take_headroom(&headroom));
+        assert_eq!(headroom.load(Ordering::Relaxed), BLOCK / 2);
+        // Over the target, or no room: none.
+        assert_eq!(card_headroom(true, at(target + 1), target), 0);
+        assert_eq!(card_headroom(false, at(1 << 30), target), 0);
+        assert!(!take_headroom(&AtomicU64::new(0)));
+        // No figures from the system: the room alone, unbounded.
+        let unbounded = AtomicU64::new(card_headroom(true, None, target));
+        assert!((0..1000).all(|_| take_headroom(&unbounded)));
+    }
+
+    #[test]
+    fn card_holes_shut_only_over_the_target() {
+        let target = 9216 << 20;
+        let at = |used: u64| Some([10_240 << 20, used, 0, 0]);
+        assert!(!card_over(at(target), target));
+        assert!(card_over(at(target + 1), target));
+        assert!(!card_over(None, target));
+    }
+
+    #[test]
+    fn a_period_says_what_each_counter_grew_by_every_600_frames() {
+        let mut p = Period::<2>::new();
+        assert_eq!(p.close(10, [5, 50]), None);
+        assert_eq!(p.close(PARK_EVERY, [7, 70]), Some((0, [7, 70])));
+        assert_eq!(p.close(PARK_EVERY + 599, [9, 90]), None);
+        assert_eq!(p.close(2 * PARK_EVERY, [12, 75]), Some((PARK_EVERY, [5, 5])));
+        // A counter that went down (it never should) says 0, not a wrap.
+        assert_eq!(p.close(3 * PARK_EVERY, [11, 80]), Some((2 * PARK_EVERY, [0, 5])));
+    }
+
+    #[test]
+    fn a_shut_card_pool_still_fills_its_holes_and_makes_no_block() {
+        static POOL: Mutex<Pool<u32>> = Mutex::new(Pool::new(2));
+        let made = std::cell::Cell::new(0);
+        let grow = || {
+            made.set(made.get() + 1);
+            BlockGrowth::Attempted(Some((made.get(), BLOCK)))
+        };
+        let (first, ..) = take_from_with_growth(&POOL, BLOCK / 4, 1, || Ripe::ALL, grow).unwrap();
+        assert_eq!(made.get(), 1);
+        // Shut: what fits the block's free part is cut there...
+        let shut = || BlockGrowth::Deferred;
+        let (second, ..) = take_from_with_growth(&POOL, BLOCK / 4, 1, || Ripe::ALL, shut).unwrap();
+        assert_eq!(second.block, first.block);
+        let (third, ..) = take_from_with_growth(&POOL, BLOCK / 4, 1, || Ripe::ALL, shut).unwrap();
+        assert_eq!(third.block, first.block);
+        // ...what does not (a quarter is left) is refused (the caller parks
+        // it), no block made, and no growth backoff starts.
+        assert!(take_from_with_growth(&POOL, BLOCK / 2, 1, || Ripe::ALL, shut).is_none());
+        let p = lock(&POOL);
+        assert_eq!(p.blocks(), 1);
+        assert!(p.may_grow(now()));
+    }
+
+    #[test]
+    fn parked_pools_are_apart_by_alignment_and_never_the_card_pools() {
+        let small = parked_pool_for(4 << 10, true);
+        let large = parked_pool_for(64 << 10, true);
+        assert!(std::ptr::eq(small, &PARKED_SMALL) && std::ptr::eq(large, &PARKED));
+        assert!(std::ptr::eq(parked_pool_for(4 << 10, false), &PARKED));
+        for pool in [small, large] {
+            assert!(is_parked_pool(pool));
+        }
+        for card in [&TEXTURES, &SMALL] {
+            assert!(!is_parked_pool(card));
+        }
+        let p = parked_properties();
+        assert_eq!((p.Type, p.CPUPageProperty, p.MemoryPoolPreference), (
+            D3D12_HEAP_TYPE_CUSTOM,
+            D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            D3D12_MEMORY_POOL_L0
+        ));
+    }
+
+    /// On the card (`OCHIN_ADAPTER`): a block of the PC's memory takes a
+    /// texture of the card's own layout, which the card copies into and
+    /// out of whole.
+    #[test]
+    fn a_parked_block_takes_a_texture_of_the_cards_layout() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(heap) = parked_heap(&host.device) else { panic!("no parked block") };
+        // SAFETY: a plain query.
+        let desc = unsafe { heap.GetDesc() };
+        assert_eq!(desc.Properties.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        let mut tex = square(256);
+        tex.MipLevels = 9;
+        // SAFETY: plain queries and creation in our block.
+        unsafe {
+            let info = host.device.GetResourceAllocationInfo(0, &[tex]);
+            assert!(info.SizeInBytes <= BLOCK);
+            let mut made: Option<ID3D12Resource> = None;
+            host.device
+                .CreatePlacedResource(&heap, 0, &tex, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .expect("a texture in a parked block");
+            assert!(made.is_some());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }

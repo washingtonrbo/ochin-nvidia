@@ -1,32 +1,32 @@
-//! `victory play`, and `victory` started with no command at all (a double
+//! `darner play`, and `darner` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
 //! there is to start. What `scripts\play-nvidia.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`ochin-settings.txt`), the logs and NVIDIA's
-//! files are kept under `%LOCALAPPDATA%\victory`, where the caches and the
+//! files are kept under `%LOCALAPPDATA%\darner`, where the caches and the
 //! saves already are.
 //!
 //! NVIDIA's DLSS and frame generation files are NVIDIA's and are not part of
 //! this program. Where they are missing, the first start asks once whether to
-//! fetch them from NVIDIA's own GitHub (`victory get-dlss` does it later);
+//! fetch them from NVIDIA's own GitHub (`darner get-dlss` does it later);
 //! without them the title runs with its own upscaling.
 //!
 //! AMD's FSR 3 frame generation files are AMD's, likewise: on a card without
 //! DLSS Frame Generation (or with FSR 3 chosen in F1) the first start asks
-//! once whether to fetch them from AMD's own GitHub (`victory get-fsr`).
+//! once whether to fetch them from AMD's own GitHub (`darner get-fsr`).
 //!
 //! The one thing that goes beside the program: on a PC whose Direct3D 12 runs
 //! no shader model 6.6 (Windows 10's own stops at 6.5), Microsoft's newer
 //! runtime, `D3D12\D3D12Core.dll` from Microsoft's NuGet package, after asking
-//! (`victory get-d3d12`). Windows loads it only from there (main.rs).
+//! (`darner get-d3d12`). Windows loads it only from there (main.rs).
 //!
 //! MFG Unlocker, someone else's mod that unlocks DLSS Frame Generation on RTX
 //! 20 and 30 cards, is an option (F1, MFG UNLOCKER; off by default, asked once
 //! on such a card): on, it is fetched from its author's GitHub release into
-//! `%LOCALAPPDATA%\victory\mfg-unlocker` and loaded by this program at a start
-//! with DLSS frame generation on or ready (`victory get-mfg` fetches it by
+//! `%LOCALAPPDATA%\darner\mfg-unlocker` and loaded by this program at a start
+//! with DLSS frame generation on or ready (`darner get-mfg` fetches it by
 //! hand). It writes its own logs and settings beside the program.
 
 use std::collections::BTreeMap;
@@ -70,6 +70,51 @@ const SETTINGS: &[(&str, &str)] = &[
     ("OCHIN_INDIRECT_BATCH", "2"),
     ("OCHIN_UPLOAD_AHEAD", "1"),
     ("OCHIN_SHOW_AFTER", "1"),
+    // a slot written with another texture shows what it showed until the new one's upload has
+    // run, not the neutral stand-in (discussion #4669, PR #4602); cam-city60: stand-in shown
+    // 77,554 times a minute at the old default, 0 at 2, same fps
+    ("OCHIN_KEEP_SHOWN", "2"),
+    // Windows (views of title memory outside buffers) are held page by page: only 64 KiB pages
+    // that hold something take memory, and the CPU writes them in place. Downtown fly-through,
+    // RTX 5070, 2026-12-01: commit 29.4-29.6 GB against 33.3 GB, same fps and card time.
+    // USER TEST BUILD 2026-12-01: the texture park on (no small copies).
+    ("OCHIN_TEX_PARK", "1"),
+    // While a slot waits for its texture it shows a tiny copy of that very texture, not the
+    // gray stand-in and not another texture: leaves are drawn with the texture's alpha, and
+    // either made trees blink or turn white for a frame (about 200,000 such slots in a
+    // six-minute run, discussion #4986).
+    // OFF again 2026-12-01: with it on by default the device was lost with "invalid call"
+    // (0x887A0001) 3.6 s after the start, before the menu (the user's run, v2026.12.01.02).
+    // ("OCHIN_NO_NEUTRAL", "2"),
+    // Shared render targets (OCHIN_ALIAS_TARGETS=2, about 0.8 GB of the card) are off again:
+    // in the 2026-12-01 test build ~25 testers saw streaked car paint and glass, colour fringes
+    // and outlines, and uninitialised probe data in cutscenes. Mode 2 cannot show that a target
+    // the title reads in a later frame still holds its texels (title reads of another target's
+    // writes count as console_same, which the host leaves undefined; an activation discards the
+    // whole texture where the console loses one page).
+    // ("OCHIN_ALIAS_TARGETS", "2"),
+    // Page buffers mode 3: the windows' CPU side only reserved and their shader side held page by
+    // page, not one buffer each in the PC's memory shared with the card. Off in the 2026-12-01
+    // test build while its rainbow textures were bisected, then on for 20 GB PCs only. City
+    // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
+    // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
+    // (96 GB PC) had 12.2 GB of these buffers in shared memory.
+    ("OCHIN_PAGE_BUFFERS", "3"),
+    // Write-watch askings of one submission joined over the gap their measured cost gives, not a
+    // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
+    // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
+    // thread's asking 27.5 ms a frame against 30.1, flicker counts the same.
+    ("OCHIN_ASK_JOIN_COST", "1"),
+    // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("OCHIN_PACK_SMALL", "1"),
+    // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
+    // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
+    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("OCHIN_SUBMIT_SPLIT", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("OCHIN_OFF_LINE", "1"),
     ("OCHIN_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -122,12 +167,19 @@ const SETTINGS: &[(&str, &str)] = &[
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("OCHIN_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
-    // Pipelines the title makes are written down, for `victory warm`
+    // Pipelines the title makes are written down, for `darner warm`
     ("OCHIN_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("OCHIN_SLOT_EVICT", "1"),
-    ("OCHIN_SAMPLED_MARKS", "1"),
+    // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
+    // at every texture a shader picks from the heap, in 839 of a frame's 1231 shaders. On an
+    // RTX 3090 at native 1440p a recorded frame took 62.8 ms on the card with them and 52.1
+    // without (the same picture), and the opening's two steady stretches 47.6 -> 40.4 and
+    // 42.3 -> 37.0 ms a frame (one run each). Without them every slot picked by index
+    // counts as sampled lately (the order of uploads, first uploads over the room line);
+    // slot eviction by them was off already. `OCHIN_SAMPLED_MARKS=1` has them again.
+    ("OCHIN_SAMPLED_MARKS", "0"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("OCHIN_SAMPLED_EVICT", "0"),
     ("OCHIN_ALLOCATOR_TRIM", "1"),
@@ -136,7 +188,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("OCHIN_CARD_ALL", "1"),
-    ("OCHIN_UAV_FOLD", "1"),
+    // Not OCHIN_UAV_FOLD=1 (it was in v2026.11.30.03): with it a host list
+    // fails to close (0x80070057, issue 4081) within minutes of play, three
+    // times in 11 minutes on an RTX 5080, and never in 47 minutes without it.
+    // Its own share of the gain above was not measured apart from the rest.
     ("OCHIN_WAIT_SHARE", "1"),
     ("OCHIN_QUIET_WAITS", "1"),
     // Not OCHIN_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
@@ -153,6 +208,34 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
+    // A contributor's performance settings (CREDITS.md, the "scarlett" branch): the graphics-heap
+    // twin, 256-byte constant buffers at level 1, the watched write sites and shared texture copies.
+    // Native 1440p DLAA city flights, RTX 5070, 2026-12-02: 16.3 fps against 14.1 (+15 %), the
+    // same flicker counts, no deaths in 8 runs. Level 2 of CBV_ALIGN stays off (two deaths: the
+    // title's material heap ran out).
+    ("OCHIN_HEAP_TWIN", "1"),
+    ("OCHIN_CBV_ALIGN", "1"),
+    ("OCHIN_WRITE_SITES", "auto"),
+    ("OCHIN_ALIAS_SHARE", "1"),
+    // The rest of the Scarlett tree's defaults, the build the player played (2026-12-02): split
+    // sending (mode 1), the present queue, the title's threads left to Windows' scheduler (its
+    // `fast` mapping measured 4.7 ms a frame slower on an i9-13900K), and GPU writes into
+    // non-coherent graphics memory not copied back. Flights 2026-12-02 (city route, two each):
+    // 15.39/15.32 fps against 13.40/14.66 without them, flicker 11/29 against 23/27, no deaths.
+    // A player's report (Codeberg, 2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
+    // 43.4 to 27.3 ms over 32 minutes in the world, frames over 50 ms from 8.5/s to 2.2/s.
+    // Split sending and the present queue are off again (user's play of the 79548f7e test build,
+    // 2026-12-02): with them, distant trees flickered out now and then; `--set
+    // OCHIN_SUBMIT_SPLIT=0 --set OCHIN_PRESENT_QUEUE=0` took that away, NONCOHERENT_NO_BACK=0 did
+    // not. `--set OCHIN_SUBMIT_SPLIT=1` (and PRESENT_QUEUE=1) has them for measuring.
+    ("OCHIN_TITLE_AFFINITY", "free"),
+    ("OCHIN_NONCOHERENT_NO_BACK", "1"),
+    // The wave-wide programs the skip list leaves out (the temporal resolves and the SSR
+    // pre-pass: 71883e40620a567a, 7168dd781ca7efb9, 34992f2b65a789a5) folded exactly with an LDS
+    // barrier, so they translate instead of being dropped: their absence left reflections
+    // smeared and ghosting (#74, #41). City flights 2026-12-02: 15.22/14.31 fps against 15.29, no
+    // deaths, recordings clean (no garbage on glass or cars). Part of the shader cache key.
+    ("OCHIN_EXACT64", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -165,6 +248,73 @@ const SETTINGS: &[(&str, &str)] = &[
 /// card the host device is made on. Cleared, the caches and saves went to
 /// `%LOCALAPPDATA%` with `OCHIN_HOME` set (#472), and a named card was
 /// passed over for the one with the most memory.
+/// PCs with at most this much RAM are small for tmpfs mirrors ([`linux_tmpfs_mirrors`]).
+const LOW_RAM_GB: u64 = 20;
+
+/// The PC's physical memory in GB (rounded up: a "16 GB" PC reports a little less).
+#[cfg(windows)]
+fn pc_ram_gb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure of ours.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then(|| status.ullTotalPhys.div_ceil(1 << 30))
+}
+
+#[cfg(not(windows))]
+fn pc_ram_gb() -> Option<u64> {
+    None
+}
+
+/// Linux (Proton/Wine): the CPU mirrors (`OCHIN_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`, when
+/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. Codeberg #144
+/// (RTX 5070 Ti, 32 GB, btrfs with zstd): ~3,800 mapped-shared mirror files on btrfs put 28-31% of
+/// the game's CPU in the kernel (btrfs_page_mkwrite spin locks, TLB-flush interrupts); on
+/// /dev/shm 12-15%, prep median/p90 32/105 -> 20/31 ms, fps p10 9.8 -> 21.7. Pages of a shared
+/// file mapping take RAM on either; tmpfs only never writes them to a disk, so small-RAM PCs keep
+/// the cache folder. `OCHIN_MIRRORS_TMPFS=0` keeps it too.
+#[cfg(windows)]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<std::path::PathBuf> {
+    if std::env::var("OCHIN_MIRRORS_TMPFS").as_deref() == Ok("0") || !crate::on_wine() {
+        return None;
+    }
+    // Wine maps the Linux root to Z:.
+    let shm = std::path::Path::new(r"Z:\dev\shm");
+    let room_gb = free_gb(shm)?;
+    if !pc_ram_gb().is_some_and(|gb| gb > LOW_RAM_GB) || room_gb < TMPFS_ROOM_GB {
+        return None;
+    }
+    let folder = shm.join("darner-cpu-mirrors");
+    std::fs::create_dir_all(&folder).ok()?;
+    // Files of a run that crashed stay in RAM until removed; the previous process is gone
+    // (`lifecycle::wait_for_previous` ran before this).
+    for entry in std::fs::read_dir(&folder).ok()?.flatten() {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    println!("cpu mirrors    on tmpfs (/dev/shm, {room_gb} GB free): no disk file system locks (OCHIN_MIRRORS_TMPFS=0 for the cache folder)");
+    Some(folder)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Free space tmpfs needs for the mirrors: Series S flights used ~3.3 GB of them (#144).
+const TMPFS_ROOM_GB: u64 = 8;
+
+#[cfg(windows)]
+fn free_gb(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    if !path.is_dir() {
+        return None;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and one out value of ours; the others may be null.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free >> 30)
+}
+
 const KEPT: &[&str] = &[
     "OCHIN_HOME",
     "OCHIN_ADAPTER",
@@ -191,7 +341,7 @@ const KEPT: &[&str] = &[
 
 /// A `OCHIN_...` variable (in any case, as Windows reads the names) that is not a kept path.
 fn stale_switch(name: &str) -> bool {
-    name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OCHIN_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+    name.get(.."OCHIN_".len()).is_some_and(|p| p.eq_ignore_ascii_case("OCHIN_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
@@ -269,13 +419,21 @@ pub(crate) struct Play {
     /// Add or override a switch, as often as needed: `--set OCHIN_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
-    /// Make every shader before the title starts (`victory preload`, as the
+    /// Make every shader before the title starts (`darner preload`, as the
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
 }
 
 /// What a preload is, said before it begins.
+/// Play mode's default switches, `NAME=VALUE` a line ([`SETTINGS`]): `darner play-defaults`, read
+/// by `scripts\play-nvidia.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
+pub(crate) fn print_defaults() {
+    for (name, value) in SETTINGS {
+        println!("{name}={value}");
+    }
+}
+
 pub(crate) fn explain_preload() {
     println!();
     println!("Preloading shaders: every shader of the title is translated, then the pipelines the game");
@@ -294,7 +452,7 @@ pub(crate) fn explain_preload() {
 const SHADER_FOLDERS: [&str; 2] = ["shaders", "pipelines"];
 
 /// The F1 menu's "CLEAR SHADER CACHE" (`OCHIN_CLEAR_SHADERS=1` at the start
-/// it asks for, #496) and `victory clear-shaders`: deletes what the title's
+/// it asks for, #496) and `darner clear-shaders`: deletes what the title's
 /// shaders were made into so far, so the next start makes them again (as the
 /// game goes, or all at once with a preload). Settings, saves and logs are not
 /// in the cache and stay; the graphics driver's own copies are in its shader
@@ -427,19 +585,27 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
-/// Runs `victory preload` over the title's folder with this start's settings
+/// Runs `darner preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
-    let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("OCHIN_LOG_FILE")
-            .status()
-    });
+    // In a window of its own (`preload_ui`): how far it is, and a button to play now.
+    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
+        Ok(crate::preload_ui::Outcome::Finished(done)) => done,
+        Ok(crate::preload_ui::Outcome::PlayNow) => {
+            println!(
+                "The preload was stopped to play after {:.1} min; what it made is kept, and the next preload goes on from there. Starting the game.",
+                began.elapsed().as_secs_f64() / 60.0
+            );
+            return;
+        }
+        Ok(crate::preload_ui::Outcome::Quit) => {
+            println!("The preload was stopped; what it made is kept. Not starting the game.");
+            std::process::exit(0);
+        }
+        Err(e) => Err(e),
+    };
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
 }
 
@@ -475,7 +641,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// `%LOCALAPPDATA%\victory`, or the folder `OCHIN_HOME` names.
+/// `%LOCALAPPDATA%\darner`, or the folder `OCHIN_HOME` names.
 fn home() -> Result<PathBuf> {
     if let Some(home) = ochin_core::config::home_override() {
         return Ok(home);
@@ -484,7 +650,7 @@ fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("ochin-nvidia"))
 }
 
-/// `victory pads`: the pad settings `ochin-settings.txt` holds (`OCHIN_PAD_BUTTONS`,
+/// `darner pads`: the pad settings `ochin-settings.txt` holds (`OCHIN_PAD_BUTTONS`,
 /// `OCHIN_GENERIC_PADS`, `OCHIN_DUALSENSE`) put into the environment, as a start puts them,
 /// so it shows what the game will read. One already in the environment is kept.
 pub fn pad_settings() {
@@ -500,7 +666,7 @@ pub fn pad_settings() {
     }
 }
 
-/// Where `victory get-dlss` puts NVIDIA's files.
+/// Where `darner get-dlss` puts NVIDIA's files.
 fn nvidia_home() -> Result<PathBuf> {
     Ok(home()?.join("nvidia-sdk"))
 }
@@ -519,7 +685,7 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
 }
 
-/// Where `victory get-fsr` puts AMD's files.
+/// Where `darner get-fsr` puts AMD's files.
 fn amd_home() -> Result<PathBuf> {
     Ok(home()?.join("amd-fidelityfx"))
 }
@@ -538,6 +704,222 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+/// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
+/// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
+const ULTRA: &str = "OCHIN_MENU_ULTRA";
+/// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
+/// also overrides here. Not saved, an older file's `OCHIN_MENU_ULTRA=1` is that preset.
+const PRESET: &str = "OCHIN_MENU_PRESET";
+const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhigh", "max"];
+/// F1's RAY TRACING row: `off`, `software` (`OCHIN_BVH_BUILDER=1`) or `hardware`
+/// (`OCHIN_HW_RT=1`; the two never run together, crate `ochin-gpu`, hwrt.rs). Not saved,
+/// those two lines of an older file stand.
+const RT: &str = "OCHIN_MENU_RT";
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
+/// reflection and fog estimates, repainted textures, the gray shadow lift.
+const ULTRA_OFF: &[&str] = &[
+    "OCHIN_BVH_BUILDER",
+    "OCHIN_HW_RT",
+    "OCHIN_WATER_LIGHT",
+    "OCHIN_AMBIENT",
+    "OCHIN_AMBIENT_SPECULAR",
+    "OCHIN_AMBIENT_AIR",
+    "OCHIN_PAINTED_EVERY",
+    "OCHIN_SHADOW_LIFT",
+];
+/// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
+/// memory arenas, which go to the PC's memory past that) ...
+const ULTRA_MEMORY: &[(&str, &str)] = &[("OCHIN_VRAM_BUDGET_MB", "6144"), ("OCHIN_MEMORY_CARD_MB", "1536")];
+/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+
+/// The saved choices a safe start leaves out ([`safe_start`]).
+const SAFE_START_LEAVES_OUT: &[&str] = &[
+    "OCHIN_MENU_RES",
+    "OCHIN_MENU_RT",
+    "OCHIN_MENU_PRESET",
+    "OCHIN_MENU_ULTRA",
+    "OCHIN_MENU_FRAMEGEN",
+    "OCHIN_HW_RT",
+    "OCHIN_BVH_BUILDER",
+    "OCHIN_PAINTED_EVERY",
+    "OCHIN_VRAM_BUDGET_MB",
+    "OCHIN_TEXTURE_QUALITY",
+    "OCHIN_FULLSCREEN",
+];
+
+/// Whether a Shift key is held as the program starts.
+fn safe_start() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // SAFETY: reads the key's state; no pointers.
+        (unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
+const SETTINGS_VERSION: u32 = 2;
+/// A `OCHIN_MENU_` name: kept in the file by the menu, never a switch of the run.
+const SETTINGS_VERSION_KEY: &str = "OCHIN_MENU_SETTINGS_VERSION";
+/// The player's own choices, which the one-time question never offers to remove: the
+/// picture (resolution, DLSS, ray tracing, frame generation, preset, texture quality, the
+/// video memory limit), the look (ambient light rows), controls and the stats panel. Every
+/// other `OCHIN_...` line in the file is an engine switch: set by hand from the list of
+/// switches, saved by an older menu's advanced rows, or left by an older build. Those are
+/// what the question offers to remove, so the build's own defaults (the ones tested) apply.
+fn players_own(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "OCHIN_MENU_",
+        "OCHIN_PANEL",
+        "OCHIN_MNK",
+        "OCHIN_MOUSE_",
+        "OCHIN_WHEEL_",
+        "OCHIN_MAP_DRAG_",
+        "OCHIN_PAD_",
+    ];
+    const NAMES: &[&str] = &[
+        "OCHIN_ADAPTER",
+        "OCHIN_ADVISOR",
+        "OCHIN_FPS_LINE",
+        "OCHIN_HUD_SIDE",
+        "OCHIN_FULLSCREEN",
+        "OCHIN_CONTROLS",
+        "OCHIN_NATIVE_MOUSE",
+        "OCHIN_VEHICLE_AUTO_CENTER",
+        "OCHIN_IME_ENGLISH",
+        "OCHIN_PROMPTS",
+        "OCHIN_GENERIC_PADS",
+        "OCHIN_DUALSENSE",
+        "OCHIN_DLSS_PRESET",
+        "OCHIN_MOVIE_GATE",
+        "OCHIN_MFG_UNLOCKER",
+        "OCHIN_FORCE_MFG_RTX40",
+        "OCHIN_TEXTURE_QUALITY",
+        "OCHIN_VRAM_BUDGET_MB",
+        "OCHIN_AMBIENT",
+        "OCHIN_AMBIENT_SPECULAR",
+        "OCHIN_AMBIENT_AIR",
+        "OCHIN_WATER_LIGHT",
+        "OCHIN_SHADOW_LIFT",
+        "OCHIN_PROBE_NEUTRAL",
+        // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
+        "OCHIN_TEARING",
+        "OCHIN_SHARPEN",
+        "OCHIN_KEY_STICK_MENU",
+        "OCHIN_SHOW_CONSOLE",
+    ];
+    PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
+}
+
+/// What a settings file of `text` becomes for this build, and the lines taken
+/// out: `None` when it is of this version already (or newer). Every other
+/// line stays as it is, in its place; the version line goes last.
+fn migrated(text: &str) -> Option<(String, Vec<String>)> {
+    let key_of = |l: &str| l.split_once('=').map(|(k, _)| k.trim().to_owned());
+    let version = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == SETTINGS_VERSION_KEY)
+        .filter_map(|(_, v)| v.trim().parse::<u32>().ok())
+        .next_back()
+        .unwrap_or(0);
+    if version >= SETTINGS_VERSION {
+        return None;
+    }
+    let (mut kept, mut gone) = (String::new(), Vec::new());
+    for line in text.lines() {
+        match key_of(line) {
+            Some(k) if k == SETTINGS_VERSION_KEY => {}
+            Some(k) if k.starts_with("OCHIN_") && !players_own(&k) => gone.push(line.trim().to_owned()),
+            _ => {
+                kept.push_str(line);
+                kept.push_str("\r\n");
+            }
+        }
+    }
+    kept.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+    Some((kept, gone))
+}
+
+/// Brings the settings file up to this build's version, once: the switches of
+/// file that are not the player's own choices ([`players_own`]) are taken out, if the
+/// player says yes ([`ask_reset`]), so the build's defaults apply, the file as it was kept beside it
+/// (`ochin-settings.txt.before-v1`). What to tell the player. A file that
+/// cannot be read or written is left alone.
+fn migrate_settings(file: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let Some((new, gone)) = migrated(&text) else { return Vec::new() };
+    // The player decides: asked once, with the lines named. "No" keeps every
+    // line and only notes the version, so the question does not come again.
+    if !gone.is_empty() && !ask_reset(&gone) {
+        let mut same = text.clone();
+        if !same.is_empty() && !same.ends_with('\n') {
+            same.push_str("\r\n");
+        }
+        same.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+        let _ = std::fs::write(file, same);
+        return vec!["Settings kept as they are (the recommended defaults of this version were declined).".to_owned()];
+    }
+    if !gone.is_empty() {
+        let backup = file.with_file_name(format!("ochin-settings.txt.before-v{SETTINGS_VERSION}"));
+        if !backup.exists() && std::fs::write(&backup, &text).is_err() {
+            return Vec::new();
+        }
+    }
+    if std::fs::write(file, new).is_err() {
+        return Vec::new();
+    }
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let mut said = vec![format!(
+        "Settings updated for this version: {} engine switch line(s) were removed so the tested defaults apply (your file as it was: ochin-settings.txt.before-v{SETTINGS_VERSION}):",
+        gone.len()
+    )];
+    said.extend(gone.iter().map(|l| format!("  {l}")));
+    said
+}
+
+/// Asks the player whether the lines of `gone` may be taken out of the
+/// settings file for this version's recommended defaults: a Yes/No box (a
+/// start by double click or from a launcher has no console to answer in).
+/// No box could be shown: no.
+fn ask_reset(gone: &[String]) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
+        let mut text = String::from(
+            "This version of Darner changes how textures and video memory are handled, and its built-in engine settings are the ones tested to work best with it.\n\nYour settings file has engine switches from an earlier version, or set by hand, that would override them:\n\n",
+        );
+        for line in gone.iter().take(24) {
+            text.push_str("    ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        if gone.len() > 24 {
+            text.push_str(&format!("    ... and {} more\n", gone.len() - 24));
+        }
+        text.push_str(
+            "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as ochin-settings.txt.before-v2.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
+        );
+        let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (text, caption) = (wide(&text), wide("Ochin-NVIDIA: recommended settings"));
+        // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
+        let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+        answer == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gone;
+        false
+    }
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -554,16 +936,25 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("OCHIN_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // F1's ULTRA PERFORMANCE: the cheapest of everything, whatever the other rows say.
+    let preset = saved(PRESET).filter(|p| PRESETS.contains(p));
+    let ultra = preset.map_or(saved(ULTRA) == Some("1"), |p| p == "ultra");
+    let series_s = ultra || saved("OCHIN_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("OCHIN_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("OCHIN_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = saved("OCHIN_MENU_S_RES")
+    let s_res = (if ultra { Some("540") } else { saved("OCHIN_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
+    if ultra {
+        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
+        // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
+        // player's arms turn black and back every few frames (2026-11-30, RTX 5070).
+        dlss = "performance";
+    }
     if series_s
         && dlss != "off"
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
@@ -620,6 +1011,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             // budget; ready but off, a little less is held back.
             set("OCHIN_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
             set("OCHIN_FRAMEGEN_ROOM_RESERVE", "1");
+            // On from the start: the textures placed while the world loads stop earlier
+            // still, for what comes onto the card after them (`pool::park_card_target`).
+            if framegen {
+                set("OCHIN_TEX_PARK_LESS_MB", "2300");
+            }
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -655,13 +1051,49 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+    // One row for both kinds of ray tracing; `--set` below still sets either.
+    if let Some(rt) = saved(RT).filter(|r| ["off", "software", "hardware"].contains(r)) {
+        s.remove("OCHIN_BVH_BUILDER");
+        s.remove("OCHIN_HW_RT");
+        match rt {
+            "software" => drop(s.insert("OCHIN_BVH_BUILDER".to_owned(), "1".to_owned())),
+            "hardware" => drop(s.insert("OCHIN_HW_RT".to_owned(), "1".to_owned())),
+            _ => {}
+        }
+    }
+    // (`--set VICTORY_X=1`, the name from before the rename, sets `OCHIN_X`: scripts keep working.)
+    let more: Vec<String> = o.more.iter().map(|m| ochin_core::renamed::new_names(m)).collect();
+    for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "OCHIN_TEXTURE_ROOM_PERCENT" {
             s.remove("OCHIN_FRAMEGEN_ROOM_RESERVE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    if ultra {
+        // Over the rows and `--set`: every pass that costs and can go, goes.
+        for k in ULTRA_OFF {
+            s.remove(*k);
+        }
+        s.insert("OCHIN_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
+        // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
+        // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
+        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
+        for (k, v) in ULTRA_MEMORY {
+            s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
+        }
+    }
     // For the menu: what it shows as the current choices.
+    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    set(ULTRA, if ultra { "1" } else { "0" });
+    set(PRESET, if ultra { "ultra" } else { preset.unwrap_or("custom") });
+    let rt = if s.get("OCHIN_HW_RT").is_some_and(|v| v == "1") {
+        "hardware"
+    } else if s.get("OCHIN_BVH_BUILDER").is_some_and(|v| v == "1") {
+        "software"
+    } else {
+        "off"
+    };
+    s.insert(RT.to_owned(), rt.to_owned());
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("OCHIN_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("OCHIN_MENU_RES", res);
@@ -725,7 +1157,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
-/// are `ochin-nvidia-<date>-<time>.log`, kept apart from these).
+/// are `darner-nvidia-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "ochin-nvidia-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
@@ -748,7 +1180,67 @@ fn fetch(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `victory get-dlss`.
+/// Where new builds are posted: the exe is not attached to releases (the
+/// repository host's download quota), only announced there.
+const DOWNLOAD_AT: &str = "https://fluxer.gg/tvbi7U5D";
+/// The newest release's tag, from the repository host's public API (no file is downloaded).
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/washingtonrbo/ochin-nvidia/releases/latest";
+
+/// The release tag a build name stands on: `v2026.12.02.01-3` (three commits
+/// after the tag) is `v2026.12.02.01`; a name that is no release tag (a
+/// commit, a test build) has none, and is never told to update.
+fn release_of(build: &str) -> Option<&str> {
+    let (tag, since) = build.split_once('-').unwrap_or((build, "0"));
+    if since.is_empty() || !since.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = tag.strip_prefix('v')?;
+    let parts: Vec<&str> = digits.split('.').collect();
+    (parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some(tag)
+}
+
+/// Whether `latest` (a release tag) is newer than the release `build` stands on.
+/// Tags are `vYYYY.MM.DD.NN` with fixed widths, so they compare as text.
+fn newer_release<'a>(build: &str, latest: &'a str) -> Option<&'a str> {
+    let ours = release_of(build)?;
+    let theirs = release_of(latest)?;
+    (theirs.len() == ours.len() && theirs > ours).then_some(theirs)
+}
+
+/// The `tag_name` of the API's release JSON.
+fn tag_name(json: &str) -> Option<&str> {
+    let at = json.find("\"tag_name\"")? + "\"tag_name\"".len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Looks up the newest release in the background while the game starts, and when it is
+/// newer than this build says so in the console and at the top of the picture (the start
+/// notice is put together at the first frame, long after the answer comes). One small
+/// request for the release's name, with Windows' own curl.exe and a 5 s limit; nothing is
+/// downloaded or sent but the request. `OCHIN_UPDATE_CHECK=0` turns it off.
+fn check_for_update() {
+    if std::env::var("OCHIN_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(ochin_hle::start_notice::BUILD).is_none() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut curl = std::process::Command::new("curl.exe");
+        curl.args(["-s", "-f", "--max-time", "5", "-H", "Accept: application/json", LATEST_RELEASE_API]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            curl.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Ok(out) = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return };
+        let json = String::from_utf8_lossy(&out.stdout);
+        let Some(newer) = tag_name(&json).and_then(|latest| newer_release(ochin_hle::start_notice::BUILD, latest)) else { return };
+        println!("A newer Darner is out: {newer} (this is {}). Get it from {DOWNLOAD_AT}", ochin_hle::start_notice::BUILD);
+        let line = format!("NEW VERSION {newer} IS OUT: {}", DOWNLOAD_AT.trim_start_matches("https://").to_ascii_uppercase());
+        ochin_hle::start_notice::add(&[&line]);
+    });
+}
+
+/// `darner get-dlss`.
 pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -773,7 +1265,7 @@ fn offer_dlss(picked: bool) {
     }
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
+        println!("No NVIDIA files: running without DLSS and frame generation (`darner get-dlss` fetches them).");
         return;
     }
     println!("NVIDIA's DLSS and frame generation files are not on this PC yet. They are NVIDIA's own,");
@@ -784,8 +1276,8 @@ fn offer_dlss(picked: bool) {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
-        println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
+        let _ = std::fs::write(&declined, "asked once; `darner get-dlss` fetches them\r\n");
+        println!("Not downloaded. `darner get-dlss` does it later; the title runs with its own upscaling.");
     } else if let Err(e) = fetch(&to) {
         println!("{e:#}");
     }
@@ -811,7 +1303,7 @@ fn fetch_fsr(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `victory get-fsr`.
+/// `darner get-fsr`.
 pub(crate) fn get_fsr() -> Result<()> {
     let to = amd_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -823,7 +1315,7 @@ fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+        println!("No AMD FSR 3 files: frame generation stays off on this card (`darner get-fsr` fetches them).");
         return;
     }
     if card.is_empty() {
@@ -840,8 +1332,8 @@ fn offer_fsr(card: &str) {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
-        println!("Not downloaded. `victory get-fsr` does it later; the title runs without frame generation.");
+        let _ = std::fs::write(&declined, "asked once; `darner get-fsr` fetches them\r\n");
+        println!("Not downloaded. `darner get-fsr` does it later; the title runs without frame generation.");
     } else if let Err(e) = fetch_fsr(&to) {
         println!("{e:#}");
     }
@@ -854,7 +1346,7 @@ const FETCH_MFG: &str = include_str!("../../../scripts/get-mfg-unlocker.ps1");
 /// Windows in place of one of its own, so nothing is renamed or put beside the game.
 const MFG_DLL: &str = "MFGUnlocker.dll";
 
-/// Where `victory get-mfg` puts MFG Unlocker.
+/// Where `darner get-mfg` puts MFG Unlocker.
 fn mfg_home() -> Result<PathBuf> {
     Ok(home()?.join("mfg-unlocker"))
 }
@@ -887,12 +1379,12 @@ fn fetch_mfg(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `victory get-mfg`: fetches it (F1's MFG UNLOCKER turns it on).
+/// `darner get-mfg`: fetches it (F1's MFG UNLOCKER turns it on).
 pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_mfg(&to)?;
-    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `victory play --set OCHIN_MFG_UNLOCKER=1`).");
+    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `darner play --set OCHIN_MFG_UNLOCKER=1`).");
     Ok(())
 }
 
@@ -986,11 +1478,11 @@ pub(crate) fn load_mfg() {
     load_mfg_dll(&dll);
 }
 
-/// The same for `victory run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
+/// The same for `darner run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `OCHIN_MFG_UNLOCKER=1` into the
-/// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
+/// environment and never named the DLL — that was `darner play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
-/// `victory play` uses (#955, #1089: with `OCHIN_FRAMEGEN=1`, the one thing it unlocks), and
+/// `darner play` uses (#955, #1089: with `OCHIN_FRAMEGEN=1`, the one thing it unlocks), and
 /// with that off it is left out and not fetched either; the reason is said in this window and in
 /// the start's log.
 pub(crate) fn load_mfg_from_menu() {
@@ -1008,7 +1500,7 @@ pub(crate) fn load_mfg_from_menu() {
     }
 }
 
-/// Loads every mod DLL of `%LOCALAPPDATA%\victory\mods`, by name, after MFG Unlocker's own
+/// Loads every mod DLL of `%LOCALAPPDATA%\darner\mods`, by name, after MFG Unlocker's own
 /// slot: mods that are not it, in their own place, each named in the log. A DLL that does not
 /// load says so and costs the run nothing.
 pub(crate) fn load_mods() {
@@ -1026,7 +1518,7 @@ pub(crate) fn load_mods() {
     dlls.sort();
     for dll in dlls {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match ochin_hle::streamline::load_mod(&format!("mod {name} (victory\\mods)"), &dll) {
+        match ochin_hle::streamline::load_mod(&format!("mod {name} (darner\\mods)"), &dll) {
             Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
             Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
         }
@@ -1041,7 +1533,7 @@ fn d3d12_dir() -> Result<PathBuf> {
 }
 
 /// The highest shader model the game's GPU runs, and that GPU's name, asked by
-/// a process of our own (`victory shader-model`: a process keeps the first
+/// a process of our own (`darner shader-model`: a process keeps the first
 /// Direct3D 12 runtime it loads, and this one is yet to choose). `None`: no
 /// answer.
 fn shader_model() -> Option<((u32, u32), Option<String>)> {
@@ -1056,7 +1548,56 @@ fn shader_model() -> Option<((u32, u32), Option<String>)> {
     read_shader_model(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// What `victory shader-model` printed: the model (the last line with a dot) and the card it
+/// Whether the game's card runs DXR 1.1, asked by a process of our own (`darner hardware-rt`,
+/// for the same reason as [`shader_model`]). `false` when it cannot tell.
+#[cfg(windows)]
+fn card_has_hardware_rt() -> bool {
+    let Ok(program) = std::env::current_exe() else { return false };
+    std::process::Command::new(program)
+        .arg("hardware-rt")
+        .env_remove("OCHIN_LOG_FILE")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "dxr 1.1"))
+}
+
+/// The F1 menu's RAY TRACING (`OCHIN_BVH_BUILDER=1`) on the card's ray tracing cores where it
+/// has them (`OCHIN_HW_RT=1`, which turns the title's own builder off): unless
+/// `OCHIN_HW_RT` was given either way, or `OCHIN_RT_HARDWARE=0`. On an RTX 5080, roaming
+/// with ray tracing at native 1440p, the shaders' walk (the builder) gave 16.3 and 12.1 fps with
+/// 375 and 595 frames over 50 ms per 1,000, the card full, against 28.3 and 27.7 fps with 29 and
+/// 34 on the cores. `card` says whether the game's card runs DXR 1.1; it is asked only when this
+/// could apply. Whether it did.
+fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> bool) -> bool {
+    let on = |k: &str| s.get(k).is_some_and(|v| v == "1");
+    if !on("OCHIN_BVH_BUILDER") || s.contains_key("OCHIN_HW_RT") || s.get("OCHIN_RT_HARDWARE").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if !card() {
+        return false;
+    }
+    s.insert("OCHIN_HW_RT".to_owned(), "1".to_owned());
+    true
+}
+
+/// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
+/// both launchers go through (`darner play` and scripts\play-nvidia.ps1's `darner run`), and
+/// before anything reads `OCHIN_HW_RT` (the HLE module list, the translator).
+#[cfg(windows)]
+pub(crate) fn prefer_hardware_rt_env() {
+    let names = ["OCHIN_BVH_BUILDER", "OCHIN_HW_RT", "OCHIN_RT_HARDWARE"];
+    let mut s: BTreeMap<String, String> =
+        names.iter().filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v))).collect();
+    if prefer_hardware_rt(&mut s, card_has_hardware_rt) {
+        // SAFETY: before the title starts, from the thread that starts it; nothing has read the
+        // switch yet (`ochin_gpu::hwrt::requested` reads it once, at the HLE module list).
+        unsafe { std::env::set_var("OCHIN_HW_RT", "1") };
+        println!("Ray tracing runs on this card's ray tracing cores (OCHIN_HW_RT=1; OCHIN_RT_HARDWARE=0: in shaders).");
+    }
+}
+
+/// What `darner shader-model` printed: the model (the last line with a dot) and the card it
 /// asked (its `card ...` line), so that a refusal names the card it measured (#1035).
 fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
     let (major, minor) = text.lines().rev().find_map(|l| l.trim().split_once('.'))?;
@@ -1084,7 +1625,7 @@ fn fetch_d3d12(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `victory get-d3d12`.
+/// `darner get-d3d12`.
 pub(crate) fn get_d3d12() -> Result<()> {
     fetch_d3d12(&d3d12_dir()?)
 }
@@ -1172,7 +1713,7 @@ fn check_shader_model() -> Result<()> {
     }
     if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("`darner get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
@@ -1188,7 +1729,7 @@ fn check_shader_model() -> Result<()> {
         if to.join("D3D12Core.dll").is_file() {
             runtime_in_place_advice(crate::windows_build())
         } else {
-            "`victory get-d3d12` fetches Microsoft's newer runtime into D3D12 beside ochin-nvidia.exe; \
+            "`darner get-d3d12` fetches Microsoft's newer runtime into D3D12 beside ochin-nvidia.exe; \
              or use Windows 11"
                 .to_owned()
         }
@@ -1274,7 +1815,7 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
 }
 
 /// The file that says this ochin-nvidia.exe (its bytes) had its first start, where
-/// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
+/// every shader was made before the game ran: `%LOCALAPPDATA%\darner\warmed\<hash>`.
 /// `None`: the exe could not be read.
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
@@ -1332,6 +1873,11 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
     }
+    // Not forced (user, 2026-11-30): a cache without made pipelines is preloaded only with
+    // `OCHIN_FIRST_START_PRELOAD=1`; otherwise only F1's PRELOAD SHADERS preloads.
+    if std::env::var("OCHIN_FIRST_START_PRELOAD").as_deref() != Ok("1") {
+        return None;
+    }
     let cfg = ochin_core::Config::load().ok()?;
     let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
     if empty && ready.preload_mark.is_some() {
@@ -1368,7 +1914,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
             format!(
                 "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
+                 or name the title's executable (`darner play <path to {GAME}>`)",
                 here.display()
             )
         })?,
@@ -1378,6 +1924,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
+    check_for_update();
     if let Some((ram, files)) = ochin_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
@@ -1387,7 +1934,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("ochin-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    for line in migrate_settings(&menu_file) {
+        println!("{line}");
+    }
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // Safe start: Shift held while starting leaves the saved picture choices out of this
+    // start (the file is not changed), so a choice the PC cannot run (4K with hardware
+    // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
+    if safe_start() {
+        menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
+        println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
+    }
     let picked = menu.iter().rev().find(|(k, _)| k == "OCHIN_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("OCHIN_PC_FSR").is_some_and(|v| v == "1");
@@ -1463,7 +2020,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // A named OCHIN_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("OCHIN_WARMUP_RESTART");
     let named_cache = std::env::var_os("OCHIN_CACHE_DIR").is_some();
-    let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };
+    // Not forced (user, 2026-11-30): only F1's PRELOAD SHADERS preloads, or
+    // `--set OCHIN_FIRST_START_PRELOAD=1` for the old first-start preload.
+    let first_start = s.get("OCHIN_FIRST_START_PRELOAD").is_some_and(|v| v == "1");
+    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
         println!("First start of this version of ochin-nvidia.exe: preloading shaders before the game starts.");
@@ -1485,7 +2045,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{note_lines}", ochin_hle::start_notice::BUILD, line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("OCHIN_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -1511,6 +2071,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 /// from 15 GB to 2 GB at once and the game ran at half speed for minutes
 /// while it read its memory back from disk. Other programs are paged out
 /// instead. Too large a number for the PC, and Windows refuses it (logged).
+/// Not with `OCHIN_RAM_TRIM` (`whole` or `soft`): a hard minimum would
+/// stop its hand-backs at that size (issue 4687).
 fn keep_ram() {
     let Some(gb) = std::env::var("OCHIN_KEEP_RAM_GB")
         .ok()
@@ -1519,6 +2081,10 @@ fn keep_ram() {
     else {
         return;
     };
+    if std::env::var("OCHIN_RAM_TRIM").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "soft")) {
+        println!("Memory: OCHIN_KEEP_RAM_GB={gb} left off, OCHIN_RAM_TRIM hands memory back instead.");
+        return;
+    }
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
@@ -1540,7 +2106,7 @@ fn keep_ram() {
     }
 }
 
-/// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+/// What a plain `darner play` puts into the environment, for `shaders`, `warm` and
 /// `preload` run on their own: several of these switches are part of the shader cache
 /// key, so translations and pipelines made without them are not the ones a start looks for.
 /// A variable already set stays as it is, and a start's `--set` is not known here (as a
@@ -1600,6 +2166,57 @@ fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
     names.filter(|k| stale_switch(k)).collect()
 }
 
+/// Whether the console window is this start's own: no other process is in it (a double
+/// click made it), or the F1 menu's restart made it (`OCHIN_MENU_PLAY` is set there, with
+/// its PowerShell in the console too). Started from a console someone is typing in, it is
+/// theirs. Asked before the settings clear the `OCHIN_...` variables.
+pub(crate) fn console_is_ours() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut ids = [0u32; 4];
+    // SAFETY: the list has the room it says.
+    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    count == 1 || std::env::var_os("OCHIN_MENU_PLAY").is_some()
+}
+
+/// The window the console is shown in: Windows Terminal's (the console's own window is
+/// hidden and owned by it), or the old console's own.
+fn console_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    // SAFETY: plain queries of windows.
+    unsafe {
+        let console = GetConsoleWindow();
+        if console.is_null() {
+            return None;
+        }
+        let top = GetAncestor(console, GA_ROOTOWNER);
+        Some(if top.is_null() { console } else { top })
+    }
+}
+
+/// The console window goes to the taskbar once the game is about to start: its lines are
+/// for reports, not for watching (they are all in the log file too). Only a console that is
+/// this start's own (`ours`, [`console_is_ours`]); `OCHIN_SHOW_CONSOLE=1` leaves it open.
+pub(crate) fn minimise_console(ours: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    if !ours || std::env::var_os("OCHIN_SHOW_CONSOLE").is_some_and(|v| v == "1") {
+        return;
+    }
+    if let Some(window) = console_window() {
+        // SAFETY: a window handle just asked for.
+        unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+    }
+}
+
+/// The console window back on the screen, for an error to be read.
+pub(crate) fn restore_console() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
+    if let Some(window) = console_window() {
+        // SAFETY: a window handle just asked for.
+        unsafe { ShowWindow(window, SW_RESTORE) };
+    }
+}
+
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
@@ -1614,9 +2231,96 @@ pub(crate) fn hold_window() {
 mod tests {
     use super::*;
 
+    /// An older settings file loses its engine switches once (if the player says yes) and
+    /// keeps every other line; a file of this version is left as it is.
+    /// The update check: only a release build is told, only of a newer release, and the
+    /// API's JSON is read for its tag.
+    #[test]
+    fn the_update_check_names_only_a_newer_release() {
+        assert_eq!(release_of("v2026.12.02.01"), Some("v2026.12.02.01"));
+        assert_eq!(release_of("v2026.12.02.01-3"), Some("v2026.12.02.01"));
+        assert_eq!(release_of("bf4cc762"), None);
+        assert_eq!(release_of("v2026.12.01.01-test"), None);
+        assert_eq!(release_of("unknown"), None);
+        assert_eq!(newer_release("v2026.12.02.01", "v2026.12.03.01"), Some("v2026.12.03.01"));
+        assert_eq!(newer_release("v2026.12.02.01-7", "v2026.12.02.02"), Some("v2026.12.02.02"));
+        assert_eq!(newer_release("v2026.12.02.01-7", "v2026.12.02.01"), None);
+        assert_eq!(newer_release("v2026.12.02.01", "v2026.12.01.02"), None);
+        assert_eq!(newer_release("bf4cc762", "v2026.12.03.01"), None);
+        let json = r#"{"id":43032,"tag_name": "v2026.12.02.01","target_commitish":"bf4c"}"#;
+        assert_eq!(tag_name(json), Some("v2026.12.02.01"));
+        assert_eq!(tag_name("{}"), None);
+        assert_eq!(tag_name(""), None);
+    }
+
+    /// #205: the PowerShell launcher takes play mode's defaults from `darner play-defaults`;
+    /// its own table must not set any of them to something else (the menu and `-More` still can).
+    #[test]
+    fn the_powershell_launcher_sets_no_play_default_differently() {
+        let script = include_str!("../../../scripts/play-nvidia.ps1");
+        let table = &script[script.find("$settings = @{").unwrap()..];
+        let table = &table[..table.find("\n}").unwrap()];
+        for line in table.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            for part in line.split(';') {
+                let Some((name, value)) = part.split_once('=') else { continue };
+                let (name, value) = (name.trim(), value.trim().trim_matches('\''));
+                if let Some((_, ours)) = SETTINGS.iter().find(|(n, _)| *n == name) {
+                    assert_eq!(value, *ours, "scripts\\play-nvidia.ps1 sets {name}={value}, play mode {name}={ours}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_settings_file_loses_its_engine_switches_once() {
+        let old = "# Saved\r\nOCHIN_MENU_RES=1440\r\nOCHIN_ALIAS_TARGETS=0\r\nOCHIN_TEX_PARK=\r\nOCHIN_AMBIENT=0.8\r\nOCHIN_RELAY=2\r\nOCHIN_TEXTURE_QUALITY=half\r\nOCHIN_PANEL_SEE=25\r\n";
+        let (new, gone) = migrated(old).unwrap();
+        assert_eq!(
+            new,
+            "# Saved\r\nOCHIN_MENU_RES=1440\r\nOCHIN_AMBIENT=0.8\r\nOCHIN_TEXTURE_QUALITY=half\r\nOCHIN_PANEL_SEE=25\r\nOCHIN_MENU_SETTINGS_VERSION=2\r\n"
+        );
+        assert_eq!(gone, ["OCHIN_ALIAS_TARGETS=0", "OCHIN_TEX_PARK=", "OCHIN_RELAY=2"]);
+        assert!(migrated(&new).is_none());
+        // Set by hand again afterwards: the player's line stays.
+        assert!(migrated(&format!("{new}OCHIN_ALIAS_TARGETS=0\r\n")).is_none());
+        // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
+        let (again, more) = migrated("OCHIN_MENU_SETTINGS_VERSION=1\r\nOCHIN_THIN=1\r\nOCHIN_MENU_RT=off\r\n").unwrap();
+        assert_eq!((again.as_str(), more), ("OCHIN_MENU_RT=off\r\nOCHIN_MENU_SETTINGS_VERSION=2\r\n", vec!["OCHIN_THIN=1".to_owned()]));
+        // Nothing to take out: only the version is added.
+        let (plain, none) = migrated("OCHIN_MENU_RES=1440\r\n").unwrap();
+        assert_eq!((plain.as_str(), none.len()), ("OCHIN_MENU_RES=1440\r\nOCHIN_MENU_SETTINGS_VERSION=2\r\n", 0));
+    }
+
+    /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
+    /// was given or `OCHIN_RT_HARDWARE=0`; the card is asked only when it could apply.
+    #[test]
+    fn ray_tracing_takes_the_cards_cores_where_it_has_them() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let mut s = map(&[("OCHIN_BVH_BUILDER", "1")]);
+        assert!(prefer_hardware_rt(&mut s, || true));
+        assert_eq!(s.get("OCHIN_HW_RT").map(String::as_str), Some("1"));
+
+        let mut s = map(&[("OCHIN_BVH_BUILDER", "1")]);
+        assert!(!prefer_hardware_rt(&mut s, || false), "a card without DXR 1.1 keeps the shaders' walk");
+        assert!(!s.contains_key("OCHIN_HW_RT"));
+
+        for given in [
+            map(&[("OCHIN_BVH_BUILDER", "1"), ("OCHIN_HW_RT", "0")]),
+            map(&[("OCHIN_BVH_BUILDER", "1"), ("OCHIN_RT_HARDWARE", "0")]),
+            map(&[("OCHIN_BVH_BUILDER", "0")]),
+            map(&[]),
+        ] {
+            let mut s = given.clone();
+            assert!(!prefer_hardware_rt(&mut s, || panic!("the card is not asked here")));
+            assert_eq!(s, given);
+        }
+    }
+
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
-        let cache = std::env::temp_dir().join(format!("victory-clear-shaders-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("darner-clear-shaders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         for (file, bytes) in [("shaders/00/a.bin", 3), ("shaders/01/b.bin", 4), ("pipelines/known-pipelines.bin", 5), ("images/title.dll", 7)] {
             let path = cache.join(file);
@@ -1634,7 +2338,7 @@ mod tests {
 
     #[test]
     fn shaders_of_another_translator_are_deleted_once() {
-        let cache = std::env::temp_dir().join(format!("victory-stale-shaders-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("darner-stale-shaders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let put = |file: &str, bytes: usize| {
             let path = cache.join(file);
@@ -1732,7 +2436,7 @@ mod tests {
     /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
     #[test]
     fn the_default_bindings_are_never_written_over_a_file_that_is_there() {
-        let home = std::env::temp_dir().join(format!("victory-default-bindings-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("darner-default-bindings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let file = home.join("bindings.ini");
@@ -1768,15 +2472,15 @@ mod tests {
 
     /// The clearing takes every `OCHIN_...` variable however it is
     /// cased, and leaves the kept paths: Windows reads the names without
-    /// case, so `victory_framegen` would answer a `OCHIN_FRAMEGEN`
+    /// case, so `darner_framegen` would answer a `OCHIN_FRAMEGEN`
     /// lookup and survive the settings.
     #[test]
-    fn a_differently_cased_victory_leftover_is_cleared_too() {
+    fn a_differently_cased_darner_leftover_is_cleared_too() {
         let names = [
             "ochin_framegen",
             "Ochin_Fps",
             "OCHIN_GAME_DIR",
-            "OTHER_VICTORY",
+            "OTHER_DARNER",
             "ochin_lowercase",
         ];
         let gone = leftovers(names.into_iter().map(String::from));
@@ -1861,13 +2565,13 @@ mod tests {
     fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
         let plain = |p: &str| without_verbatim_prefix(Path::new(p));
         assert_eq!(
-            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\C:\Games\NVIDIA\game_scarlett_master.exe"),
+            Path::new(r"C:\Games\NVIDIA\game_scarlett_master.exe")
         );
         // What `canonicalize` gives a title on a network share or mapped drive: still a share.
         assert_eq!(
-            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\UNC\nas\games\NVIDIA\game_scarlett_master.exe"),
+            Path::new(r"\\nas\games\NVIDIA\game_scarlett_master.exe")
         );
         assert_eq!(
             plain(r"D:\dump\game_scarlett_master.exe"),
@@ -1914,7 +2618,7 @@ mod tests {
 
     #[test]
     fn a_book_without_made_pipelines_is_preloaded() {
-        let dir = std::env::temp_dir().join(format!("victory-needs-pipelines-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darner-needs-pipelines-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
         // No book: nothing to make.
@@ -1924,6 +2628,60 @@ mod tests {
         std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
         assert!(!needs_pipelines(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ultra_performance_overrides_every_row() {
+        let menu = parse_menu(
+            "OCHIN_MENU_CONSOLE=series-x
+OCHIN_MENU_S_RES=720
+OCHIN_HW_RT=1
+OCHIN_AMBIENT=1
+OCHIN_LEAVE_OUT=
+OCHIN_MENU_ULTRA=1
+",
+        );
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("sdk")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(series_s);
+        assert_eq!(get("OCHIN_DLSS_MODE"), Some("performance"));
+        assert_eq!(get("OCHIN_MENU_S_RES"), Some("540"));
+        for k in ULTRA_OFF {
+            assert!(!s.contains_key(*k), "{k} still set");
+        }
+        assert_eq!(get("OCHIN_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!((get("OCHIN_VRAM_BUDGET_MB"), get("OCHIN_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
+        assert_eq!(get("OCHIN_MENU_ULTRA"), Some("1"));
+        // Off, the rows count again.
+        let (s, series_s) = settings(&options(), &parse_menu("OCHIN_MENU_ULTRA=0
+"), None);
+        assert!(!series_s && !s.contains_key("OCHIN_VRAM_BUDGET_MB"));
+        assert_eq!(s.get("OCHIN_MENU_ULTRA").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn presets_and_the_one_ray_tracing_row() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        // The preset row: ultra is ULTRA PERFORMANCE; a saved preset wins over an older ULTRA line.
+        let s = run("OCHIN_MENU_PRESET=ultra\r\n");
+        assert_eq!(get(&s, "OCHIN_VRAM_BUDGET_MB").as_deref(), Some("6144"));
+        assert_eq!(get(&s, "OCHIN_MENU_PRESET").as_deref(), Some("ultra"));
+        let s = run("OCHIN_MENU_ULTRA=1\r\nOCHIN_MENU_PRESET=max\r\n");
+        assert_eq!((get(&s, "OCHIN_VRAM_BUDGET_MB"), get(&s, "OCHIN_MENU_PRESET").as_deref()), (None, Some("max")));
+        assert_eq!(get(&run("OCHIN_MENU_ULTRA=1\r\n"), "OCHIN_MENU_PRESET").as_deref(), Some("ultra"));
+        assert_eq!(get(&run(""), "OCHIN_MENU_PRESET").as_deref(), Some("custom"));
+        // RAY TRACING: one of the two switches, never both, over the older lines.
+        let s = run("OCHIN_HW_RT=1\r\nOCHIN_MENU_RT=software\r\n");
+        assert_eq!((get(&s, "OCHIN_BVH_BUILDER").as_deref(), get(&s, "OCHIN_HW_RT")), (Some("1"), None));
+        let s = run("OCHIN_BVH_BUILDER=1\r\nOCHIN_MENU_RT=hardware\r\n");
+        assert_eq!((get(&s, "OCHIN_BVH_BUILDER"), get(&s, "OCHIN_HW_RT").as_deref()), (None, Some("1")));
+        let s = run("OCHIN_BVH_BUILDER=1\r\nOCHIN_MENU_RT=off\r\n");
+        assert_eq!((get(&s, "OCHIN_BVH_BUILDER"), get(&s, "OCHIN_HW_RT")), (None, None));
+        // Not saved: an older file's line stands, and the row shows it.
+        assert_eq!(get(&run("OCHIN_HW_RT=1\r\n"), "OCHIN_MENU_RT").as_deref(), Some("hardware"));
+        assert_eq!(get(&run("OCHIN_BVH_BUILDER=1\r\n"), "OCHIN_MENU_RT").as_deref(), Some("software"));
+        assert_eq!(get(&run(""), "OCHIN_MENU_RT").as_deref(), Some("off"));
     }
 
     #[test]
@@ -2106,7 +2864,7 @@ OCHIN_MENU_S_RES=360
     #[test]
     fn an_explicit_texture_room_limit_is_not_marked_as_a_frame_generation_reserve() {
         let mut o = options();
-        o.more = vec!["OCHIN_TEXTURE_ROOM_PERCENT=92".to_owned()];
+        o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
         assert_eq!(s.get("OCHIN_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("OCHIN_FRAMEGEN_ROOM_RESERVE"));
@@ -2166,7 +2924,7 @@ OCHIN_MENU_S_RES=360
         assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3000 Ada Generation Laptop GPU"));
     }
 
-    /// `victory shader-model`'s answer is read as the model and the card asked, so that a
+    /// `darner shader-model`'s answer is read as the model and the card asked, so that a
     /// refusal names the card it measured (#1035); an answer without a card line still reads.
     #[test]
     fn the_shader_model_answer_names_its_card() {

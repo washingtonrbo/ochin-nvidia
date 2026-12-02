@@ -89,7 +89,7 @@ card tens of milliseconds a pass (`shadow.rs:180-187`).
   Application Control policy has blocked this file" (error 4551) for the
   built `ochin-nvidia.exe`, and for the test programs of `ochin-loader` and
   `xtask`. That is a security setting of the PC and was left alone. It
-  rules out `victory replay`, `victory upscaler-check` and the in-place
+  rules out `darner replay`, `darner upscaler-check` and the in-place
   probe here until the program is allowed or signed.
 - **Reddit could not be read**: both the search tool and the browser refuse
   the site. The outside sources are GitHub: Marvisak/VIctory issues and
@@ -504,7 +504,7 @@ Radeon 680M) wants a host check that this tree does not make: nothing reads
 **U6. Finer hashes.** 98 MB fetched for 16 MB put. A piece of 64 KiB with
 4 KiB sub-hashes would fetch what changed. It costs card time in a pass
 whose time is "the time of one piece however few its pieces are"
-(`host.rs:2659`), so it wants `victory replay --skip-hash-passes` as the
+(`host.rs:2659`), so it wants `darner replay --skip-hash-passes` as the
 judge. While there: both launchers set `OCHIN_RELAY_COPY=1`, and
 `host/torn.rs:9-13` describes a piece fetched on the copy queue keeping
 "the bytes from in between"; `OCHIN_FETCH_CHECK` is off. Either the
@@ -601,7 +601,7 @@ newest frame is, in effect, waiting for the card's whole backlog
    thirds of outdoor translation in descriptor tables, this is the list
    threads' first lever.
 
-No test drives `Host::submit` end to end. `victory replay` sends recorded
+No test drives `Host::submit` end to end. `darner replay` sends recorded
 host lists and times the card; it does not prepare anything
 (`docs/replay.md:44-47`). A bench on the software adapter with
 `Shadow::unbacked` and `host.new_list()`, reading the split counters
@@ -812,7 +812,7 @@ from the code.
 3. **Any change to the translator retranslates everything.** `build.rs`
    hashes every file under `ochin-shader/src`, tests included, with
    `Cargo.lock` and `rust-toolchain.toml` (`build.rs:23-43`). A test edit
-   voids every cached translation and `victory warm`'s list of what is
+   voids every cached translation and `darner warm`'s list of what is
    done. And the list of switches in the cache's key was kept by hand and
    omitted `OCHIN_LOOPS_WAVE`, `OCHIN_LDS_FIRST_INIT` and
    `OCHIN_LDS_INIT_HOIST`, so a run with one of them set was served what
@@ -829,7 +829,7 @@ from the code.
 
 ### 7.3 Ray tracing was served the wrong shaders
 
-Found while fixing the key, and worse than a stall. `victory play` sets
+Found while fixing the key, and worse than a stall. `darner play` sets
 `OCHIN_BVH_MISS=1` in every run: rays miss every node, because without
 the title's structure builder there are no structures to walk. The F1
 menu's RAY TRACING sets `OCHIN_BVH_BUILDER=1` beside it, and the
@@ -965,8 +965,8 @@ Windows 11 26300, RTX 5080 16 GB, driver 617.42, Rust 1.98.1, release.
 
 | Crate | Passed | Failed | Ignored |
 |---|---|---|---|
-| victory (unit) | 28 | 0 | 0 |
-| victory (`tests/census.rs`) | 0 | 2 | 0 |
+| darner (unit) | 28 | 0 | 0 |
+| darner (`tests/census.rs`) | 0 | 2 | 0 |
 | ochin-core | 16 | 0 | 0 |
 | ochin-formats | 47 | 0 | 5 |
 | ochin-game | 4 | 0 | 0 |
@@ -1117,7 +1117,7 @@ program, which Windows also refused).
 
 | Crate | Passed | Failed | Ignored |
 |---|---|---|---|
-| victory | 29 and 2 | 0 | 0 |
+| darner | 29 and 2 | 0 | 0 |
 | ochin-core | 16 | 0 | 0 |
 | ochin-formats | 57 | 0 | 5 |
 | ochin-game | 4 | 0 | 0 |
@@ -1161,16 +1161,16 @@ In this repository: `README.md`, `docs/findings.md`,
 `docs/README-fxceless.md`, `docs/replay.md`, and the comments of the files
 named.
 
-Upstream, [Marvisak/VIctory](https://github.com/Marvisak/VIctory):
-[407](https://github.com/Marvisak/VIctory/issues/407) one address space;
-[1905](https://github.com/Marvisak/VIctory/issues/1905) remaps under in-place memory;
-[2583](https://github.com/Marvisak/VIctory/issues/2583) copy back on touch, with the first-touch count;
-[2584](https://github.com/Marvisak/VIctory/issues/2584) hosts with one pool;
-[3028](https://github.com/Marvisak/VIctory/issues/3028) card time in ordinary draws;
-[3102](https://github.com/Marvisak/VIctory/pull/3102) the shared pool simulated in video memory;
-[3118](https://github.com/Marvisak/VIctory/pull/3118) lazy copy-back, closed as a null result;
-[3312](https://github.com/Marvisak/VIctory/pull/3312) copies in video memory;
-[3703](https://github.com/Marvisak/VIctory/issues/3703) the five-track plan and its replies.
+Upstream, Marvisak/VIctory:
+407 one address space;
+1905 remaps under in-place memory;
+2583 copy back on touch, with the first-touch count;
+2584 hosts with one pool;
+3028 card time in ordinary draws;
+3102 the shared pool simulated in video memory;
+3118 lazy copy-back, closed as a null result;
+3312 copies in video memory;
+3703 the five-track plan and its replies.
 
 Forks: [fever308/victory-corgi](https://github.com/fever308/victory-corgi)
 (`OCHIN_LAZY_BACK`, `OCHIN_REBAR`),

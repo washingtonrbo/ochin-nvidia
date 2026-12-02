@@ -51,7 +51,7 @@ Both runs used `ochin-nvidia.exe` on its own (Series X, native 1440p, DLSS Quali
 | `OCHIN_TEXTURE_ROOM_PERCENT=84` | the launcher's 80 keeps a fifth of the card's budget for frame generation, sized for a 12 GB card; it needs about 2 GB, so a 16 GB card keeps 2.4 GB and gives the rest to textures |
 | Series X at native 1440p, DLSS Quality, no frame cap | the monitor is 2560x1440 at 240 Hz |
 | Makes the window borderless full screen 15 s after the game's log shows frames being presented, and again after an F1 restart (done 3 s after the window appeared, a start froze in its DirectStorage set-up; `-NoFullscreen` leaves the window alone) | the layer fits its window inside the screen (2488x1400 here), which scales a 2560x1440 picture down; full screen shows it pixel for pixel. Frame generation also needs the window in focus |
-| Writes a summary after each run and a line in `%LOCALAPPDATA%\victory\rig-runs.csv` | so a change of settings can be measured, not guessed |
+| Writes a summary after each run and a line in `%LOCALAPPDATA%\darner\rig-runs.csv` | so a change of settings can be measured, not guessed |
 
 The settings go to `ochin-nvidia.exe play` as options and `--set` switches, so the F1 menu's SAVE AND
 RESTART keeps them. What the F1 menu saved still wins over the options, as at every start.
@@ -129,7 +129,7 @@ fast-core preference (see above for those).
 
 | Option | What |
 |---|---|
-| `-Exe`, `-Victory` | the title's exe and ochin-nvidia.exe; remembered in `%LOCALAPPDATA%\victory\rig-launcher.json` |
+| `-Exe`, `-Darner` | the title's exe and ochin-nvidia.exe; remembered in `%LOCALAPPDATA%\darner\rig-launcher.json` |
 | `-Check` | checks, settings and the command, nothing started |
 | `-Summary [-Log <file>]` | a run's summary only |
 | `-Cores layer` / `pcores` | see above |

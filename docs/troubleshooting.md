@@ -2,7 +2,7 @@
 
 The questions asked most often in the issues, with the answers given there.
 Before opening a new issue, update to the
-[latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest)
+[latest release](https://github.com/washingtonrbo/ochin-nvidia/releases/latest)
 and look for your error below. Many crashes reported on older releases are
 already fixed.
 
@@ -12,12 +12,12 @@ Attach **both** logs from the run that went wrong. Without them we can only
 guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get
 there.
 
-- **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
-  `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path
+- **The play log**, in `%LOCALAPPDATA%\darner\logs\`: the newest
+  `ochin-nvidia-play-<date>-<time>-<number>.log`. The window shows its path
   on the `Log: ...` line at the start.
-- **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and
-  the newest `victory-<date>-<time>-<number>.crash.log` in
-  `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if there is one from that run.
+- **The crash log**: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and
+  the newest `darner-<date>-<time>-<number>.crash.log` in
+  `%LOCALAPPDATA%\Darner\data\<title id>\temp\` if there is one from that run.
 
 Also say:
 
@@ -44,7 +44,7 @@ Microsoft's Direct3D 12 runtime that was not there.
   version 1.614 (the fixes in .4 and .5 did not take effect). From .6 on, the
   exe asks for the version that is actually there: that of the `D3D12` folder
   beside it, or Windows' own.
-- A `D3D12` folder from a repack or another guide (1.618, 1.620) is fine with
+- A `D3D12` folder from another guide (1.618, 1.620) is fine with
   .6 or later.
 
 ### Crash at `+0xb5a5f8` on Windows 10
@@ -141,8 +141,8 @@ offline local user, and the game carries on.
 - run `ochin-nvidia.exe get-dlss` (NVIDIA's DLSS and frame generation files) or
   `ochin-nvidia.exe get-fsr` (AMD's FSR 3 files) from a command prompt in the
   folder with `ochin-nvidia.exe`;
-- or delete the `declined` file in `%LOCALAPPDATA%\victory\nvidia-sdk\` or
-  `%LOCALAPPDATA%\victory\amd-fidelityfx\`, and start again to be asked once
+- or delete the `declined` file in `%LOCALAPPDATA%\darner\nvidia-sdk\` or
+  `%LOCALAPPDATA%\darner\amd-fidelityfx\`, and start again to be asked once
   more.
 
 ### `NGX evaluate feature failed 0xbad00005`
@@ -156,8 +156,8 @@ still there with DLSS off (F1 menu).
 ### "1440p output error"
 
 The 1440p setting patches the game for a 1440p output. It only works with the
-unmodified retail `game_scarlett_master.exe` of v1.0.2.1. Copying a file
-doesn't change it, but some repacks ship a modified exe. Use the original exe
+unmodified retail `game_scarlett_master.exe`. Copying a file
+doesn't change it, but a modified exe does not match. Use the original exe
 from your own copy of the game.
 
 ### Black areas, freezes or low-resolution textures on an 8 GB card
@@ -187,11 +187,11 @@ Fixed in v2026.11.27.4 (PR #58). Update to the latest release.
 Set `OCHIN_HOME` to another folder once, in a command prompt:
 
 ```
-setx OCHIN_HOME D:\victory
+setx OCHIN_HOME D:\darner
 ```
 
 Then start `ochin-nvidia.exe` from a new window. Settings, saves, caches, logs and
-downloads go to that folder instead of `%LOCALAPPDATA%\victory`. To keep what
+downloads go to that folder instead of `%LOCALAPPDATA%\darner`. To keep what
 you have, move that folder's contents there first.
 
 ## Lines in the log that are normal

@@ -706,7 +706,7 @@ pub extern "C" fn curl_url_get(u: *mut Url, what: c_int, out: *mut *mut c_char, 
 // Versions.
 
 pub extern "C" fn curl_version() -> *const c_char {
-    c"libcurl/7.76.0 (VIctory, offline)".as_ptr()
+    c"libcurl/7.76.0 (Darner, offline)".as_ptr()
 }
 
 /// `curl_version_info_data` up to `CURLVERSION_SIXTH`: the version, no SSL,

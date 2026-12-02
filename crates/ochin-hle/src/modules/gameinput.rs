@@ -28,7 +28,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from AnyXboxX's VIctory copy);
+// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from AnyXboxX's Darner copy);
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
@@ -36,7 +36,7 @@ mod playstation;
 #[cfg(any(windows, test))]
 mod generic;
 
-/// `victory pads`: the pads XInput lists, then what each generic HID pad
+/// `darner pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `OCHIN_PAD_BUTTONS`).
 #[cfg(windows)]
 pub fn monitor_pads(seconds: u64) {
@@ -333,6 +333,49 @@ mod padtape {
     }
 }
 
+/// The pads an outside tool sets through the remote block
+/// (`OCHIN_REMOTE`, `ochin_gpu::remote`), over what the host and a
+/// replayed tape gave. Runs in [`Hub::poll`], on the layer's poll thread
+/// every [`POLL`], and once on the thread that starts the hub (`Hub::start`
+/// polls before it spawns the loop; that first call may open the block): a
+/// record reaches the title within one poll, not at a fixed point of its
+/// frame. Nothing without the switch.
+///
+/// True while any slot is scripted (mode 1): [`State::poll`] then keeps
+/// the captured mouse out of the stand-in pad's look, so a real mouse
+/// cannot replace a scripted stick or trigger. The look is the one source
+/// a pads-only run did not merge before upstream moved the mouse filter;
+/// the keys' stand-in pad and the overlay are still merged in one-pad mode,
+/// as they always were (see `remote`'s Pads paragraph).
+#[cfg(windows)]
+fn remote_pads(pads: &mut [Option<PadState>; PADS]) -> bool {
+    use ochin_gpu::remote::{self, Slot};
+    const _: () = assert!(remote::PADS == PADS);
+    let Some(slots) = remote::poll_pads() else {
+        return false;
+    };
+    let mut scripted = false;
+    for (pad, slot) in pads.iter_mut().zip(slots) {
+        match slot {
+            Slot::Real => {}
+            Slot::Empty => *pad = None,
+            Slot::Scripted(r) => {
+                scripted = true;
+                *pad = Some(PadState {
+                    buttons: r.buttons,
+                    left_trigger: r.left_trigger,
+                    right_trigger: r.right_trigger,
+                    left_x: r.left_x,
+                    left_y: r.left_y,
+                    right_x: r.right_x,
+                    right_y: r.right_y,
+                })
+            }
+        }
+    }
+    scripted
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -419,11 +462,48 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// `OCHIN_KEY_STICK_MENU` (0.1..1.0, unset/invalid = 0.5; 1 = the full push, as before; F1 MAP KEY SPEED, live):
+/// while a menu, the map or the pause screen is up (`in_menu`), the sticks that KEYS push
+/// (WASD, the Look keys) are multiplied by `factor`, so the map selection moves slower; on
+/// foot they stay full. `scale_right`: the right stick comes from keys too (false for the
+/// legacy sampler, where it is the mouse). Triggers, buttons and real gamepads are not touched.
+fn scale_key_sticks(mut pad: PadState, factor: f32, in_menu: bool, scale_right: bool) -> PadState {
+    if !in_menu {
+        return pad;
+    }
+    let f = if factor.is_finite() { factor.clamp(0.1, 1.0) } else { 1.0 };
+    pad.left_x *= f;
+    pad.left_y *= f;
+    if scale_right {
+        pad.right_x *= f;
+        pad.right_y *= f;
+    }
+    pad
+}
+
+fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+    let factor = ochin_gpu::key_stick_menu();
+    if factor >= 1.0 {
+        return pad;
+    }
+    scale_key_sticks(pad, factor, crate::mousehook::is_menu_or_paused(), scale_right)
+}
+
+
+/// Whether a held key `held` is the key a binding names (`bound`): the same key, or the
+/// left or right one of a binding to plain Shift, Ctrl or Alt. The keyboard is read by its
+/// left and right keys only, so `A = Shift` in `bindings.ini` matched nothing, and the
+/// table's own button for Left Ctrl (the right stick's click, look behind) fired with it
+/// (codeberg #57).
+fn same_key(bound: u8, held: u8) -> bool {
+    bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
-        return state;
+        return scale_key_sticks_live(state, false);
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -441,7 +521,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let bound = mnk::bound_buttons();
     #[cfg(not(windows))]
     let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
+    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -451,7 +531,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+        if keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
@@ -466,15 +546,18 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
         )
     };
-    PadState {
-        buttons,
-        left_trigger,
-        right_trigger,
-        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
-        left_y,
-        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
-        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
-    }
+    scale_key_sticks_live(
+        PadState {
+            buttons,
+            left_trigger,
+            right_trigger,
+            left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+            left_y,
+            right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+            right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+        },
+        true,
+    )
 }
 
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
@@ -898,19 +981,25 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, overlay) = {
+        let (pads, keys, mouse, overlay, scripted) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
+            // An outside tool's pads (`OCHIN_REMOTE`), on this poll thread.
+            #[cfg(windows)]
+            let scripted = remote_pads(&mut pads);
+            #[cfg(not(windows))]
+            let scripted = false;
             let keys = source.keys();
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);
-            (pads, keys, mouse, overlay)
+            (pads, keys, mouse, overlay, scripted)
         };
         let routing = InputRouting {
             one_pad: self.one_pad,
             pads_only: pads_only(),
             menu_open: ochin_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+            scripted,
         };
         let events = self
             .state()
@@ -957,6 +1046,8 @@ struct InputRouting {
     one_pad: bool,
     pads_only: bool,
     menu_open: bool,
+    /// A `OCHIN_REMOTE` pad record is the pad in some slot (mode 1).
+    scripted: bool,
 }
 
 impl State {
@@ -972,8 +1063,9 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // Captured mouse motion can drive the stand-in gamepad while GameInput exposes only
-        // controller devices. A missing capture or an open menu resets the look.
-        let look = self.look.pad(mouse.filter(|_| !routing.menu_open), &LOOK);
+        // controller devices. A missing capture, an open menu or a scripted
+        // remote pad resets the look.
+        let look = self.look.pad(mouse.filter(|_| !routing.menu_open && !routing.scripted), &LOOK);
         let visible_mouse = mouse.filter(|_| !routing.pads_only);
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
@@ -4140,7 +4232,7 @@ mod host {
         STARTED.call_once(|| {
             let Some(path) = std::env::var_os("OCHIN_KEYS_FILE") else { return };
             tracing::info!(file = %std::path::Path::new(&path).display(), "keys are read from a file as it grows (OCHIN_KEYS_FILE)");
-            let _ = std::thread::Builder::new().name("victory-keys-file".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("darner-keys-file".into()).spawn(move || {
                 // Skip what is there already.
                 let mut at = std::fs::metadata(&path).map_or(0, |m| m.len());
                 let mut rest = String::new();
@@ -4360,6 +4452,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    fn keys_pad() -> PadState {
+        PadState { buttons: 7, left_trigger: 1.0, right_trigger: 1.0, left_x: 1.0, left_y: -1.0, right_x: 1.0, right_y: 1.0 }
+    }
+
+    #[test]
+    fn key_stick_scale_identity_halves_clamps_and_spares_the_rest() {
+        let p = keys_pad();
+        assert_eq!(scale_key_sticks(p, 1.0, true, true), p);
+        assert_eq!(scale_key_sticks(p, 0.5, false, true), p, "not in a menu");
+        let h = scale_key_sticks(p, 0.5, true, true);
+        assert_eq!((h.left_x, h.left_y, h.right_x, h.right_y), (0.5, -0.5, 0.5, 0.5));
+        assert_eq!((h.buttons, h.left_trigger, h.right_trigger), (7, 1.0, 1.0));
+        assert_eq!(scale_key_sticks(p, 0.0, true, true).left_x, 0.1);
+        assert_eq!(scale_key_sticks(p, 5.0, true, true).left_x, 1.0);
+        assert_eq!(scale_key_sticks(p, f32::NAN, true, true), p);
+        // legacy sampler: the right stick is the mouse and stays
+        let l = scale_key_sticks(p, 0.5, true, false);
+        assert_eq!((l.left_x, l.right_x, l.right_y), (0.5, 1.0, 1.0));
+        // a half-pushed gamepad-like value scales by the same factor (a pad is never passed in)
+        let g = PadState { left_x: 0.4, ..PadState::default() };
+        assert_eq!(scale_key_sticks(g, 0.5, true, true).left_x, 0.2);
+    }
     use crate::HleResolver;
     use crate::HostPolicy;
     use ochin_loader::Provenance;
@@ -4771,7 +4886,7 @@ mod tests {
         let (hub, _) = fake_with(true);
         let mut raw_mouse = MouseState::default();
         let poll = |sample, menu_open, pads, one_pad| {
-            let routing = InputRouting { one_pad, pads_only: true, menu_open };
+            let routing = InputRouting { one_pad, pads_only: true, menu_open, scripted: false };
             hub.state().poll(&hub.devices, routing, pads, vec![key(b'W')], sample, PadOverlay::default());
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
             assert_eq!(current(hub, KEYBOARD_KIND, KEYBOARD), Err(DEVICE_DISCONNECTED));

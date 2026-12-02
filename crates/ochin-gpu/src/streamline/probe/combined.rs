@@ -301,7 +301,7 @@ pub(super) fn split_token() -> bool {
 
 /// Process memory counters: (private commit, peak private commit, peak working set) in bytes.
 pub(super) fn process_memory() -> Option<(usize, usize, usize)> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a structure of the size given.

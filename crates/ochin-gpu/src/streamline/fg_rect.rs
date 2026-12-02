@@ -225,6 +225,21 @@ fn row_uniform(row: &[u8], stride: u32, compare: u32) -> bool {
     row.len() >= stride && compare > 0 && row.chunks_exact(stride).all(|c| c[..compare] == row[..compare])
 }
 
+/// The bytes of the read-back buffer that holds depth at 0 and the motion
+/// vectors after it (at `motion_offset`): the motion vectors' own bytes
+/// (`motion_bytes`, `GetCopyableFootprints`' total, which leaves out the
+/// base offset) past where they start.
+///
+/// Sized by `motion_bytes` alone, the buffer was the motion vectors' size
+/// and both copies ran past its end: the D3D12 debug layer's
+/// "PlacedFootprint extends past the end of the buffer" (depth 960x540 at a
+/// row pitch of 4,096 needs 2,211,584 bytes; the buffer had 2,073,600), and
+/// the list failed to close with E_INVALIDARG on the first frame-generation
+/// frame with `OCHIN_FG_RECT=auto` (RTX 2070 SUPER, 2026-12-02).
+fn read_back_size(motion_offset: u64, motion_bytes: u64) -> u64 {
+    align(motion_offset + motion_bytes, 512)
+}
+
 fn align(v: u64, to: u64) -> u64 {
     v.div_ceil(to) * to
 }
@@ -395,7 +410,7 @@ impl Bars {
         let (mfoot, mend, _) = layout_of(&md, align(dend, 512));
         // (The depth plane of a depth-stencil format is 4 bytes a texel in the buffer, or 8: what the footprint says.)
         let dbpp = if dd.Width > 0 && drow >= dd.Width { (drow / dd.Width) as u32 } else { dbpp_nominal };
-        let size = align(mend, 512);
+        let size = read_back_size(mfoot.Offset, mend);
         let index = self.frame as usize % SLOTS;
         if self.slots.get(index).is_none_or(|s| s.size != size) {
             let Some(buffer) = host.read_back_buffer(size) else { return };
@@ -672,6 +687,19 @@ mod tests {
         assert!(!row_uniform(&[1, 2, 3, 4, 9, 9, 9, 9, 1, 2, 3, 5, 9, 9, 9, 9], 8, 4));
         // The same plane as 4-byte texels.
         assert!(row_uniform(&[1, 2, 3, 4, 1, 2, 3, 4], 4, Texel::Depth32Stencil.depth_bytes()));
+    }
+
+    /// The read-back buffer holds depth and then the motion vectors.
+    #[test]
+    fn read_back_holds_both() {
+        // 960x540: depth at a row pitch of 4,096 (2,211,584 bytes), motion
+        // vectors (R16G16) after it at 3,840 a row (2,073,600 bytes).
+        let depth = 4096 * 539 + 3840;
+        let motion_offset = align(depth, 512);
+        let size = read_back_size(motion_offset, 3840 * 540);
+        assert!(size >= depth);
+        assert!(size >= motion_offset + 3840 * 540);
+        assert_eq!(size % 512, 0);
     }
 
     #[test]

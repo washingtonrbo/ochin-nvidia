@@ -351,6 +351,7 @@ dependencies = [
  "ochin-formats",
  "ochin-pipeline",
  "ochin-shader",
+ "ochin-simd",
  "tempfile",
  "tracing",
  "windows",
@@ -367,6 +368,7 @@ dependencies = [
  "ochin-gpu",
  "ochin-loader",
  "ochin-pe",
+ "ochin-simd",
  "opus-pure",
  "tempfile",
  "tracing",
@@ -439,6 +441,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "ochin-simd"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

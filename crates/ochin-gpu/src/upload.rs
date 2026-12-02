@@ -78,7 +78,7 @@ const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// `VirtualAlloc2` in [4 GiB, 2^37): its address, or the error.
 fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
     // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
@@ -130,7 +130,7 @@ const EARLY_PIECE: usize = 64 << 20;
 
 /// Reserves [`EARLY`]; once, as early as the host is made.
 pub(crate) fn reserve_early() {
-    use windows_sys::Win32::System::Memory::MEM_RESERVE;
+    use crate::memcalls::sys::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let builder = std::env::var_os("OCHIN_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -155,7 +155,7 @@ pub(crate) fn reserve_early() {
 
 /// A whole [`EARLY`] piece, committed, for a request of its size.
 fn from_early(len: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    use crate::memcalls::sys::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     if len != EARLY_PIECE {
         return None;
     }
@@ -190,7 +190,7 @@ static POOL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Reserves the pool (address space only, nothing committed). Called first
 /// thing in `main`; [`reserve`] does it otherwise.
 pub fn reserve_space() {
-    use windows_sys::Win32::System::Memory::MEM_RESERVE;
+    use crate::memcalls::sys::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // `OCHIN_UPLOAD_SPACE=0`: no pool; every arena is a reservation of
@@ -210,7 +210,7 @@ pub fn reserve_space() {
 
 /// `len` bytes of the pool committed, from the first piece with room.
 fn from_pool(len: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    use crate::memcalls::sys::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     static TOLD: std::sync::Once = std::sync::Once::new();
     let len = len.div_ceil(BLOCK).checked_mul(BLOCK)?;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +260,7 @@ fn search_after_backoff<T>(
 /// watchdog).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+    use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE};
     static FAILED_AT_MS: Mutex<u64> = Mutex::new(0);
     static FAILURES: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();

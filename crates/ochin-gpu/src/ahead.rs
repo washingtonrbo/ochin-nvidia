@@ -23,8 +23,24 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
-/// Kept in store once the first lot is made.
-const KEPT: usize = 1024;
+/// Kept in store once the first lot is made (`OCHIN_BUFFERS_KEPT=<n>`;
+/// 1024 by default, at most 16384).
+fn kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("OCHIN_BUFFERS_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).min(16384))
+}
+
+/// The share of the card's budget (hundredths) under which the store goes on
+/// making buffers on the card (`OCHIN_AHEAD_CARD_PCT`; 70 by default).
+/// With the texture queue filling the card to 95% the store was never
+/// filled again once a world had loaded at 70: every title buffer of 64 KiB
+/// asked for while driving was made when asked for, in the frame (an RTX
+/// 5090 run: the frames over 100 ms came with 35 such buffers a second
+/// against 6 in the others). The title's own copies are let up to 97%.
+fn card_pct() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("OCHIN_AHEAD_CARD_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(70).clamp(10, 97))
+}
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -66,7 +82,7 @@ fn first() -> usize {
 /// [`SIZE`], as until run v1q of 2026-11-27, it was 46 s into the run and 2 s before that
 /// frame: 1,806 of its 3,674 buffers were still made when asked for).
 ///
-/// Not at the first buffer of ours of any kind: the tools make such buffers too, and `victory
+/// Not at the first buffer of ours of any kind: the tools make such buffers too, and `darner
 /// warm` starts a process for every 40 pipelines. With 4,096 buffers made in each of them it
 /// compiled 18 pipelines a second in place of 350 (2026-11-27, 88,604 pipelines).
 pub(crate) fn start() {
@@ -75,7 +91,7 @@ pub(crate) fn start() {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if std::thread::Builder::new().name("victory-ahead".into()).spawn(fill).is_err() {
+        if std::thread::Builder::new().name("darner-ahead".into()).spawn(fill).is_err() {
             tracing::warn!("no thread for the buffers made ahead: each is made when it is asked for");
         }
     });
@@ -130,7 +146,7 @@ fn card_pressure(was: bool, budget: u64, used: u64) -> bool {
 }
 
 fn system_commit_free() -> Option<u64> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use crate::memcalls::ps::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     let mut info = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
@@ -140,6 +156,35 @@ fn system_commit_free() -> Option<u64> {
         return None;
     }
     Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
+}
+
+/// With `OCHIN_AHEAD_CARD_KEEP=<n>` (unset: as before, the store refills
+/// to [`kept`] and keeps what it has), once the first lot is made the store
+/// on the card is kept to what is taken: twice the most taken in one second
+/// of the last [`RATE_SECONDS`], at least `n`, at most [`kept`]; what is
+/// past that goes once a second. The card ledger's "ahead-store" held
+/// 57-256 MB of them, 900-4,000 buffers of 64 KiB, with the card over its
+/// budget (2026-11-30, RTX 5070, Series X 1440p). They were never handed
+/// out: nothing reads them.
+fn card_keep_floor() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("OCHIN_AHEAD_CARD_KEEP").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        if let Some(n) = n {
+            tracing::info!(floor = n, "buffers made ahead on the card are kept to what is taken (OCHIN_AHEAD_CARD_KEEP)");
+        }
+        n
+    })
+}
+
+/// The seconds [`card_keep`] looks back over.
+const RATE_SECONDS: usize = 8;
+
+/// How many buffers the card's store keeps: twice the most of `taken` (one
+/// count a second), at least `floor`, at most `most`.
+fn card_keep(floor: usize, taken: &[usize], most: usize) -> usize {
+    let busiest = taken.iter().copied().max().unwrap_or(0);
+    busiest.saturating_mul(2).max(floor).min(most.max(floor))
 }
 
 fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
@@ -153,7 +198,7 @@ fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
 }
 
 /// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
-/// in store. Never starts [`fill`], so tools like `victory warm` do not spawn it.
+/// in store. Never starts [`fill`], so tools like `darner warm` do not spawn it.
 pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
     if first() == 0 || !CARD_WANTED.load(Ordering::Relaxed) {
         return None;
@@ -181,12 +226,19 @@ impl RetryGate {
 }
 
 fn fill() {
-    crate::cores::keep_off_the_frames_cores("victory-ahead");
+    crate::cores::keep_off_the_frames_cores("darner-ahead");
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+        // Below normal by default; `OCHIN_AHEAD_NORMAL=1`: normal, so a
+        // busy frame's threads do not starve the refill while a scene streams.
+        let priority = if std::env::var_os("OCHIN_AHEAD_NORMAL").is_some_and(|v| v == "1") {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            THREAD_PRIORITY_BELOW_NORMAL
+        };
         // SAFETY: this thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
     // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;
@@ -209,7 +261,30 @@ fn fill() {
     let mut sampled = None::<std::time::Instant>;
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
+    // (`OCHIN_AHEAD_CARD_KEEP`: what the card's store keeps, once the first
+    // lot is made; the takes of the last seconds; when they were last looked at.)
+    let mut card_want = want;
+    let mut taken_ring = std::collections::VecDeque::<usize>::with_capacity(RATE_SECONDS);
+    let mut taken_before = 0usize;
+    let mut looked = Instant::now();
     loop {
+        if said
+            && let Some(floor) = card_keep_floor()
+            && looked.elapsed() >= Duration::from_secs(1)
+        {
+            looked = Instant::now();
+            let taken = TAKEN[1].load(Ordering::Relaxed);
+            if taken_ring.len() == RATE_SECONDS {
+                taken_ring.pop_front();
+            }
+            taken_ring.push_back(taken.saturating_sub(taken_before));
+            taken_before = taken;
+            card_want = card_keep(floor, taken_ring.make_contiguous(), want);
+            trim_idle(&CARD, card_want);
+        } else if !said {
+            card_want = want;
+            taken_before = TAKEN[1].load(Ordering::Relaxed);
+        }
         if adaptive && sampled.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             let physical = crate::host::available_physical_ram();
             let commit = system_commit_free();
@@ -239,10 +314,10 @@ fn fill() {
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * card_pct());
         let (more_shared, more_card) = (
             shared < want && !ram_high,
-            card < want && card_room && !ram_high && !card_high,
+            card < card_want && card_room && !ram_high && !card_high,
         );
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
@@ -256,9 +331,10 @@ fn fill() {
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    first().min(kept())
                 );
-                want = first().min(KEPT);
+                want = first().min(kept());
+                card_want = want;
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
@@ -285,6 +361,7 @@ fn fill() {
             let made = host.uav_buffer_now(SIZE);
             card_retry.completed(Instant::now(), made.is_some());
             if let Some(buffer) = made {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::AheadStore);
                 CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
             }
         }
@@ -323,6 +400,19 @@ mod tests {
         assert!(card_pressure(true, 1000, 700));
         assert!(!card_pressure(true, 1000, 649));
         assert!(card_pressure(false, 0, 0));
+    }
+
+    #[test]
+    fn the_card_store_keeps_twice_the_busiest_second_between_its_floor_and_its_most() {
+        // Nothing taken: the floor.
+        assert_eq!(card_keep(64, &[], 1024), 64);
+        assert_eq!(card_keep(64, &[0, 0, 0], 1024), 64);
+        // Twice the busiest of the seconds looked at.
+        assert_eq!(card_keep(64, &[10, 200, 35], 1024), 400);
+        // Never past the most kept, unless the floor asks for more.
+        assert_eq!(card_keep(64, &[900], 1024), 1024);
+        assert_eq!(card_keep(2048, &[900], 1024), 2048);
+        assert_eq!(card_keep(0, &[usize::MAX], 1024), 1024);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 > description of upstream, the commands and the debugging switches. What it says of
 > speed and state is of that fork and another PC; this fork: [README](../README.md).
 
-# VIctory fork (work in progress)
+# Darner fork (work in progress)
 
-A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
+A work-in-progress fork of VIctory, a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. This fork follows upstream
 `main` and adds fixes aimed at one goal: getting the game's world to render
@@ -16,18 +16,18 @@ developer or publisher.
 
 ## Credits
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
+- **VIctory** by Marvisak and its
   contributors is the base of everything here: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler. Licensed
   GPL-3.0-or-later; so is this fork. Upstream's history is kept intact below
   the single commit that carries this fork's changes.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
+  another layer. Fixes inspired by it were written anew in Darner's code.
 - The guard over every view of a memory page is code by **myokex**
-  ([victory-amd](https://github.com/myokex/victory-amd), commit `c6dc4d8`), which
+  (darner-amd, commit `c6dc4d8`), which
   adapts pull request #115 here by Spexivus, its correction by joroyt and a part of
-  VIctory #1122 by tightfall. The read-beside fix for kernel reads into title
+  Darner #1122 by tightfall. The read-beside fix for kernel reads into title
   memory is by **Joshua Odom** (commit `10ea38e` of the same fork family). Both
   are carried here unchanged apart from one merge conflict.
 - This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
@@ -108,7 +108,7 @@ use):
   (`OCHIN_CARD_ROOM_FOR_BUFFERS=1`, off).
 
 Tools and diagnostics:
-- `victory translate <shader file> --warm all --jobs N` translates every
+- `darner translate <shader file> --warm all --jobs N` translates every
   shader ahead of a run, on the processor only (about 4.5 to 6.5 minutes
   here); the shader cache is keyed on the translator's source, so a new
   build that does not touch the translator starts warm.
@@ -160,12 +160,12 @@ status section describes upstream, not this fork.
 
 ---
 
-# VIctory
+# Darner
 
 Runs the title (Xbox Series X|S) natively on Windows, from files
 the user supplies.
 
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
+The title's x86-64 code runs unchanged inside our process; Darner supplies
 the platform underneath it and converts the title's data, ahead of time where
 it can (shaders and pipelines too, see Getting started) and on first use
 otherwise. See [docs/architecture.md](architecture.md).
@@ -240,7 +240,7 @@ target\release\ochin-nvidia.exe run <game dir>\<the title's exe> --execute
 ```
 
 The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
+are kept under the data folder (default `%LOCALAPPDATA%\darner\data`), derived
 data under the cache folder.
 
 Set `OCHIN_WINDOW_MAX=1920x1080` before launching to limit the title's
@@ -265,14 +265,14 @@ title's window has focus:
 ## Commands
 
 ```
-victory inspect <exe|dll> [--imports] [--exports]
-victory census [paths...] [--missing] [--strict]
-victory lib-exports <import.lib> [--list]
-victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
-victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
+darner inspect <exe|dll> [--imports] [--exports]
+darner census [paths...] [--missing] [--strict]
+darner lib-exports <import.lib> [--list]
+darner shader-info [paths...] [--verbose] [--disasm]
+darner translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
+darner run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <title arguments>]
-victory config
+darner config
 ```
 
 Logging: `OCHIN_LOG=ochin_loader=trace,info` (a release build logs
@@ -305,6 +305,10 @@ cargo build --profile diag -p ochin-nvidia --features diagnostics   # target\dia
 ```
 
 The on/off switches below (`...=1`) are off when unset or set to `0`.
+`OCHIN_BENCH_CSV` is the exception to the heading: it works in every build,
+release included. `OCHIN_REMOTE` is a benchmark tool and works only in a build
+made with `--features bench-remote` (off by default; never in a release); in any
+other build it is not read.
 
 | Variable | Effect |
 |----------|--------|
@@ -314,6 +318,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `OCHIN_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `OCHIN_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `OCHIN_KEYS_FROM=world` | `OCHIN_KEYS` counts from the world's first frame (500 draws or more), so a route starts at the same place whatever loading took; `OCHIN_KEYS_FILE` is not held back |
+| `OCHIN_REMOTE=<name>` | opens a 0x2000-byte named page-file mapping (`mmap.mmap(-1, 0x2000, tagname=name)` in Python) through which a tool sets pads at each pad poll, pins title memory at each Present and asks for screenshots; with `OCHIN_REMOTE_PATCH=1` as well, it may also replace up to 16 bytes of the title's own code per entry for as long as it keeps raising the block's heartbeat (the original bytes go back when the entry is turned off or the heartbeat stands still for 2 seconds); the block layout is in the module docs of `crates/ochin-gpu/src/remote.rs`; from layout version 3 the tool may also write a record of tags (segment, x, y, z, heading, speed, spare) that the benchmark record copies into its rows |
+| `OCHIN_BENCH_CSV=<file>` | the benchmark record: one CSV row for every frame the host presents (the title's Present number, frame and Present-call times, the title's time inside Present, the layer's preparing, the card's idle and timed time, draws, dropped draws, pipelines, the texture queue, memory, and the `OCHIN_REMOTE` tool's tags), written by a thread of its own; never over an existing file; every column's unit, meaning and source is in the module docs of `crates/ochin-gpu/src/bench.rs`. Unset: nothing of it runs |
 | `OCHIN_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `OCHIN_CAPTURE=<dir>` | saves presented frames (powers of two, or `OCHIN_CAPTURE_FRAMES=<list>`) |
 | `OCHIN_CAPTURE_ON_REQUEST=1` | create an empty `next-frame.request` in the capture directory to record one upcoming frame, including its operations and any enabled target dumps |

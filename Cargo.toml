@@ -22,6 +22,7 @@ ochin-shader = { path = "crates/ochin-shader" }
 ochin-formats = { path = "crates/ochin-formats" }
 ochin-pipeline = { path = "crates/ochin-pipeline" }
 ochin-game = { path = "crates/ochin-game" }
+ochin-simd = { path = "crates/ochin-simd" }
 
 # External crates
 anyhow = "1.0.104"

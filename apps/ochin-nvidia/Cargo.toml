@@ -26,7 +26,7 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The main monitor's size, for the output size's default (`native_1440p::size`).
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_SystemInformation","Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -39,6 +39,10 @@ diagnostics = [
 ]
 # The A/B switches (`OCHIN_AB`) in a build without the rest of diagnostics.
 ab = ["ochin-hle/ab"]
+# The benchmark kit's remote block (`OCHIN_REMOTE`), a benchmark tool through which
+# an outside program reads and writes the game's state. Off by default; never in a
+# release build.
+bench-remote = ["ochin-hle/bench-remote"]
 
 [lints]
 workspace = true

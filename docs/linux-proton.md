@@ -36,14 +36,14 @@ Use your own dump. Change the three paths to yours:
 
 ```sh
 env GAMEID=umu-default \
-    WINEPREFIX="$HOME/Games/victory-prefix" \
+    WINEPREFIX="$HOME/Games/darner-prefix" \
     PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
     umu-run /path/to/ochin-nvidia.exe \
     play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
 ```
 
 Logs are in the prefix, under
-`drive_c/users/steamuser/AppData/Local/victory/logs`.
+`drive_c/users/steamuser/AppData/Local/darner/logs`.
 
 ### Recording memory during a systemd user service
 
@@ -128,10 +128,10 @@ takes:
 
 ```sh
 export __GL_SHADER_DISK_CACHE=1
-export __GL_SHADER_DISK_CACHE_PATH="$HOME/.cache/victory/nvidia"
+export __GL_SHADER_DISK_CACHE_PATH="$HOME/.cache/darner/nvidia"
 export __GL_SHADER_DISK_CACHE_SIZE=4294967295   # under 4 GiB
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
-export VKD3D_SHADER_CACHE_PATH="$HOME/.cache/victory/vkd3d"   # a writable folder
+export VKD3D_SHADER_CACHE_PATH="$HOME/.cache/darner/vkd3d"   # a writable folder
 ```
 
 A size of 16 GiB (`17179869184`, 2^34) left the cache unwritten, as if read
@@ -149,7 +149,7 @@ picture is shown pixel for pixel.
 
 ## Wine's own HLSL compiler
 
-Wine's builtin `d3dcompiler_47` refuses several of the helper shaders victory
+Wine's builtin `d3dcompiler_47` refuses several of the helper shaders darner
 compiles at run time, and accepts `[RootSignature(...)]` but leaves it out of
 the code, so vkd3d-proton fails `CreateRootSignature` with `E_FAIL` (no `RTS0`
 part). The helpers that read their root signature from their code are then
@@ -164,14 +164,14 @@ these shaders.
 a Proton prefix does not have. `scripts/get-nvidia-dlss.sh` does the same on
 Linux (curl and python3): it fetches NVIDIA's Streamline release from NVIDIA's
 GitHub and puts the eight files and NVIDIA's licences where `ochin-nvidia.exe`
-looks, `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` in the prefix.
+looks, `%LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64` in the prefix.
 With the files there the launcher does not try to download them.
 
 ```sh
-scripts/get-nvidia-dlss.sh "$HOME/Games/victory-prefix"
+scripts/get-nvidia-dlss.sh "$HOME/Games/darner-prefix"
 ```
 
-Checked on 2026-11-28 with `victory upscaler-check --device`, which runs DLSS
+Checked on 2026-11-28 with `darner upscaler-check --device`, which runs DLSS
 on stand-in textures and needs no game files:
 
 | | |
@@ -194,12 +194,12 @@ on stand-in textures and needs no game files:
 Run under `umu-run`, the check's own lines did not reach the terminal;
 `umu-run cmd /c "C:\ochin-nvidia.exe upscaler-check --device > C:\check.txt 2>&1"`
 writes them to a file. `OCHIN_STREAMLINE_DIR` takes the Windows path, for
-example `C:\users\steamuser\AppData\Local\victory\nvidia-sdk\Streamline\bin\x64`.
+example `C:\users\steamuser\AppData\Local\darner\nvidia-sdk\Streamline\bin\x64`.
 
 ### MFG Unlocker on an RTX 30 card
 
 `scripts/get-mfg-unlocker.sh` fetches [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
-v1.7.2 into the prefix's `%LOCALAPPDATA%\victory\mfg-unlocker`, checked against
+v1.7.2 into the prefix's `%LOCALAPPDATA%\darner\mfg-unlocker`, checked against
 the same SHA-256 values as `get-mfg-unlocker.ps1`. `upscaler-check` does not
 load the mod as `play` does, so for the check it was put beside `ochin-nvidia.exe`
 as `winmm.dll` with `WINEDLLOVERRIDES='winmm=n,b'` (same setup as above,
@@ -285,6 +285,36 @@ vkd3d-proton master uses `VK_EXT_descriptor_heap` by default since
 same addresses, `0x6_01492000`) on an RTX 4090 with it. The frame rate did
 not drop measurably here.
 
+Not on every card: on an RTX 5070 Ti (driver 620.73.04 open module,
+GE-Proton11-16, #143) `no_descriptor_heap` brought `Xid 109` or `Xid 13`
+(sometimes then `Xid 31`) within 1 to 3 minutes in the world, 8 of 8 runs;
+`VKD3D_CONFIG=fault` named reads of never-allocated addresses with bit 55
+set (`0x008000000f007000`, `0x0080000010c38000`). Without it (the default
+descriptor-heap path, `VK_NV_raw_access_chains` still off) 10 sessions, about
+two hours, had none. Use `no_descriptor_heap` only if `int_chase` hangs, not
+for play in general; RTX 50 cards should leave it off. That machine has not
+yet been through `int_chase` without it.
+
+After an `Xid 109` no reboot was needed there: end every process of the game
+and run `wineserver -k`. While the hung process lives, a new start shows a
+white screen (`NV_ERR_STATE_IN_USE`).
+
+### Mirror files on btrfs: kernel locks
+
+`OCHIN_CARD_CPU_FILE` (on in `darner play`) keeps the CPU copies of two-sided
+GPU buffers in a few thousand mapped temporary files. On btrfs with zstd
+compression (#144) writing to them put 28-31% of the game's CPU in the kernel
+(`btrfs_page_mkwrite` spin locks and TLB-flush interrupts) and the game
+stuttered while moving. With the files on `/dev/shm` the kernel share went to
+12-15%, the frame-preparing median/p90 from 32/105 to 20/31 ms, and the 10th
+percentile frame rate from 9.8 to 21.7 fps.
+
+Under Wine and Proton `darner play` now puts them in
+`/dev/shm/darner-cpu-mirrors` by itself when the PC has more than 20 GB of
+RAM and `/dev/shm` has 8 GB free (Series S used about 3.3 GB of them); it
+says so in its start lines (`cpu mirrors    on tmpfs`). Otherwise they stay
+in the cache folder. `--set OCHIN_MIRRORS_TMPFS=0` keeps them there always.
+
 ### Wine server: memory views in a tree
 
 The stock Wine server finds a memory view by walking a list of all of the
@@ -369,8 +399,8 @@ to a live process.
 Two compiler corrections avoid increasing worker stacks: iterative ordered
 decision-diagram evaluation from [#1103](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1103),
 and single-latch DXIL loop normalization from
-[canonical #2309](https://github.com/Marvisak/VIctory/pull/2309).
-The backing policy follows [canonical #2519](https://github.com/Marvisak/VIctory/pull/2519),
+canonical #2309.
+The backing policy follows canonical #2519,
 adapted to this fork's section windows and native-import paths.
 These changes do not alter wave semantics, add shader exclusions, or disable
 the title watchdog.
@@ -409,7 +439,7 @@ nor does it certify gameplay. The external resource guards must remain enabled.
 
 The `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` workaround described in
 [fork #1199](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1199) and
-[canonical #542](https://github.com/Marvisak/VIctory/pull/542) passed the focused
+canonical #542 passed the focused
 stock-vkd3d GPU copy/scatter checks here, but did not prevent the loading-time
 telemetry stop. It is not a demonstrated fix for this laptop's remaining stall.
 

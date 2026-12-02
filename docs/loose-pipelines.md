@@ -1,7 +1,7 @@
 # Pipelines the title hands over in loose parts (device methods 0x1c8 and 0x218)
 
 The title calls two console device methods as `(this, description, iid, out)` and
-asks for an `ID3D12PipelineState`. VIctory answers `E_NOTIMPL` to both. For 0x218
+asks for an `ID3D12PipelineState`. Darner answers `E_NOTIMPL` to both. For 0x218
 that is not the end of it: the title then makes the same compute pipeline from a
 container through method 0x1f0, and those translate (see below). For 0x1c8 nothing
 was seen to take its place, and a share of the draws is dropped for want of a host

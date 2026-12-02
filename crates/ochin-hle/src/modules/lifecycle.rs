@@ -559,10 +559,11 @@ pub extern "system" fn CreateWindowExW(
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let title = if parent.is_null() { w!("Ochin | Nvidia") } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted and branded).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd, orig_w, orig_h);
@@ -587,10 +588,11 @@ pub extern "system" fn CreateWindowExA(
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let title = if parent.is_null() { c"Ochin | Nvidia".as_ptr().cast() } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted and branded).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd, orig_w, orig_h);

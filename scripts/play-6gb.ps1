@@ -202,12 +202,15 @@ if (-not (Test-Path $settingsDir)) {
 }
 $sResMap = @{ "quality" = "720"; "balanced" = "626"; "performance" = "540"; "ultraperformance" = "360" }
 $seriesSRes = $sResMap[$DlssMode]
-$landThreads = [Math]::Max(4, [Math]::Min(8, [int]($logicalCores / 2)))
-$thinThreads = [Math]::Max(4, [Math]::Min(8, [int]($logicalCores / 2)))
-$mapThreads  = [Math]::Max(2, [Math]::Min(6, [int]($logicalCores / 2) - 2))
+$landThreads = [Math]::Max(2, [Math]::Min(4, [int]($logicalCores / 4)))
+$thinThreads = [Math]::Max(4, [Math]::Min(6, [int]($logicalCores / 3)))
+$mapThreads  = [Math]::Max(2, [Math]::Min(3, [int]($logicalCores / 6)))
+$cardBufMb   = [Math]::Min($CardBuffersMb, 512)
 
 $settingsFile = Join-Path $settingsDir "ochin-settings.txt"
 $settingsContent = @"
+OCHIN_LOG=warn
+OCHIN_PROCESS_MEMORY=0
 OCHIN_PIPELINE_WAIT_ALL=0
 OCHIN_PIPELINE_WAIT_MS=100
 OCHIN_PIPELINE_COMPUTE_WAIT=1
@@ -226,9 +229,11 @@ OCHIN_THIN=1
 OCHIN_THIN_THREADS=$thinThreads
 OCHIN_MAP_THREADS=$mapThreads
 OCHIN_JOIN_PARTS=8
-OCHIN_SLOT_EVICT=0
-OCHIN_ALLOCATOR_TRIM=0
-OCHIN_BUDGET_PACK=0
+OCHIN_SLOT_EVICT=1
+OCHIN_SAMPLED_MARKS=1
+OCHIN_SAMPLED_EVICT=0
+OCHIN_ALLOCATOR_TRIM=1
+OCHIN_BUDGET_PACK=1
 OCHIN_KEEP_SHOWN=1
 OCHIN_TEXTURE_CATCHUP=1
 OCHIN_TEXTURE_STAGE_MS=24
@@ -243,7 +248,7 @@ OCHIN_SPARE_BLOCKS=2
 OCHIN_CARD_ROOM_FOR_TARGETS_MB=$($env:OCHIN_CARD_ROOM_FOR_TARGETS_MB)
 OCHIN_WINDOWS_BAR_MB=$WindowsBarMB
 OCHIN_CARD_ROOM_FOR_BUFFERS=1
-OCHIN_CARD_BUFFERS_MB=$CardBuffersMb
+OCHIN_CARD_BUFFERS_MB=$cardBufMb
 OCHIN_CARD_BUFFERS_MIN_KB=64
 OCHIN_CARD_BUFFERS_MIN_MB=1
 OCHIN_DYNAMIC_SLOTS=524288
@@ -266,6 +271,8 @@ OCHIN_MENU_FPS=1000
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
+$env:OCHIN_LOG = "warn"
+$env:OCHIN_PROCESS_MEMORY = "0"
 $Exe = (Resolve-Path $Exe).Path
 $Game = (Resolve-Path $Game).Path
 

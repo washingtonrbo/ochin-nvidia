@@ -22,10 +22,13 @@ Ochin-NVIDIA keeps local VRAM strictly within budget while retaining full upstre
 
 | Area | Implementation | Benefit on 6 GB GPUs |
 | :--- | :--- | :--- |
-| **Release Pipeline Skipping** | `crates/victory-gpu/src/pipeline.rs`, `draw.rs` (`VICTORY_SKIP_PIPELINES_FILE` / `VICTORY_DENY_PIPELINES_FILE`) | $O(1)$ `HashSet` shader deny-list enabled in release builds (`scripts/rt_off_hashes.txt`), cleanly bypassing heavy ray-tracing resolve passes. |
+| **Sparse Texture Pool Compaction** | `crates/victory-gpu/src/pool.rs`, `draw.rs`, `resource.rs`, `descriptor/host.rs` (`VICTORY_POOL_COMPACT=0` disables; ported from `Androtim/MiniVI`) | Actively drains under-utilized 64 MiB texture blocks under VRAM pressure and returns emptied blocks immediately to D3D12, eliminating hundreds of MB of fragmented free space over DXGI budget. |
+| **Groupshared Tiled Ambient Compute** | `crates/victory-gpu/src/ambient.rs` (ported from `Androtim/MiniVI`) | Replaces single-threaded `mean` and uncached `gather` with 64-thread groupshared reductions/tiling (64× fewer global reads in `gather`), golden-angle rotation without per-tap `sin`/`cos`, and targeted per-buffer UAV barriers. |
+| **Thin-List Arena Leak & Cap Fix** | `crates/victory-gpu/src/list/thin.rs` (ported from `Androtim/MiniVI`) | Reclaims untranslated `UPLOAD`/`EXTERNAL` boxed arena slots when recordings are abandoned and caps idle `BACKS` list retention at 256. |
+| **Release Pipeline Skipping** | `crates/victory-gpu/src/pipeline.rs`, `draw.rs` (`VICTORY_SKIP_PIPELINES_FILE` / `VICTORY_DENY_PIPELINES_FILE`) | $O(1)$ `HashSet` shader deny-list enabled in release builds for optional custom pipeline skip lists. |
 | **Cadenced Heap Buffer Audits** | `crates/victory-gpu/src/draw.rs` (`VICTORY_HEAP_BUFFER_INTERVAL`) | Optional frame cadence control for descriptor heap buffer passes to reduce CPU preparation spikes on lower-core CPUs. |
-| **Active 6 GB Texture Recycling** | `scripts/play-6gb.ps1` (`VICTORY_TEXTURE_BUDGET_MB=3500`, `VICTORY_TEXTURE_KEEP=0`, `VICTORY_TEXTURE_SWEEP=whole`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=512`) | Eliminates `held back for room` texture starvation (dropped from 27,368 held textures to **0**) while preventing PCIe shared-RAM overflow. |
-| **Non-Blocking 6 GB Tuning** | `scripts/play-6gb.ps1` (`VICTORY_PIPELINE_WAIT_ALL=0`, `VICTORY_CARD_ALL=0`, `VICTORY_CARD_BUFFERS_MIN_MB=1`, `VICTORY_WINDOWS_BAR_MB=4096`, `VICTORY_CARD_STEPS=2`, `VICTORY_RELAY=2`) | Eliminates multi-second 0.4 FPS freezes and keeps CPU submit wait near 0 ms via ReBAR window mapping and GPU card steps. |
+| **Active 6 GB Texture Recycling** | `scripts/play-6gb.ps1` (`VICTORY_TEXTURE_SOFT_MB=1800`, `VICTORY_SPARE_BLOCKS=2`, `VICTORY_SPARE_SCALE=1`, `VICTORY_TEXTURE_KEEP=0`, `VICTORY_TEXTURE_SWEEP=whole`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=512`) | Eliminates `held back for room` texture starvation (dropped from 27,368 held textures to **0**) while keeping VRAM strictly bounded on 6 GB cards. |
+| **Non-Blocking 6 GB Tuning** | `scripts/play-6gb.ps1` (`VICTORY_COMPUTE_FIRST=1`, `VICTORY_PIPELINE_COMPUTE_WAIT=1`, `VICTORY_WINDOWS_BAR_MB=0` on 32 GB RAM, `VICTORY_CARD_STEPS=2`, `VICTORY_RELAY=2`) | Eliminates multi-second shader freezes, window flickering, and PCIe VRAM spill while prioritizing compute pipelines for clean rendering. |
 
 ---
 
@@ -72,4 +75,4 @@ This fork stays closely synced with `trustno1-coder/VIctory-NVIDIA` (including t
 ## Asset Policy & Credits
 
 - **GPL-3.0 open-source code only**: No proprietary game files, keys, executables, or copyrighted assets are hosted or linked in this repository.
-- Built on top of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), [Marvisak/VIctory](https://github.com/Marvisak/VIctory), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), and [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX).
+- Built on top of the open-source `VIctory` / `VIctory-NVIDIA` ecosystem with low-VRAM and compute optimizations ported from [Androtim/MiniVI](https://github.com/Androtim/MiniVI).

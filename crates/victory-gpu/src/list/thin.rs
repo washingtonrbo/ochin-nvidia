@@ -125,6 +125,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_untranslated_uploads(&self.words);
         self.words.clear();
         self.last = None;
     }
@@ -446,7 +447,12 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        /// Maximum idle closed backing lists retained in [`BACKS`].
+        const BACKS_CAP: usize = 256;
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_untranslated_uploads(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -454,8 +460,35 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_CAP {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                #[cfg(not(test))]
+                crate::object::release_boxed::<List>(inner.back as This);
+            }
         }
+    }
+}
+
+/// Drops any untranslated boxed `UPLOAD` or `EXTERNAL` ops in an abandoned or
+/// reset chunk so their arena slots and boxed payloads return immediately
+/// instead of leaking.
+fn drop_untranslated_uploads(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if len >= 1 && i + 1 < stream.len() {
+            if op == UPLOAD {
+                // SAFETY: boxed by `allocate_upload` and never consumed by `translate`.
+                drop(unsafe { Box::from_raw(stream[i + 1] as *mut Upload) });
+            } else if op == EXTERNAL {
+                // SAFETY: boxed by `put_external` and never consumed by `translate`.
+                drop(unsafe { Box::from_raw(stream[i + 1] as *mut super::External) });
+            }
+        }
+        i += 1 + len;
     }
 }
 

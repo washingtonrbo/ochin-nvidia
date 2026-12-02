@@ -121,12 +121,11 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
     }
 }
 
-/// Default-on sparse texture pool compaction (`OCHIN_POOL_COMPACT=0` disables):
-/// drains under-utilized 64 MiB heaps when headroom/utilization justifies reclaiming
-/// sparse blocks to curb VRAM overshoot and Shared GPU spillover.
+/// Opt-in sparse texture pool compaction (`OCHIN_POOL_COMPACT=1` enables; off by
+/// default to avoid mid-frame texture re-upload flicker on 6 GB GPUs).
 pub(crate) fn compact_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OCHIN_POOL_COMPACT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("OCHIN_POOL_COMPACT").is_some_and(|v| v == "1"))
 }
 
 const COMPACT_AT_ONCE: usize = 16;

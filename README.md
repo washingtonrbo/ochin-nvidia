@@ -22,7 +22,7 @@ Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and 
 
 | Area | Implementation | Benefit on 6 GB GPUs |
 | :--- | :--- | :--- |
-| **Sparse Texture Pool Compaction** | `crates/ochin-gpu/src/pool.rs`, `draw.rs`, `resource.rs`, `descriptor/host.rs` (`OCHIN_POOL_COMPACT=0` disables) | Drains under-utilized 64 MiB texture blocks under VRAM pressure and returns emptied blocks immediately to D3D12, eliminating hundreds of MB of fragmented free space over DXGI budget. |
+| **Sparse Texture Pool Compaction (Opt-in)** | `crates/ochin-gpu/src/pool.rs`, `draw.rs`, `resource.rs`, `descriptor/host.rs` (`OCHIN_POOL_COMPACT=1` enables) | Optional experimental drain of under-utilized 64 MiB texture blocks under VRAM pressure (disabled by default to avoid re-upload flicker). |
 | **Groupshared Tiled Ambient Compute** | `crates/ochin-gpu/src/ambient.rs` | Parallelizes `mean` (64-thread tree reduction), tiles `gather` via `groupshared` memory (64× fewer global reads), steps AO spirals without per-tap `sin`/`cos`, and uses targeted per-buffer UAV barriers. |
 | **AVX2 Descriptor Scan & Per-Heap Page Writes** | `crates/ochin-gpu/src/descriptor/host.rs` | AVX2 SIMD fast path for 32-byte descriptor diffing, per-heap DirectStorage physical-page write tracking across multiple view heaps, and full 2,048-slot host sampler heaps. |
 | **Batched Indirect Clamp Fast-Path** | `crates/ochin-gpu/src/indirect/batch.rs` | Coalesces initial job/count/budget reads and uses a lock-free single-group `InterlockedAdd` fast path when jobs fit in the remaining frame budget. |

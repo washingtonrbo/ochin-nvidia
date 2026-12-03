@@ -472,6 +472,9 @@ impl Module {
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
+                if passes & FOLD != 0 {
+                    changed |= self.promote_float_phis();
+                }
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
                 }
@@ -1437,7 +1440,239 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                let (_, code) = args.first().and_then(|&v| self.int_k(v))?;
+                if name == "dx.op.unary.f32"
+                    && code == 7
+                    && let [_, x] = args.as_slice()
+                    && let V::Inst(j) = *x
+                    && let Op::Call(f2, ref a2) = self.insts[j as usize].op
+                    && self.funcs[f2 as usize].name == "dx.op.unary.f32"
+                    && a2.len() == 2
+                    && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == 7)
+                {
+                    return Some(*x);
+                }
+                if name == "dx.op.binary.f32"
+                    && matches!(code, 35 | 36)
+                    && let [_, a, b] = args.as_slice()
+                {
+                    if a == b {
+                        return Some(*a);
+                    }
+                    let absorbs = |inner_v: V, other: V| {
+                        let V::Inst(j) = inner_v else { return false };
+                        let Op::Call(f2, ref a2) = self.insts[j as usize].op else {
+                            return false;
+                        };
+                        self.funcs[f2 as usize].name == "dx.op.binary.f32"
+                            && a2.len() == 3
+                            && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == code)
+                            && (a2[1] == other || a2[2] == other)
+                    };
+                    if absorbs(*a, *b) {
+                        return Some(*a);
+                    }
+                    if absorbs(*b, *a) {
+                        return Some(*b);
+                    }
+                }
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// Promotes `i32` PHI webs whose incoming values are `f32 -> i32` bitcasts,
+    /// `i32` constants/undefs, or other promoted PHIs — and whose users are solely
+    /// `i32 -> f32` bitcasts or other promoted PHIs — directly to `f32` PHIs
+    /// (ported from Androtim/MiniVI #311).
+    fn promote_float_phis(&mut self) -> bool {
+        let f32_ty = self
+            .types
+            .iter()
+            .position(|t| matches!(t, TypeDef::Float))
+            .map(|i| Ty(i as u32));
+        let Some(f32_ty) = f32_ty else {
+            return false;
+        };
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut cand = vec![false; n];
+        let mut any_cand = false;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                let idx = p as usize;
+                if self.int_bits(self.insts[idx].ty) == Some(32)
+                    && matches!(self.insts[idx].op, Op::Phi(ref edges) if !edges.is_empty())
+                {
+                    cand[idx] = true;
+                    any_cand = true;
+                }
+            }
+        }
+        if !any_cand {
+            return false;
+        }
+
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut term_used = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &u in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[u as usize].op, |v| {
+                    if let V::Inst(def) = v {
+                        users[def as usize].push(u);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                term_used[c as usize] = true;
+            }
+        }
+
+        let is_i32_to_float_bitcast = |u: u32| -> bool {
+            self.insts[u as usize].ty == f32_ty
+                && matches!(self.insts[u as usize].op, Op::Cast(Cast::Bitcast, _))
+        };
+
+        loop {
+            let mut eliminated = false;
+            for i in 0..n {
+                if !cand[i] {
+                    continue;
+                }
+                if term_used[i] {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                }
+                let users_ok = users[i]
+                    .iter()
+                    .all(|&u| is_i32_to_float_bitcast(u) || cand[u as usize]);
+                if !users_ok {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                }
+                let Op::Phi(ref edges) = self.insts[i].op else {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                };
+                let edges_ok = edges.iter().all(|&(v, _)| {
+                    self.float_bitcast_src(f32_ty, v).is_some()
+                        || matches!(v, V::Inst(src) if cand[src as usize])
+                        || matches!(
+                            v,
+                            V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(_) | Const::Undef)
+                        )
+                });
+                if !edges_ok {
+                    cand[i] = false;
+                    eliminated = true;
+                }
+            }
+            if !eliminated {
+                break;
+            }
+        }
+
+        let mut witnessed = vec![false; n];
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            let has_float_user = users[i].iter().any(|&u| is_i32_to_float_bitcast(u));
+            let has_float_in = matches!(
+                self.insts[i].op,
+                Op::Phi(ref edges) if edges.iter().any(|&(v, _)| self.float_bitcast_src(f32_ty, v).is_some())
+            );
+            if has_float_user || has_float_in {
+                witnessed[i] = true;
+            }
+        }
+        loop {
+            let mut grew = false;
+            for i in 0..n {
+                if !cand[i] {
+                    continue;
+                }
+                if let Op::Phi(ref edges) = self.insts[i].op {
+                    for &(v, _) in edges {
+                        if let V::Inst(src) = v {
+                            let s = src as usize;
+                            if cand[s] && (witnessed[i] ^ witnessed[s]) {
+                                witnessed[i] = true;
+                                witnessed[s] = true;
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let mut promoted = false;
+        for i in 0..n {
+            if cand[i] && witnessed[i] {
+                promoted = true;
+            } else {
+                cand[i] = false;
+            }
+        }
+        if !promoted {
+            return false;
+        }
+
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            self.insts[i].ty = f32_ty;
+            let Op::Phi(old_edges) = std::mem::replace(&mut self.insts[i].op, Op::Phi(Vec::new()))
+            else {
+                unreachable!();
+            };
+            let mut new_edges = Vec::with_capacity(old_edges.len());
+            for (v, b) in old_edges {
+                let mapped = if let Some(x) = self.float_bitcast_src(f32_ty, v) {
+                    x
+                } else if matches!(v, V::Inst(src) if cand[src as usize]) {
+                    v
+                } else if let V::Const(c) = v {
+                    match self.consts[c as usize].1 {
+                        Const::Int(bits) => self.f32(bits as u32),
+                        Const::Undef => self.undef(f32_ty),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    unreachable!();
+                };
+                new_edges.push((mapped, b));
+            }
+            self.insts[i].op = Op::Phi(new_edges);
+        }
+        true
+    }
+
+    fn float_bitcast_src(&self, f32_ty: Ty, v: V) -> Option<V> {
+        let V::Inst(src) = v else { return None };
+        if let Op::Cast(Cast::Bitcast, x) = self.insts[src as usize].op
+            && self.type_of(x) == f32_ty
+        {
+            Some(x)
+        } else {
+            None
         }
     }
 

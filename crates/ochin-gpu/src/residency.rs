@@ -307,6 +307,43 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// `OCHIN_PRESSURE_STRICT=1`: use the legacy 3/5 GiB physical-RAM pressure
+/// threshold even on >=24 GiB RAM systems with plentiful commit headroom.
+fn pressure_strict() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var_os("OCHIN_PRESSURE_STRICT").is_some_and(|v| v == "1"))
+}
+
+/// Standby-aware host-memory pressure check for >=24 GiB RAM PCs: Windows
+/// keeps gigabytes of file cache in standby physical RAM, dropping
+/// `ullAvailPhys` near ~2-3 GiB while 30-50+ GiB of commit remains free.
+/// Triggering `PRESSURED` on that standby dip fires `HeapOptimizeResources`
+/// and destroys warm upload/command-list pools every second (stutter).
+/// On >=24 GiB systems with >=12 GiB free commit (unless `OCHIN_PRESSURE_STRICT=1`),
+/// only treat physical RAM as pressured below 1 GiB (recover at 2 GiB).
+fn next_pressure_for(was: bool, physical: u64, commit: u64, large_ram: bool, strict: bool) -> bool {
+    if large_ram && !strict && commit >= 12 * GIB {
+        if was {
+            physical < 2 * GIB
+        } else {
+            physical <= GIB
+        }
+    } else {
+        next_pressure(was, physical, commit)
+    }
+}
+
+/// Effective host headroom reported to idle-eviction heuristics: ignores
+/// Windows standby physical dips on >=24 GiB PCs when commit >=12 GiB and
+/// physical >=1 GiB.
+fn effective_headroom(physical: u64, commit: u64, large_ram: bool, strict: bool) -> u64 {
+    if large_ram && !strict && commit >= 12 * GIB && physical >= GIB {
+        commit
+    } else {
+        physical.min(commit)
+    }
+}
+
 /// [`next_pressure`]'s commit half alone, with the same lines.
 fn next_commit_pressure(was: bool, commit: u64) -> bool {
     if was { commit < 6 * GIB } else { commit <= 4 * GIB }
@@ -340,7 +377,9 @@ pub(crate) fn texture_pressured() -> bool {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let large_ram = !small_host_ram();
+    let strict = pressure_strict();
+    HEADROOM.store(effective_headroom(physical, commit, large_ram, strict), Ordering::Relaxed);
     // `OCHIN_RAM_TRIM` (off unless asked for): handing untouched memory back.
     crate::ramtrim::second(physical, status.ullTotalPhys);
     let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
@@ -354,7 +393,7 @@ pub(crate) fn refresh() {
         );
     }
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, large_ram, strict);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -941,6 +980,17 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+
+        // On >=24 GiB PCs with plentiful commit (>=12 GiB), Windows standby dips
+        // (~3 GiB free physical) must not trigger false-positive pressure sweeps.
+        assert!(!next_pressure_for(false, 3 * GIB, 47 * GIB, true, false));
+        assert!(next_pressure_for(false, GIB, 47 * GIB, true, false));
+        assert!(next_pressure_for(true, 3 * GIB / 2, 47 * GIB, true, false));
+        assert!(!next_pressure_for(true, 2 * GIB, 47 * GIB, true, false));
+        assert!(next_pressure_for(false, 3 * GIB, 47 * GIB, false, false));
+        assert!(next_pressure_for(false, 3 * GIB, 47 * GIB, true, true));
+        assert_eq!(effective_headroom(3 * GIB, 47 * GIB, true, false), 47 * GIB);
+        assert_eq!(effective_headroom(3 * GIB, 47 * GIB, false, false), 3 * GIB);
     }
 
     #[test]

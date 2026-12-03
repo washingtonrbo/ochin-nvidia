@@ -19540,8 +19540,12 @@ impl Host {
             // Ready early, and nothing reads the frame's textures at the
             // call (no frame generation, no swap chain of Streamline's or
             // FidelityFX's, no presenting thread of `present_aside`): held
-            // back for an even pace ([`pace`]).
+            // back for an even pace ([`pace`]). When frame generation IS active
+            // (`presenting.is_some()` or FSR 3 FG), feed the adaptive FG frame
+            // pacer (`crate::frame::fg_pace`) so rendered frames arrive evenly.
             let now = Instant::now();
+            let fg_active = presenting.is_some() || crate::streamline::fsr::is_on();
+            crate::frame::fg_pace::on_present(now, fg_active);
             let due = p.pace.ready(now).filter(|_| {
                 pace::on()
                     && presenting.is_none()

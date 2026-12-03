@@ -71,12 +71,21 @@ fn parse_ms(spec: &str) -> Option<Duration> {
 struct Clock {
     start: Instant,
     interval: Duration,
+    /// Unpaced base interval (title / `OCHIN_FRAME_INTERVAL_*` / `frame_drew`),
+    /// restored whenever adaptive frame-gen pacing (`OCHIN_FG_PACE`) turns off.
+    base_interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Current adaptive frame-generation pace interval in microseconds (0: off).
+static FG_PACE_US: AtomicU64 = AtomicU64::new(0);
+
+fn fg_pace_duration() -> Duration {
+    Duration::from_micros(FG_PACE_US.load(Ordering::Relaxed))
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -161,14 +170,16 @@ pub(crate) fn frame_drew(draws: u64) {
     let wanted = by_draws(few, fast);
     let mut clock = clock();
     let Some(c) = clock.as_mut() else { return };
-    if c.interval == wanted {
+    c.base_interval = wanted;
+    let effective = wanted.max(fg_pace_duration());
+    if c.interval == effective {
         return;
     }
     // As a new interval set by the title: from now, after the last tick
     // handed out.
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-    *c = Clock { start: Instant::now(), interval: wanted, first };
-    tracing::info!(interval = ?wanted, draws, "frame interval by the frame's draws (OCHIN_FRAME_INTERVAL_DRAWS)");
+    *c = Clock { start: Instant::now(), interval: effective, base_interval: wanted, first };
+    tracing::info!(interval = ?effective, draws, "frame interval by the frame's draws (OCHIN_FRAME_INTERVAL_DRAWS)");
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -189,7 +200,8 @@ pub(crate) extern "system" fn set_interval(
     // The loader patches the title's own rate to the same interval, so its
     // limiter does not keep a 33.3 ms tick under a 1 ms clock.
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
-    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    let effective = interval.max(fg_pace_duration());
+    tracing::info!(interval = ?effective, base = ?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -198,7 +210,8 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        interval: effective,
+        base_interval: interval,
         first,
     });
     S_OK
@@ -239,10 +252,14 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        let base = asked().or_else(interval_override).unwrap_or(SIXTIETH);
+        Clock {
+            start: Instant::now(),
+            interval: base.max(fg_pace_duration()),
+            base_interval: base,
+            first: 0,
+        }
     });
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
@@ -554,5 +571,255 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn fg_pace_parse_and_follow_smooths_and_recovers_from_cold_stall() {
+        use super::fg_pace::{Follow, Mode, follow_rules::*, parse_mode};
+        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(Some("")), Mode::Auto);
+        assert_eq!(parse_mode(Some("auto")), Mode::Auto);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("off")), Mode::Off);
+        assert_eq!(parse_mode(Some("20")), Mode::Fixed(50_000));
+        assert_eq!(parse_mode(Some("16.5")), Mode::Fixed(60_606));
+
+        // First steady window holds frames 6 % under their median rate.
+        let mut f = Follow::default();
+        f.next(40_000);
+        assert_eq!(f.limit, 42_400);
+
+        // Cold-start stall (mandy #3278): a stall before any `best` is recorded
+        // must not leave the followed limit crawling back for 40+ windows.
+        for menus in 0..=10 {
+            let start = [vec![17_000; menus], vec![150_000]].concat();
+            let mut g = Follow::default();
+            for &median in &start {
+                g.next(median);
+            }
+            assert_eq!(g.limit, SLOWEST_US);
+            assert_eq!(g.best, 0);
+            let mut windows = 0;
+            while g.limit > 45_000 && windows < 40 {
+                g.next(g.limit.max(38_000));
+                windows += 1;
+            }
+            assert!(windows <= 10, "{windows} windows to climb back after {start:?}");
+        }
+    }
+}
+
+/// Adaptive frame-generation pacer (`OCHIN_FG_PACE=auto|<fps>|0`).
+///
+/// Ported from `ProjectLeonida/mandy` PR #3062 (`Follow`) and PR #3278
+/// (cold-stall recovery, GPL-3.0), adapted to pace `frame.rs`'s host clock so
+/// both AMD FSR 3 Frame Generation (RTX 20/30/40/50) and DLSS-G receive evenly
+/// spaced rendered frames instead of uncapped alternating 30/70 ms bursts.
+pub(crate) mod fg_pace {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Mode {
+        Auto,
+        Fixed(u32),
+        Off,
+    }
+
+    pub(super) fn parse_mode(raw: Option<&str>) -> Mode {
+        let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Mode::Auto;
+        };
+        if v.eq_ignore_ascii_case("auto") {
+            return Mode::Auto;
+        }
+        if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0" {
+            return Mode::Off;
+        }
+        match v.parse::<f64>() {
+            Ok(fps) if fps.is_finite() && fps > 0.0 => {
+                Mode::Fixed((1_000_000.0 / fps.clamp(1.0, 1000.0)).round() as u32)
+            }
+            _ => {
+                tracing::warn!(value = v, "OCHIN_FG_PACE is neither auto, 0/off, nor a positive FPS; keeping auto");
+                Mode::Auto
+            }
+        }
+    }
+
+    fn mode() -> Mode {
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| parse_mode(std::env::var("OCHIN_FG_PACE").ok().as_deref()))
+    }
+
+    pub(super) mod follow_rules {
+        pub(super) const HEADROOM: f64 = 1.06;
+        pub(super) const AT_LIMIT: f64 = 1.03;
+        pub(super) const PROBE_STEP: f64 = 0.05;
+        pub(super) const PROBE_MOST: f64 = 0.4;
+        pub(super) const FAR_FROM_BEST: f64 = 1.15;
+        pub(super) const BEST_FLOOR: f64 = 1.2;
+        pub(super) const BEST_RISE: f64 = 0.125;
+        pub(super) const PROBE_AFTER: u32 = 3;
+        pub(super) const BACKOFF: u32 = 10;
+        pub(super) const KEEP: f64 = 0.03;
+        pub(super) const FASTEST_US: u32 = 16_667;
+        pub(in crate::frame) const SLOWEST_US: u32 = 100_000;
+        pub(super) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        pub(super) const WINDOW_FRAMES: usize = 20;
+    }
+
+    #[derive(Default)]
+    pub(super) struct Follow {
+        pub(super) limit: u32,
+        at_limit: u32,
+        hold: u32,
+        probed: bool,
+        climb: u32,
+        pub(super) best: u32,
+        last: Option<Instant>,
+        from: Option<Instant>,
+        gaps: Vec<u32>,
+    }
+
+    impl Follow {
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+
+        fn present(&mut self, now: Instant) -> Option<u32> {
+            use follow_rules::*;
+            if let Some(last) = self.last.replace(now) {
+                self.gaps.push(now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+            }
+            let from = *self.from.get_or_insert(now);
+            if now.duration_since(from) < WINDOW || self.gaps.len() < WINDOW_FRAMES {
+                return None;
+            }
+            self.from = Some(now);
+            let mut gaps = std::mem::take(&mut self.gaps);
+            gaps.sort_unstable();
+            let median = gaps[gaps.len() / 2];
+            let before = self.limit;
+            self.next(median);
+            (self.limit != before).then_some(self.limit)
+        }
+
+        pub(super) fn next(&mut self, median: u32) {
+            use follow_rules::*;
+            let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
+            let settle = clamp(f64::from(median) * HEADROOM);
+            // With no `best` yet nothing says how fast the machine renders: tries grow (`mandy #3278`).
+            let far = self.best == 0 || f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+            let mut new = self.limit;
+            if self.limit == 0 {
+                new = settle;
+                (self.at_limit, self.probed) = (0, false);
+            } else if f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
+                let held = self.probed;
+                if held && far {
+                    self.climb += 1;
+                } else if !far {
+                    self.climb = 0;
+                }
+                self.probed = false;
+                self.at_limit += 1;
+                self.hold = self.hold.saturating_sub(1);
+                let after = if held && far { 1 } else { PROBE_AFTER };
+                if self.at_limit >= after && self.hold == 0 {
+                    let step = (PROBE_STEP * f64::from(1u32 << self.climb.min(8))).min(PROBE_MOST);
+                    new = clamp(f64::from(self.limit) * (1.0 - step));
+                    (self.at_limit, self.probed) = (0, true);
+                }
+            } else {
+                // Slower than the limit: back to the rate they came at; a stall at the
+                // slowest bound is not a failed faster try (`mandy #3278`).
+                if self.probed && settle < SLOWEST_US {
+                    self.hold = BACKOFF;
+                }
+                new = settle;
+                (self.at_limit, self.probed, self.climb) = (0, false, 0);
+            }
+            if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR && settle < SLOWEST_US {
+                if self.best == 0 || settle < self.best {
+                    self.best = settle;
+                } else {
+                    self.best += ((f64::from(settle - self.best)) * BEST_RISE).round() as u32;
+                }
+            }
+            let moved = (f64::from(new) - f64::from(self.limit)).abs();
+            if self.limit == 0 || moved > f64::from(self.limit) * KEEP {
+                self.limit = new;
+            } else {
+                self.probed = false;
+            }
+        }
+    }
+
+    fn apply_limit_us(limit_us: u64) {
+        let prev = FG_PACE_US.swap(limit_us, Ordering::Relaxed);
+        if prev == limit_us {
+            return;
+        }
+        let pace = Duration::from_micros(limit_us);
+        let mut guard = clock();
+        if let Some(c) = guard.as_mut() {
+            let effective = c.base_interval.max(pace);
+            if c.interval != effective {
+                let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+                *c = Clock {
+                    start: Instant::now(),
+                    interval: effective,
+                    base_interval: c.base_interval,
+                    first,
+                };
+            }
+        }
+        drop(guard);
+        if limit_us == 0 {
+            tracing::info!("fg pace: cleared (frame generation inactive)");
+        } else {
+            let fps = 1_000_000.0 / limit_us as f64;
+            tracing::info!(
+                limit_us,
+                rendered_fps = format_args!("{fps:.1}"),
+                "fg pace: pacing rendered frames for smooth frame generation (OCHIN_FG_PACE=0 disables)"
+            );
+        }
+    }
+
+    /// Called at every host present with `now` and whether frame generation
+    /// (FSR 3 FG or DLSS-G) is actively generating frames.
+    pub(crate) fn on_present(now: Instant, fg_on: bool) {
+        match mode() {
+            Mode::Off => {}
+            Mode::Fixed(us) => apply_limit_us(if fg_on { u64::from(us) } else { 0 }),
+            Mode::Auto => {
+                static FOLLOW: Mutex<Follow> = Mutex::new(Follow {
+                    limit: 0,
+                    at_limit: 0,
+                    hold: 0,
+                    probed: false,
+                    climb: 0,
+                    best: 0,
+                    last: None,
+                    from: None,
+                    gaps: Vec::new(),
+                });
+                let mut f = FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+                if !fg_on {
+                    if f.limit != 0 || f.last.is_some() {
+                        f.reset();
+                        drop(f);
+                        apply_limit_us(0);
+                    }
+                    return;
+                }
+                let updated = f.present(now);
+                drop(f);
+                if let Some(us) = updated {
+                    apply_limit_us(u64::from(us));
+                }
+            }
+        }
     }
 }

@@ -375,6 +375,11 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Acquire)
 }
 
+/// Whether FSR 3/4 frame generation ran on the most recent present.
+pub(crate) fn is_on() -> bool {
+    ON.load(Relaxed)
+}
+
 /// `OCHIN_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
     match std::env::var_os("OCHIN_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {

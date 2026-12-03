@@ -644,6 +644,18 @@ pub(crate) struct State {
     targets_synced: bool,
     /// Last host state transitioned for `depth` (0 when invalidated).
     last_depth_state: u32,
+    /// `list.state_epoch()` when `depth` was last synced to `last_depth_state`,
+    /// letting consecutive draws in the same render pass skip `twin_use` and
+    /// `ensure_state` (`states.lock()` / `alias_tracker.lock()`).
+    prepared_depth_epoch: u64,
+    /// Last `HostList::use_id()` seen by [`State::batched`] / [`State::execute_indirect_inner`]
+    /// so repeated indirect draws skip `list.first_use` (`deferred.lock()`).
+    batch_use_id: u64,
+    window_use_id: u64,
+    /// Per-`HostList` cached bindless heap GPU addresses `(use_id, heaps, gpu)`
+    /// for [`State::heap_buffers`] and [`State::heap_strides`].
+    heap_buffers_cache: Option<(u64, [usize; 2], u64)>,
+    heap_strides_cache: Option<(u64, [usize; 2], u64)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// Whether the title has supplied a topology to restore after internal work.
@@ -2119,6 +2131,7 @@ impl State {
         self.depth_state = 0;
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.prepared_depth_epoch = 0;
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
@@ -2146,6 +2159,10 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.batch_use_id = 0;
+        self.window_use_id = 0;
+        self.heap_buffers_cache = None;
+        self.heap_strides_cache = None;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2164,6 +2181,7 @@ impl State {
         self.depth_state = 0;
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.prepared_depth_epoch = 0;
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
@@ -2345,6 +2363,7 @@ impl State {
         };
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.prepared_depth_epoch = 0;
         self.targets.clear();
         let mut views = Few::<_, 8>::default();
         let mut keys = Few::<_, 8>::default();
@@ -2500,6 +2519,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.prepared_depth_epoch = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.root_args.clear();
@@ -2872,8 +2892,6 @@ impl State {
             self.targets_synced = true;
         }
         if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -2889,21 +2907,26 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            // Always ask `ensure_state` rather than gating on `last_depth_state`:
-            // a compute dispatch, copy, or other pass on the same list can move
-            // `self.depth` to `SHADER_RESOURCE` (0xC0) without clearing
-            // `last_depth_state`, which left draws missing `DEPTH_READ` (D3D12
-            // debug layer message 538). `HostList::transition` is a no-op when
-            // the list's tracked state already matches.
-            if state == DEPTH_WRITE && state != self.last_depth_state {
-                crate::readwatch::written(self.depth as This, crate::readwatch::DEPTH);
+            let state_epoch = list.state_epoch();
+            if self.prepared_depth_epoch != state_epoch || self.last_depth_state != state {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                if state == DEPTH_WRITE && state != self.last_depth_state {
+                    crate::readwatch::written(self.depth as This, crate::readwatch::DEPTH);
+                }
+                // (The draw's depth: a write, or with a read-only view a read,
+                // `crate::alias_rt::Via`.)
+                let resolved = crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                    crate::list::ensure_state(list, self.depth as This, state)
+                });
+                if resolved {
+                    self.prepared_depth_epoch = list.state_epoch();
+                    self.last_depth_state = state;
+                } else {
+                    self.prepared_depth_epoch = 0;
+                    self.last_depth_state = 0;
+                }
             }
-            // (The draw's depth: a write, or with a read-only view a read,
-            // `crate::alias_rt::Via`.)
-            crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
-                crate::list::ensure_state(list, self.depth as This, state);
-            });
-            self.last_depth_state = state;
         }
         true
     }
@@ -2932,6 +2955,7 @@ impl State {
             if compute {
                 self.targets_synced = false;
                 self.last_depth_state = 0;
+                self.prepared_depth_epoch = 0;
             }
             0
         };
@@ -3581,7 +3605,19 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        static HURRY_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hurry_mode = *HURRY_MODE.get_or_init(|| {
+            std::env::var("OCHIN_KEEP_SHOWN").as_deref() == Ok("3")
+        });
+        let uid = list.use_id();
+        if !hurry_mode
+            && let Some((cached_uid, cached_heaps, gpu)) = self.heap_buffers_cache
+            && cached_uid == uid
+            && cached_heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3595,6 +3631,9 @@ impl State {
         // (`HostHeap::hurry_pass`).
         if let Some(_pass) = host.hurry_pass(crate::frame::current()) {
             let _ = self.heap_textures(list, heap, host, None);
+        }
+        if !hurry_mode {
+            self.heap_buffers_cache = Some((uid, self.heaps, gpu));
         }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
@@ -3663,7 +3702,14 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let uid = list.use_id();
+        if let Some((cached_uid, cached_heaps, gpu)) = self.heap_strides_cache
+            && cached_uid == uid
+            && cached_heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3678,6 +3724,7 @@ impl State {
         {
             list.keep(buffer);
         }
+        self.heap_strides_cache = Some((uid, self.heaps, gpu));
         Some(gpu)
     }
 
@@ -5471,7 +5518,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -5538,6 +5585,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -5713,7 +5761,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -5792,7 +5840,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -7213,6 +7261,7 @@ impl State {
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.prepared_depth_epoch = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
             self.batch = None;
         }
@@ -7231,10 +7280,11 @@ impl State {
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
+        let uid = list.use_id();
+        if self.batch_use_id != uid {
+            self.batch_use_id = uid;
             self.batch = None;
         }
         // A draw after dispatches waits for them.
@@ -7400,7 +7450,6 @@ impl State {
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
             && kind != DISPATCH
@@ -7409,7 +7458,12 @@ impl State {
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+        let uid = list.use_id();
+        let first_window = self.window_use_id != uid;
+        if first_window {
+            self.window_use_id = uid;
+        }
+        if !windowed || first_window {
             self.window = None;
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
@@ -7612,12 +7666,15 @@ impl State {
             self.drew(Some(p));
         }
         // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
-        // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`), and for
+        // the alpha/particle volume (`Role::Alpha`): the execution held back is
+        // recorded first. (Not after one joined to the run before: the tables
+        // noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && matches!(role, crate::ambient::Role::Miss | crate::ambient::Role::Alpha)
+            && (role != crate::ambient::Role::Alpha || crate::ambient::alpha_on())
             && crate::ambient::on(role)
         {
             unsettle_indirect(list);

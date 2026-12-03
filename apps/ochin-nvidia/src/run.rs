@@ -614,6 +614,7 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
+    let original_hash = prepared.original_hash;
     let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
@@ -776,6 +777,17 @@ pub fn run(
         let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { ochin_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
+        #[cfg(windows)]
+        {
+            // Opt-in or RT-off automatic GI Preset 0 (Series S) + Preset 1 (Series X) tuning
+            // (`OCHIN_RT_PRESET`; `off` disables).
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            if let Some((p0, p1)) = unsafe { ochin_loader::rt_preset::apply_asked(image.base(), size, &original_hash) }
+                && let Some(preset) = ochin_loader::rt_preset::asked()
+            {
+                println!("rt preset      {} (Series S: {p0:?}, Series X: {p1:?})", preset.name());
+            }
+        }
     }
     // Descriptor heap hooks (OCHIN_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

@@ -38,6 +38,7 @@ pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
+pub mod rt_preset;
 pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

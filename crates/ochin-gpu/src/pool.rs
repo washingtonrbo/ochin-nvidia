@@ -276,7 +276,23 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const MIB: u64 = 1 << 20;
+    const SMALL_BUDGET_FLOOR: u64 = 1024 * MIB;
+    const SMALL_BUDGET_CEILING: u64 = 7500 * MIB;
+    const SMALL_MIN_HEADROOM: u64 = 1024 * MIB;
     match memory {
+        // Real 6-8 GiB VRAM GPUs (DXGI budget <= 7500 MiB): hold at most 1 empty
+        // 64 MiB spare when headroom >= 1 GiB and usage < 80%, else 0 so freed
+        // VRAM returns to DXGI immediately instead of spilling to shared RAM
+        // (`Androtim/MiniVI` #400, GPL-3.0).
+        Some([budget, used, ..]) if (SMALL_BUDGET_FLOOR..=SMALL_BUDGET_CEILING).contains(&budget) => {
+            let headroom = budget.saturating_sub(used);
+            if u128::from(used) * 100 >= u128::from(budget) * 80 || headroom < SMALL_MIN_HEADROOM {
+                0
+            } else {
+                usize::from(keep)
+            }
+        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
@@ -3368,10 +3384,16 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
+        const MIB: u64 = 1 << 20;
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+        // 6-8 GiB DXGI budgets (<= 7500 MiB): at most 1 spare below 80% & >= 1 GiB headroom, else 0.
+        assert_eq!(spares(Some([5400 * MIB, 3800 * MIB, 0, 0]), true), 1);
+        assert_eq!(spares(Some([5400 * MIB, 3800 * MIB, 0, 0]), false), 0);
+        assert_eq!(spares(Some([5400 * MIB, 4350 * MIB, 0, 0]), true), 0);
+        assert_eq!(spares(Some([5400 * MIB, 4500 * MIB, 0, 0]), true), 0);
     }
 
     #[test]

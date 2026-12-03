@@ -978,6 +978,7 @@ fn sweep_pass(reclaimed_request: bool) {
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
+        crate::run_pressure_trims(crate::residency::critical_commit());
     }
     crate::shadow::trim_snapshot_pool(pressured);
     slice("the UAV spares");

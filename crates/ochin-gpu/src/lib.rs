@@ -456,6 +456,42 @@ pub use watch::{
 #[doc(hidden)]
 pub use watch::set_range_lock;
 
+/// Whether the host has less than 24 GiB of physical RAM (e.g. 16 GB PCs).
+#[cfg(windows)]
+pub fn small_host_ram() -> bool {
+    residency::small_host_ram()
+}
+
+/// Available Windows commit headroom in bytes (including pagefile growth room).
+#[cfg(windows)]
+pub fn commit_left() -> Option<u64> {
+    residency::memory_status().map(|s| residency::available_commit(&s))
+}
+
+#[cfg(windows)]
+static PRESSURE_TRIMS: std::sync::Mutex<Vec<fn(bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers an external memory-pressure trim callback invoked during host
+/// memory sweeps (`critical = true` when commit headroom is critically low).
+#[cfg(windows)]
+pub fn register_pressure_trim(cb: fn(bool)) {
+    let mut trims = PRESSURE_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+    if !trims.iter().any(|&f| std::ptr::fn_addr_eq(f, cb)) {
+        trims.push(cb);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn run_pressure_trims(critical: bool) {
+    let trims: Vec<fn(bool)> = PRESSURE_TRIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for cb in trims {
+        cb(critical);
+    }
+}
+
 #[cfg(test)]
 mod world_tests {
     #[test]

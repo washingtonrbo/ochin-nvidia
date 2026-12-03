@@ -255,7 +255,9 @@ try {
             "--set", "OCHIN_AMBIENT_AIR_PROBES=4",
             "--set", "OCHIN_AMBIENT_ONCE=1",
             "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=1",
-            "--set", "OCHIN_SHAPE_CACHE=1"
+            "--set", "OCHIN_SHAPE_CACHE=1",
+            "--set", "OCHIN_POOL_TRIM=1",
+            "--set", "OCHIN_TEX_COMPACT=1"
         )
         if ($totalRamGb -ge 24) {
             # Avoid throttling shader/pipeline compiles on Windows standby physical cache

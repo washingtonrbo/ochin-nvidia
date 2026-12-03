@@ -79,9 +79,10 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `OCHIN_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
-    /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
+    /// `OCHIN_STREAMLINE_PRESENT=0`: disables wrapping the swap chain with
+    /// Streamline's proxy when DLSS runs without frame generation (default: on
+    /// so Streamline observes every present, updates its VRAM budget, and frees
+    /// retired resources instead of logging `presentCommon() was not observed`).
     pub present_hook: bool,
     /// `OCHIN_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
@@ -127,7 +128,7 @@ impl Asked {
             reactive: var("OCHIN_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("OCHIN_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("OCHIN_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("OCHIN_STREAMLINE_PRESENT"),
+            present_hook: var("OCHIN_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("OCHIN_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -312,6 +313,9 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// Last render frame that evaluated DLSS SR (used to detect skipped-frame
+    /// discontinuities such as pause menu / loading transitions).
+    last_eval_frame: Option<u64>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
     /// the frame whose simulation began.
     framegen_on: bool,
@@ -324,6 +328,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
@@ -2356,6 +2361,10 @@ fn most_generated(code: i32, max: u32) -> u32 {
     if state_read(code) { max.max(1) } else { 1 }
 }
 
+fn should_reset_dlss(raw_reset: bool, changed: bool, last_frame: Option<u64>, cur_frame: u64) -> bool {
+    raw_reset || changed || last_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -2431,7 +2440,14 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         Some(opt)
     };
     let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    // Query supported DLSS Super Resolution modes only (`DLSS_ULTRA_QUALITY` is
+    // rejected by Streamline 2.x NGX with a `0 x 0` warning).
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes
+        .iter()
+        .copied()
+        .filter(|&m| m != abi::DLSS_ULTRA_QUALITY)
+        .map(|m| (m, optimal(&mut calls, m)))
+        .collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
         // Said once, with what would work: the line below repeats every frame and names
@@ -2462,9 +2478,14 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
+    let cur_frame = crate::frame::current();
+    let reset = should_reset_dlss(camera.reset, changed, calls.last_eval_frame, cur_frame);
     calls.last = Some((mode, camera.render, output));
+    calls.last_eval_frame = Some(cur_frame);
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let mut camera = camera.planes_in_order();
+    camera.reset = reset;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -2520,6 +2541,7 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    calls.last_eval_frame = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -4219,5 +4241,15 @@ mod framegen_tests {
         assert!(during < before / 50, "expected window fenced during cuInit: during={during} before={before}");
         assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
         assert!(!should_fence_device_made(true));
+    }
+
+    #[test]
+    fn dlss_resets_on_explicit_flag_size_change_or_frame_gap() {
+        assert!(!should_reset_dlss(false, false, None, 10));
+        assert!(!should_reset_dlss(false, false, Some(10), 11));
+        assert!(!should_reset_dlss(false, false, Some(10), 12));
+        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(should_reset_dlss(true, false, Some(10), 11));
+        assert!(should_reset_dlss(false, true, Some(10), 11));
     }
 }

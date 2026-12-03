@@ -86,9 +86,10 @@ pub const DOM_LOADS: u32 = 512;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one (`1023`, including
-/// [`WIDE`] and [`DOM_LOADS`]; `511` omits [`DOM_LOADS`]).
-pub const DEFAULT: u32 = ALL;
+/// The passes that run when nothing says which: every one but [`DOM_LOADS`]
+/// (`511`, [`WIDE`] included; `1023` asks for [`DOM_LOADS`] too, opt-in since
+/// a play session on an RTX 3050 ended in a GPU hang after 5 min with it on).
+pub const DEFAULT: u32 = ALL & !DOM_LOADS;
 
 /// `OCHIN_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -1975,6 +1976,18 @@ impl Module {
         let mut entry = vec![0usize; n];
         let mut exit = vec![None; n];
         let mut pinned = vec![false; n];
+        // Every loop header starts a region of its own: a load inside a loop
+        // never takes the value of one before it, nor of an earlier iteration.
+        // Without this a loop with no store in it (a wait on memory other
+        // waves write: `v = load(); while (v == 0) v = load();`) kept the
+        // region from before the loop, its load was merged with the first and
+        // the wave never left it (GPU hang, DXGI_ERROR_DEVICE_HUNG).
+        for &b in &tree.order {
+            if b != 0 && tree.preds[b].iter().any(|&p| dominates(&tree.idom, b, p)) {
+                pinned[b] = true;
+                entry[b] = b;
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;

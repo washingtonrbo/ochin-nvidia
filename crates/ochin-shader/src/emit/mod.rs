@@ -455,7 +455,8 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `OCHIN_SHADER_OPT`:
-/// - unset: every pass (`511`).
+/// - unset: every pass but 512 (`511`); `1023` adds 512, read-only raw buffer
+///   reads merged across blocks where no buffer store lies between (opt-in).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -2584,13 +2585,13 @@ mod tests {
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(all, 1023, "every pass including WIDE and DOM_LOADS");
-        assert_eq!(usual, all, "every pass, WIDE and DOM_LOADS too");
+        assert_eq!(usual, all & !super::bitcode::opt::DOM_LOADS, "every pass but DOM_LOADS (opt-in)");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("959")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("511")), all & !super::bitcode::opt::DOM_LOADS);
+        assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);

@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -231,6 +231,10 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
+    /// Loads from host-immutable runtime tables (e.g. the `SLOT_MEMORY` page
+    /// directory) that stay constant for the entire shader invocation and can
+    /// be CSE'd past stores (`lobomfz/VIctory-xmem` #166 / `Androtim/MiniVI` #396).
+    pure_loads: HashSet<u32>,
 }
 
 impl Module {
@@ -618,6 +622,15 @@ impl Module {
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
+    }
+
+    /// Marks a load instruction as pure across the entire shader invocation
+    /// (e.g. host-immutable `SLOT_MEMORY` directory reads), allowing CSE past
+    /// conditional fault stores.
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
+        }
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);

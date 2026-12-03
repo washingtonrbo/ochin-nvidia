@@ -83,6 +83,9 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Shades the probes whose light the air and smoke read (`CS_ShadeAlpha_`,
+    /// `OCHIN_AMBIENT_AIR_PROBES`, `ScarlettPort #843` / `VIctory-RTX v3.0.0`).
+    AirProbes,
     /// Filters the light transparent surfaces and particles get from their
     /// 32x16x64 volume (`CS_SpatialFilterAlpha`, `OCHIN_AMBIENT_ALPHA`).
     /// Ported from `lobomfz/VIctory-xmem` PR #186 & `Androtim/MiniVI` PR #394.
@@ -101,6 +104,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_ShadeAlpha_") {
+        Some(Role::AirProbes)
     } else if has(b"CS_SpatialFilterAlpha") {
         Some(Role::Alpha)
     } else if is_miss(container) {
@@ -126,6 +131,8 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the light of the air's probes is (`CS_ShadeAlpha_`, R11G11B10 3D volume).
+pub(crate) const AIR_PROBES: (u8, u32) = (1, 96);
 /// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
 /// particles (32x16x64 volume of R11G11B10_FLOAT).
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
@@ -165,6 +172,9 @@ fn set() -> Set {
 /// no stand-in set the builder is not asked (asking it can make its
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
+    if role == Role::AirProbes && air_probes().is_none() {
+        return false;
+    }
     let set = set();
     if set == Set::Off && specular().is_none() {
         return false;
@@ -311,14 +321,50 @@ fn air() -> f32 {
 }
 
 /// Upper-bound multiple for transparent surfaces and particles in their
-/// 32x16x64 volume (`OCHIN_AMBIENT_ALPHA=<multiple>`; unset or `on`: `1`,
-/// `0` or `off`: disabled; [`Role::Alpha`]).
+/// 32x16x64 volume (`OCHIN_AMBIENT_ALPHA=<multiple>`; unset: `0` off so
+/// world-space `OCHIN_AMBIENT_AIR_PROBES=4` handles smoke/air without
+/// screen-space froxel seams; `on` -> `1`, positive number -> that multiple).
 fn alpha() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
-        let set = std::env::var("OCHIN_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
+        let set = std::env::var("OCHIN_AMBIENT_ALPHA").unwrap_or_default();
         alpha_from(&set)
     })
+}
+
+/// The most the air's probes hold without rays (`CS_ShadeAlpha_`), as a
+/// multiple of the room's light (`OCHIN_AMBIENT_AIR_PROBES=<multiple>`;
+/// unset or empty: `4.0`; `0`/`off`/`false`/`no`: disabled).
+/// Ported from `ScarlettPort #843` via `HUAXIANs/VIctory-RTX v3.0.0`.
+fn air_probes() -> Option<f32> {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("OCHIN_AMBIENT_AIR_PROBES").unwrap_or_default();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Some(4.0);
+        }
+        if ["off", "false", "no"].iter().any(|off| trimmed.eq_ignore_ascii_case(off)) {
+            return None;
+        }
+        trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map_or(Some(4.0), |v| (v > 0.0).then_some(v))
+    })
+}
+
+/// `OCHIN_AMBIENT_CLEAN=1` (`cool_fox #151` via `VIctory-RTX v3.0.0`): caps
+/// radiance spikes/slow room mean/air scattering and smoothly blends
+/// near-surface (`<100 m`) screen probes to eliminate 16x16 stale probe mosaic.
+fn clean() -> &'static str {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("OCHIN_AMBIENT_CLEAN").is_some_and(|v| v == "1")) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
 }
 
 /// [`alpha`] from its setting: a finite multiple over `0` (or `on` -> `1`), else `0` (off).
@@ -423,6 +469,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef CLEAN
+        c = min(c, float3(30.0, 30.0, 30.0));
+#endif
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -448,7 +497,11 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = mean_sum[0] / CELLS;
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+        float3 updated = was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
+#ifdef CLEAN
+        updated = min(updated, 2.0);
+#endif
+        cells[CELLS] = float4(updated, 1.0);
     }
 }
 #endif
@@ -532,6 +585,25 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+#ifdef CLEAN
+    cap = min(cap, 0.5);
+#endif
+    float3 c = scattered[at];
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
+}
+// Bound world-space air/smoke probes (`CS_ShadeAlpha_`) to a multiple (`air`)
+// of the room's ambient luminance, preventing sky-bright smoke/fog glitches
+// without rays (`ScarlettPort #843` / `VIctory-RTX v3.0.0`).
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_probes(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
+    float cap = air * dot(room.rgb, LUMA);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -855,7 +927,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
+#ifdef CLEAN
+    float sky = saturate((c.z - 100.0) / 150.0);
+    float3 now = lerp(found * least, max(was, found * least), sky);
+#else
     float3 now = max(was, found * least);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -892,6 +969,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    probes: ID3D12PipelineState,
     alpha: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -907,7 +985,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -927,6 +1005,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let probes = pipeline("AIR", s!("clear_probes"))?;
     let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -941,6 +1020,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        probes,
         alpha,
         reflect,
         bound,
@@ -1356,6 +1436,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    let probes_cap = match role {
+        Role::AirProbes => match air_probes().filter(|_| constant == 0.0) {
+            Some(most) => most,
+            None => return false,
+        },
+        _ => 0.0,
+    };
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0 || !GATHERED.load(Ordering::Relaxed)) {
         return false;
     }
@@ -1380,7 +1467,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
+    words[10] = match role {
+        Role::AirProbes => probes_cap,
+        Role::Alpha => alpha(),
+        _ => air(),
+    }
+    .to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1408,6 +1500,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => {
                 l.SetPipelineState(&pass.air);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier(l);
+            }
+            Role::AirProbes => {
+                l.SetPipelineState(&pass.probes);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
                 uav_barrier(l);
             }
@@ -1464,6 +1561,7 @@ mod tests {
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
+            ("AIR", s!("clear_probes")),
             ("ALPHA", s!("bound_alpha")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),

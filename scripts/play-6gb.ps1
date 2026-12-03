@@ -13,7 +13,7 @@ param(
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\ochin-nvidia.exe",
     [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
-    [ValidateSet("quality", "balanced", "performance", "ultraperformance")][string]$DlssMode = "balanced",
+    [ValidateSet("quality", "balanced", "performance", "ultraperformance")][string]$DlssMode = "performance",
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
@@ -206,11 +206,11 @@ $seriesSRes = $sResMap[$DlssMode]
 
 $settingsFile = Join-Path $settingsDir "ochin-settings.txt"
 $settingsContent = @"
-OCHIN_SHARPEN=0.50
+OCHIN_SHARPEN=0.55
 OCHIN_SHARPENER=cas
 OCHIN_AMBIENT=0.85
 OCHIN_AMBIENT_SPECULAR=0
-OCHIN_AMBIENT_AIR=1.2
+OCHIN_AMBIENT_AIR=1.0
 OCHIN_WATER_LIGHT=1
 OCHIN_MFG_UNLOCKER=0
 OCHIN_MENU_CONSOLE=$Console
@@ -231,7 +231,7 @@ $Game = (Resolve-Path $Game).Path
 # Auto-maintain and run native ochin-nvidia.exe
 $targetExe = $Exe
 
-Write-Host "Iniciando ochin-nvidia ($Console preset, DLSS: $DlssMode, Sharpen: 0.35, Executable: $(Split-Path -Leaf $targetExe))..."
+Write-Host "Iniciando ochin-nvidia ($Console preset, DLSS: $DlssMode, Sharpen: 0.55 CAS, Executable: $(Split-Path -Leaf $targetExe))..."
 Push-Location (Split-Path $targetExe)
 try {
     # Check if executable supports play subcommand (with native FSR 3 Frame Generation + DLSS)
@@ -251,7 +251,11 @@ try {
             "--set", "OCHIN_INDIRECT_BATCH=3",
             "--set", "OCHIN_NARROW_BARRIERS=1",
             "--set", "OCHIN_THIN_COALESCE=1",
-            "--set", "OCHIN_PROCESS_MEMORY=0"
+            "--set", "OCHIN_PROCESS_MEMORY=0",
+            "--set", "OCHIN_AMBIENT_AIR_PROBES=4",
+            "--set", "OCHIN_AMBIENT_CLEAN=1",
+            "--set", "OCHIN_AMBIENT_ONCE=1",
+            "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=1"
         )
         if ($totalRamGb -ge 24) {
             # Avoid throttling shader/pipeline compiles on Windows standby physical cache

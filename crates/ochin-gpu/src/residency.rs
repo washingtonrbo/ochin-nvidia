@@ -324,9 +324,9 @@ fn pressure_strict() -> bool {
 fn next_pressure_for(was: bool, physical: u64, commit: u64, large_ram: bool, strict: bool) -> bool {
     if large_ram && !strict && commit >= 12 * GIB {
         if was {
-            physical < 2 * GIB
+            physical < GIB
         } else {
-            physical <= GIB
+            physical <= 512 * MIB
         }
     } else {
         next_pressure(was, physical, commit)
@@ -335,9 +335,9 @@ fn next_pressure_for(was: bool, physical: u64, commit: u64, large_ram: bool, str
 
 /// Effective host headroom reported to idle-eviction heuristics: ignores
 /// Windows standby physical dips on >=24 GiB PCs when commit >=12 GiB and
-/// physical >=1 GiB.
+/// physical >=512 MiB.
 fn effective_headroom(physical: u64, commit: u64, large_ram: bool, strict: bool) -> u64 {
-    if large_ram && !strict && commit >= 12 * GIB && physical >= GIB {
+    if large_ram && !strict && commit >= 12 * GIB && physical >= 512 * MIB {
         commit
     } else {
         physical.min(commit)
@@ -982,14 +982,15 @@ mod tests {
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
 
         // On >=24 GiB PCs with plentiful commit (>=12 GiB), Windows standby dips
-        // (~3 GiB free physical) must not trigger false-positive pressure sweeps.
+        // (~1-3 GiB free physical) must not trigger false-positive pressure sweeps.
         assert!(!next_pressure_for(false, 3 * GIB, 47 * GIB, true, false));
-        assert!(next_pressure_for(false, GIB, 47 * GIB, true, false));
-        assert!(next_pressure_for(true, 3 * GIB / 2, 47 * GIB, true, false));
-        assert!(!next_pressure_for(true, 2 * GIB, 47 * GIB, true, false));
+        assert!(!next_pressure_for(false, 980 * MIB, 46 * GIB, true, false));
+        assert!(next_pressure_for(false, 512 * MIB, 47 * GIB, true, false));
+        assert!(next_pressure_for(true, 768 * MIB, 47 * GIB, true, false));
+        assert!(!next_pressure_for(true, GIB, 47 * GIB, true, false));
         assert!(next_pressure_for(false, 3 * GIB, 47 * GIB, false, false));
         assert!(next_pressure_for(false, 3 * GIB, 47 * GIB, true, true));
-        assert_eq!(effective_headroom(3 * GIB, 47 * GIB, true, false), 47 * GIB);
+        assert_eq!(effective_headroom(980 * MIB, 46 * GIB, true, false), 46 * GIB);
         assert_eq!(effective_headroom(3 * GIB, 47 * GIB, false, false), 3 * GIB);
     }
 

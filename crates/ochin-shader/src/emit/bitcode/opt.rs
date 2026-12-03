@@ -78,12 +78,16 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// Global-buffer-aware CSE for `RawBuffer` SRV loads across dominated blocks
+/// and loops, while every path preserves global buffer memory (`MiniVI #396`,
+/// `lobomfz/VIctory-xmem` `fd19a20`, `ReTerryDavis/ReVIctory` `40b5f9c`).
+pub const DOM_LOADS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one, [`WIDE`] too
-/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
+/// The passes that run when nothing says which: every one (`1023`, including
+/// [`WIDE`] and [`DOM_LOADS`]; `511` omits [`DOM_LOADS`]).
 pub const DEFAULT: u32 = ALL;
 
 /// `OCHIN_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
@@ -121,6 +125,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -465,7 +470,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
@@ -475,7 +480,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.promote_float_phis();
                 }
-                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
+                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS | DOM_LOADS) != 0 {
                     changed |= self.merge(passes);
                 }
                 if passes & FOLD != 0 {
@@ -1898,8 +1903,147 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
+    }
+
+    /// Whether instruction `i` can modify or synchronize global buffer memory
+    /// (potentially aliasing a `RawBuffer` SRV): only buffer UAV stores,
+    /// buffer atomics, and global/group UAV barriers (`dx.op.barrier` with bit
+    /// value 2 or 4). LDS / private `Op::Store`, `Op::AtomicRmw`,
+    /// `Op::CmpXchg`, stage outputs (`storeOutput`, `emitIndices`, etc.),
+    /// `textureStore`, and group/LDS-only barriers cannot modify a `RawBuffer` SRV.
+    fn is_global_buffer_write(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Writes {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("storeOutput")
+                    || short.starts_with("storePatchConstant")
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+                    || short.starts_with("setMeshOutputCounts")
+                    || short.starts_with("emitIndices")
+                    || short.starts_with("emitStream")
+                    || short.starts_with("cutStream")
+                    || short.starts_with("discard")
+                    || short.starts_with("textureStore")
+                {
+                    return false;
+                }
+                if short == "barrier" {
+                    // DXIL barrier mode bits: 1 = SYNC_THREAD_GROUP,
+                    // 2 = UAV_FENCE_GLOBAL, 4 = UAV_FENCE_THREAD_GROUP,
+                    // 8 = TGSM_FENCE.
+                    return args
+                        .get(1)
+                        .and_then(|v| self.int_k(*v))
+                        .is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`).
+    fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let block_write: Vec<Option<usize>> = (0..n)
+            .map(|b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.is_global_buffer_write(effects, i))
+                    .map(|&i| n + i as usize)
+            })
+            .collect();
+        if !tree.order.iter().any(|&b| block_write[b].is_some()) {
+            return vec![0; n];
+        }
+        let mut entry = vec![0usize; n];
+        let mut exit = vec![None; n];
+        let mut pinned = vec![false; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &tree.order {
+                let new_entry = if b == 0 || pinned[b] {
+                    entry[b]
+                } else {
+                    let mut agreed = None;
+                    let mut conflict = false;
+                    for &p in &tree.preds[b] {
+                        let Some(r) = exit[p] else {
+                            continue;
+                        };
+                        match agreed {
+                            None => agreed = Some(r),
+                            Some(prev) if prev == r => {}
+                            Some(_) => {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if conflict {
+                        pinned[b] = true;
+                        b
+                    } else {
+                        agreed.unwrap_or(b)
+                    }
+                };
+                if new_entry != entry[b] {
+                    entry[b] = new_entry;
+                    changed = true;
+                }
+                let new_exit = Some(block_write[b].unwrap_or(entry[b]));
+                if new_exit != exit[b] {
+                    exit[b] = new_exit;
+                    changed = true;
+                }
+            }
+        }
+        entry
+    }
+
+    /// Returns a CSE key for read-only `RawBuffer` SRV loads (`kind == 11`, no
+    /// UAV/coherent/ROV flags) scoped by the current global-buffer `region`.
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
     }
 
     fn key(&self, i: u32) -> Option<Key> {
@@ -1940,6 +2084,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -2038,6 +2183,7 @@ impl Module {
             };
             read_mem.clear();
             read_lanes.clear();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             shared_const.clear();
             shared_dyn.clear();
             unknown_loads.clear();
@@ -2158,10 +2304,14 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -2519,12 +2669,18 @@ impl Module {
                                         read_mem.clear();
                                     }
                                 }
+                                if self.is_global_buffer_write(&effects, i) {
+                                    region = self.blocks.len() + i as usize;
+                                }
                             }
                             WriteKind::OutputOnly => {
                                 barriers.on_non_lds_sink_store();
                             }
                             WriteKind::ResourceMemory => {
                                 read_mem.clear();
+                                if self.is_global_buffer_write(&effects, i) {
+                                    region = self.blocks.len() + i as usize;
+                                }
                                 let name = self.funcs[f as usize]
                                     .name
                                     .strip_prefix("dx.op.")
@@ -2543,6 +2699,9 @@ impl Module {
                                     == "discard";
                                 read_mem.clear();
                                 read_lanes.clear();
+                                if self.is_global_buffer_write(&effects, i) {
+                                    region = self.blocks.len() + i as usize;
+                                }
                                 shared_const.clear();
                                 shared_dyn.clear();
                                 unknown_loads.clear();
@@ -3829,7 +3988,7 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            Op::Call(f, _) => effects[*f as usize] == Effect::Writes && !self.pure_loads.contains(&i),
             _ => false,
         }
     }

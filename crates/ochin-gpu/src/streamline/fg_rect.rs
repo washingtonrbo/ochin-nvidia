@@ -244,6 +244,40 @@ fn align(v: u64, to: u64) -> u64 {
     v.div_ceil(to) * to
 }
 
+/// D3D12's subresource index: `mip + array * mips + plane * mips * arrays`. Plane 0 of a
+/// depth-stencil texture is the depth, plane 1 the stencil.
+fn subresource_index(mip: u32, array: u32, plane: u32, mips: u32, arrays: u32) -> u32 {
+    mip + array * mips + plane * mips * arrays
+}
+
+/// A single-sample 2D texture: what the copies and the depth view here are made for.
+fn plain_texture(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 && d.Width > 0 && d.Height > 0
+}
+
+/// Whether a buffer footprint of the depth plane is in a format a copy takes: one plane,
+/// never a two-plane depth-stencil format (the R32G8X24 and R24G8 families).
+fn depth_footprint_ok(f: DXGI_FORMAT) -> bool {
+    !matches!(f.0, 19..=22 | 44..=47)
+}
+
+/// A transition of one subresource.
+fn transition_sub(resource: &ID3D12Resource, sub: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: sub,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
 /// What one read-back slot holds.
 #[derive(Clone, Copy)]
 struct Layout {
@@ -272,6 +306,8 @@ pub(crate) struct Bars {
     /// The band last given, and the one last logged.
     band: Option<Band>,
     logged: Option<Option<Band>>,
+    /// The inputs cannot be copied (format, samples, dimension, buffer): the rectangle stays whole.
+    disabled: bool,
 }
 
 impl Bars {
@@ -287,7 +323,7 @@ impl Bars {
         if mode != Mode::Off || clear {
             tracing::info!(?mode, clear, "FSR 3 frame generation: generation rectangle switches");
         }
-        Bars { mode, clear, hysteresis: Hysteresis::default(), slots: Vec::new(), kept: Vec::new(), zero: None, frame: 0, band: None, logged: None }
+        Bars { mode, clear, hysteresis: Hysteresis::default(), slots: Vec::new(), kept: Vec::new(), zero: None, frame: 0, band: None, logged: None, disabled: false }
     }
 
     /// The band the configuration names (`None`: the whole back buffer).
@@ -325,6 +361,10 @@ impl Bars {
         motion: (&ID3D12Resource, u32),
     ) {
         let Some(host) = crate::host::host() else { return };
+        if self.disabled && self.mode == Mode::Auto {
+            self.band = None;
+            return;
+        }
         match self.mode {
             Mode::Off => return,
             Mode::Manual(top, bottom) => self.band = manual_band(top, bottom, display[1]),
@@ -356,6 +396,7 @@ impl Bars {
         // hysteresis does not follow).
         let mapped = unsafe { slot.buffer.Map(0, None, Some(&mut data)) };
         if mapped.is_err() || data.is_null() {
+            once!(warn, "FSR 3 frame generation: the generation rectangle read-back could not be mapped; the rectangle stays whole");
             return None;
         }
         // SAFETY: the buffer is `size` bytes and was mapped whole.
@@ -397,8 +438,14 @@ impl Bars {
         let (Some((dtexel, dbpp_nominal)), Some((mtexel, mbpp))) = (depth_texel(dd.Format), motion_texel(md.Format)) else {
             let (what, format) = if depth_texel(dd.Format).is_none() { ("depth", dd.Format.0) } else { ("motion vector", md.Format.0) };
             once!(warn, depth_format = dd.Format.0, motion_format = md.Format.0, "FSR 3 frame generation: the generation rectangle cannot be looked for: the {what} format {format} is not supported");
+            self.disabled = true;
             return;
         };
+        if !plain_texture(&dd) || !plain_texture(&md) {
+            once!(warn, depth_samples = dd.SampleDesc.Count, motion_samples = md.SampleDesc.Count, "FSR 3 frame generation: the generation rectangle cannot be looked for: a multisampled or non-2D input");
+            self.disabled = true;
+            return;
+        }
         let layout_of = |desc: &D3D12_RESOURCE_DESC, base: u64| {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let (mut total, mut row_bytes) = (0u64, 0u64);
@@ -408,12 +455,25 @@ impl Bars {
         };
         let (dfoot, dend, drow) = layout_of(&dd, 0);
         let (mfoot, mend, _) = layout_of(&md, align(dend, 512));
+        // Subresource 0 of a depth-stencil texture is its depth plane, and the device gives its
+        // footprint in a one-plane format (the debug layer took the copy of a 960x540 R32G8X24
+        // depth, 2026-12-02). Should it ever give a two-plane format, the copy would be refused
+        // and the list would fail to close: no copy then, and the rectangle stays whole.
+        if !depth_footprint_ok(dfoot.Footprint.Format) || dend == 0 || mend == 0 {
+            once!(warn, depth_format = dd.Format.0, footprint_format = dfoot.Footprint.Format.0, "FSR 3 frame generation: the generation rectangle cannot be looked for: no copyable footprint of the depth plane");
+            self.disabled = true;
+            return;
+        }
         // (The depth plane of a depth-stencil format is 4 bytes a texel in the buffer, or 8: what the footprint says.)
         let dbpp = if dd.Width > 0 && drow >= dd.Width { (drow / dd.Width) as u32 } else { dbpp_nominal };
         let size = read_back_size(mfoot.Offset, mend);
         let index = self.frame as usize % SLOTS;
         if self.slots.get(index).is_none_or(|s| s.size != size) {
-            let Some(buffer) = host.read_back_buffer(size) else { return };
+            let Some(buffer) = host.read_back_buffer(size) else {
+                once!(warn, size, "FSR 3 frame generation: the read-back buffer for the generation rectangle could not be made; the rectangle stays whole");
+                self.disabled = true;
+                return;
+            };
             let fresh = Slot { buffer, size, layout: None };
             if index < self.slots.len() {
                 let old = std::mem::replace(&mut self.slots[index], fresh);
@@ -425,19 +485,23 @@ impl Bars {
         }
         self.frame += 1;
         let slot = &mut self.slots[index];
-        let barriers = |a: &ID3D12Resource, s: u32, before: bool| {
+        // Only the subresource copied (mip 0, slice 0, plane 0: the depth plane) changes state;
+        // the stencil plane is left as it is.
+        let dsub = subresource_index(0, 0, 0, dd.MipLevels.into(), dd.DepthOrArraySize.into());
+        let msub = subresource_index(0, 0, 0, md.MipLevels.into(), md.DepthOrArraySize.into());
+        let barriers = |a: &ID3D12Resource, sub: u32, s: u32, before: bool| {
             let (from, to) = (D3D12_RESOURCE_STATES(s as i32), D3D12_RESOURCE_STATE_COPY_SOURCE);
             let (from, to) = if before { (from, to) } else { (to, from) };
-            (from != to).then(|| crate::host::transition(a, from, to))
+            (from != to).then(|| transition_sub(a, sub, from, to))
         };
-        let pre: Vec<_> = [barriers(depth.0, depth.1, true), barriers(motion.0, motion.1, true)].into_iter().flatten().collect();
-        let post: Vec<_> = [barriers(depth.0, depth.1, false), barriers(motion.0, motion.1, false)].into_iter().flatten().collect();
+        let pre: Vec<_> = [barriers(depth.0, dsub, depth.1, true), barriers(motion.0, msub, motion.1, true)].into_iter().flatten().collect();
+        let post: Vec<_> = [barriers(depth.0, dsub, depth.1, false), barriers(motion.0, msub, motion.1, false)].into_iter().flatten().collect();
         // SAFETY: an open list, live resources borrowed for the copies.
         unsafe {
             if !pre.is_empty() {
                 list.ResourceBarrier(&pre);
             }
-            for (texture, foot) in [(depth.0, dfoot), (motion.0, mfoot)] {
+            for (texture, foot, sub) in [(depth.0, dfoot, dsub), (motion.0, mfoot, msub)] {
                 let to = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&slot.buffer),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -446,7 +510,7 @@ impl Bars {
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(texture),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
                 };
                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
@@ -482,7 +546,7 @@ impl Bars {
         let tr = |h: u32| (scale(h, top, true), scale(h, bottom, false));
         let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
         // Motion vectors.
-        if let Some((_, bpp)) = motion_texel(md.Format) {
+        if let Some((_, bpp)) = motion_texel(md.Format).filter(|_| plain_texture(&md)) {
             let (t, b) = tr(md.Height);
             let (w, h) = (md.Width as u32, md.Height);
             let pitch = align(u64::from(w * bpp), 256);
@@ -515,7 +579,7 @@ impl Bars {
                 let wanted = D3D12_RESOURCE_STATE_COPY_DEST;
                 let mut pre = Vec::new();
                 if state(motion.1) != wanted {
-                    pre.push(crate::host::transition(motion.0, state(motion.1), wanted));
+                    pre.push(transition_sub(motion.0, 0, state(motion.1), wanted));
                 }
                 // SAFETY: an open list; locations of live resources.
                 unsafe {
@@ -530,7 +594,7 @@ impl Bars {
                         }
                     }
                     if !pre.is_empty() {
-                        list.ResourceBarrier(&[crate::host::transition(motion.0, wanted, state(motion.1))]);
+                        list.ResourceBarrier(&[transition_sub(motion.0, 0, wanted, state(motion.1))]);
                     }
                 }
             }
@@ -543,7 +607,7 @@ impl Bars {
             _ => None,
         };
         match view {
-            Some(format) if dd.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) => {
+            Some(format) if dd.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && plain_texture(&dd) => {
                 let (t, b) = tr(dd.Height);
                 let mut rects = Vec::new();
                 if t > 0 {
@@ -563,13 +627,13 @@ impl Bars {
                 // SAFETY: an open list; a live depth texture and a view just made.
                 unsafe {
                     if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[crate::host::transition(depth.0, state(depth.1), wanted)]);
+                        list.ResourceBarrier(&[transition_sub(depth.0, 0, state(depth.1), wanted)]);
                     }
                     if !rects.is_empty() {
                         list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, if inverted { 0.0 } else { 1.0 }, 0, Some(&rects));
                     }
                     if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[crate::host::transition(depth.0, wanted, state(depth.1))]);
+                        list.ResourceBarrier(&[transition_sub(depth.0, 0, wanted, state(depth.1))]);
                     }
                 }
             }
@@ -687,6 +751,41 @@ mod tests {
         assert!(!row_uniform(&[1, 2, 3, 4, 9, 9, 9, 9, 1, 2, 3, 5, 9, 9, 9, 9], 8, 4));
         // The same plane as 4-byte texels.
         assert!(row_uniform(&[1, 2, 3, 4, 1, 2, 3, 4], 4, Texel::Depth32Stencil.depth_bytes()));
+    }
+
+    #[test]
+    fn subresource_math() {
+        // One mip, one slice: plane 0 is 0, the stencil plane 1.
+        assert_eq!(subresource_index(0, 0, 0, 1, 1), 0);
+        assert_eq!(subresource_index(0, 0, 1, 1, 1), 1);
+        // 3 mips, 2 slices, plane 1: 3 * 2 = 6 on.
+        assert_eq!(subresource_index(1, 1, 1, 3, 2), 1 + 3 + 6);
+    }
+
+    #[test]
+    fn depth_footprints_of_one_plane() {
+        for f in [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D32_FLOAT] {
+            assert!(depth_footprint_ok(f), "{}", f.0);
+        }
+        for f in [DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT] {
+            assert!(!depth_footprint_ok(f), "{}", f.0);
+        }
+    }
+
+    #[test]
+    fn plain_textures() {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 960,
+            Height: 540,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(plain_texture(&d));
+        assert!(!plain_texture(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..d }));
+        assert!(!plain_texture(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..d }));
     }
 
     /// The read-back buffer holds depth and then the motion vectors.

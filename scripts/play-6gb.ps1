@@ -206,7 +206,8 @@ $seriesSRes = $sResMap[$DlssMode]
 
 $settingsFile = Join-Path $settingsDir "ochin-settings.txt"
 $settingsContent = @"
-OCHIN_SHARPEN=0.35
+OCHIN_SHARPEN=0.50
+OCHIN_SHARPENER=cas
 OCHIN_AMBIENT=0.85
 OCHIN_AMBIENT_SPECULAR=0
 OCHIN_AMBIENT_AIR=1.2
@@ -252,6 +253,11 @@ try {
             "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_PROCESS_MEMORY=0"
         )
+        if ($totalRamGb -ge 24) {
+            # Avoid throttling shader/pipeline compiles on Windows standby physical cache
+            # while keeping OCHIN_COMMIT_FLOOR_MB=4096 active as the OOM safeguard.
+            $playArgs += @("--set", "OCHIN_MEMORY_FLOOR_MB=0")
+        }
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }

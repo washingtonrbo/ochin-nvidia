@@ -71,7 +71,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `OCHIN_HDR_CLAMP=0`, `OCHIN_SAMPLED_MARKS=1` or `OCHIN_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 53] = [
+const KEYED: [&str; 56] = [
     "OCHIN_EXACT64",
     "OCHIN_WAVE_WIDE",
     "OCHIN_WATER_VOLUME_PORTALS",
@@ -125,6 +125,9 @@ const KEYED: [&str; 53] = [
     "OCHIN_GUARD_LIVENESS",
     "OCHIN_LDS_BATCH",
     "OCHIN_PAIR_FIRST",
+    "OCHIN_LEGACY_FINITE",
+    "OCHIN_MOVREL_WATERFALL",
+    "OCHIN_LICM_CBUF",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -189,6 +192,11 @@ fn build() -> [u8; 32] {
         if ochin_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"OCHIN_SAMPLED_MARKS=1");
             bytes.push(0);
+        }
+        // (Programs with loop limits of their own are keyed apart, `host_shader`.)
+        let named = ochin_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::warn!(programs = ?named, "OCHIN_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&ochin_shader::emit::shader_opt().to_le_bytes());
@@ -408,7 +416,18 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     };
     let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
+        // A program with a loop limit of its own (`OCHIN_SHADER_LOOP_LIMIT_OF`) has its own
+        // key, the variant's with the limit; every other program keeps the one it had.
+        Some(cache) => match ochin_shader::emit::program_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&key);
+                named.update(b"OCHIN_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &key, container, translate),
+        },
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -1062,6 +1081,8 @@ mod tests {
             "OCHIN_HOST_FLOAT",
             // #404: keyed only when on, beside OCHIN_BVH_NO_HIT.
             "OCHIN_PORT_CBV",
+            // Keyed only when set, as above (program_loop_limit: the named programs' own key).
+            "OCHIN_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "OCHIN_PARTICLE_KNEE",
             // Hardware ray tracing: keyed only when on, as OCHIN_PORT_CBV.

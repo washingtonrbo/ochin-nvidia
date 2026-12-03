@@ -455,7 +455,7 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `OCHIN_SHADER_OPT`:
-/// - unset: every pass except `WIDE` (`447`).
+/// - unset: every pass (`511`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -558,6 +558,69 @@ pub mod rdna {
     /// the product as it rounds elsewhere: no plain product of bounded
     /// factors (only [`super::host_float`]).
     pub const ZERO_SIGN: u32 = 16;
+}
+
+/// Loop limits of single programs (`OCHIN_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
+/// build): the 16 hex digits a run's log names a shader by (the start of the BLAKE3 hash of its
+/// container), and the limit of that program's loops in place of its stage's. For programs whose
+/// loops go round long past what they compute: the title's BVH rehydration programs
+/// (`caa78b8ca62bc3d6`, `28918b7150a7aad5`) go round a node's children as many times as the top
+/// byte of its header says, and the lanes past a structure's last node read that byte from
+/// whatever lies after it, up to 255 times; a real node has at most 4 children, and their other
+/// loops go round at most 24 times. Part of the translation: the shader cache keys the programs
+/// named on it. Unset, [`PROGRAM_LOOP_LIMITS_BY_DEFAULT`]; set empty, none.
+pub fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let value = std::env::var("OCHIN_SHADER_LOOP_LIMIT_OF").ok();
+        parse_program_loop_limits(Some(value.as_deref().unwrap_or(PROGRAM_LOOP_LIMITS_BY_DEFAULT)))
+    })
+}
+
+/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
+/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
+/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
+/// 0.88 ms less, picture unchanged (2026-12-02).
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+
+/// The loop limit of its own `OCHIN_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
+pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_loop_limits(), container)
+}
+
+/// `OCHIN_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
+/// limit of at least 1 are left out. Pure, for testing.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_set(Some(limit), 0, u32::MAX);
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0).then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any). Pure, for testing.
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+}
+
+thread_local! {
+    /// The loop limit of its own [`translate`] found for the program it translates on this
+    /// thread ([`program_loop_limit`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own of the program being translated on this thread, if it has one.
+fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -705,12 +768,22 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    match translate_plain(container) {
+    with_program_loop_limit(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
+}
+
+/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
+/// translate` does, or with [`translate`]), with the loop limit of its own
+/// `OCHIN_SHADER_LOOP_LIMIT_OF` names for it.
+pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
 }
 
 mod mesh_link;
@@ -1612,7 +1685,12 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// VGPRs a host lane (past the 255 an NVIDIA thread has, so they spill) and walk the
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
+///
+/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
+/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
+/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
+/// boat scene, picture unchanged (2026-12-02).
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
 
 /// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
 /// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
@@ -2506,12 +2584,12 @@ mod tests {
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(usual, all, "every pass, WIDE too");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("447")), usual);
+        assert_eq!(parse_shader_opt(Some("447")), all & !super::bitcode::opt::WIDE);
         assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
@@ -2526,6 +2604,26 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        use super::{parse_program_loop_limits, program_loop_limit_in};
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None, "unset, nothing is named");
+        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
+        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
+        // The default names CS_ShadowTileBalanceRTCost at 1,024.
+        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
     }
     use super::container::SigElement;
     use super::shader::Shader;

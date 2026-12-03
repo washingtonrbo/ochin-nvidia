@@ -123,6 +123,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("OCHIN_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("OCHIN_HELPER_PRIORITY", "1"),
+    // The title's "highest" job threads held at normal, below the submitting thread and those
+    // helpers; time critical (audio) kept (Series S bench, RTX 5070 + Ryzen 5 7500X3D: frame time
+    // in the heavy part 44.7 -> 40.8 ms, p99 55.6 -> 50.5 ms, textures shown in time far more often)
+    ("OCHIN_TITLE_PRIORITY_MAX", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("OCHIN_WC_NO_BACK", "1"),
     ("OCHIN_WC_NO_BACK_MIN_KB", "1024"),
@@ -236,7 +240,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // barrier, so they translate instead of being dropped: their absence left reflections
     // smeared and ghosting (#74, #41). City flights 2026-12-02: 15.22/14.31 fps against 15.29, no
     // deaths, recordings clean (no garbage on glass or cars). Part of the shader cache key.
-    ("OCHIN_EXACT64", "1"),
+    // The SSR pre-pass (34992f2b65a789a5) is left out: folded, it washed out the phone's screen and
+    // glass (#267, the reporter's per-hash runs: the two resolves alone look right, it alone does
+    // not). `--set OCHIN_EXACT64=1` folds all three again.
+    ("OCHIN_EXACT64", "71883e40620a567a+7168dd781ca7efb9"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -811,6 +818,7 @@ fn players_own(key: &str) -> bool {
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
         "OCHIN_TEARING",
         "OCHIN_SHARPEN",
+        "OCHIN_SHARPENER",
         "OCHIN_KEY_STICK_MENU",
         "OCHIN_SHOW_CONSOLE",
     ];

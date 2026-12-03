@@ -173,7 +173,7 @@ const PAGE: &str = "OCHIN_MENU_PAGE";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "OCHIN_DLSS_PRESET" | SHARPEN | "OCHIN_MENU_FPS" => "picture",
+        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "OCHIN_DLSS_PRESET" | SHARPEN | SHARPENER | "OCHIN_MENU_FPS" => "picture",
         "OCHIN_AMBIENT" | "OCHIN_SHADOW_LIFT" | "OCHIN_PROBE_NEUTRAL" | "OCHIN_AMBIENT_SPECULAR"
         | "OCHIN_AMBIENT_AIR" | "OCHIN_WATER_LIGHT" | "OCHIN_LEAVE_OUT" | "OCHIN_PAINTED_EVERY" => "lighting",
         "OCHIN_INPLACE_VIEW" | "OCHIN_VRAM_BUDGET_MB" | "OCHIN_SOFT_VIEWS" | "OCHIN_TEXTURE_NO_WAIT"
@@ -255,8 +255,9 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
-/// NIS sharpening after DLSS (`crate::sharpen`), live.
+/// Sharpening after DLSS (`crate::sharpen`) and which filter, live.
 const SHARPEN: &str = crate::sharpen::SWITCH;
+const SHARPENER: &str = crate::sharpen::SHARPENER;
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 /// A part of the stats panel: shown unless turned off.
@@ -357,8 +358,9 @@ const ITEMS: &[Item] = &[
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
     Item { var: "OCHIN_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    // NIS sharpening of the DLSS output (crate::sharpen); nothing without DLSS.
-    Item { var: SHARPEN, label: "SHARPEN (NIS)", values: &[("0", "OFF"), ("0.2", "0.2"), ("0.35", "0.35"), ("0.5", "0.5"), ("0.7", "0.7"), ("1", "1.0 (MAX)")], live: true },
+    // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
+    Item { var: SHARPEN, label: "SHARPEN AMOUNT", values: &[("0", "OFF"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "2.0 (MAX)")], live: true },
+    Item { var: SHARPENER, label: "SHARPENER", values: &[("", "NIS"), ("cas", "CAS")], live: true },
     Item { var: "OCHIN_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "OCHIN_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "OCHIN_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -696,9 +698,14 @@ fn about_item(var: &str) -> [&'static str; 3] {
         FORCE_MFG => ABOUT_FORCE_MFG,
         "OCHIN_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
         SHARPEN => [
-            "SHARPENS THE PICTURE DLSS MAKES (NVIDIA IMAGE SCALING),",
-            "BEFORE THE INTERFACE IS DRAWN. HIGHER IS SHARPER. ONLY",
-            "WITH DLSS ON. APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+            "SHARPENS THE PICTURE DLSS MAKES, BEFORE THE INTERFACE IS",
+            "DRAWN. HIGHER IS SHARPER. ONLY WITH DLSS ON. APPLIES LIVE",
+            "AND SAVES. ABOVE 1.0 GOES PAST THE FILTER'S OWN MOST.",
+        ],
+        SHARPENER => [
+            "NIS FOLLOWS EDGES. CAS SHARPENS FINE TEXTURE TOO. AMOUNT",
+            "IS SHARPEN AMOUNT. CAS ONLY WORKS ON A PICTURE OF 8-BIT",
+            "COLOUR (THE PRESENTED SCENE); ELSE NIS. LIVE, SAVED.",
         ],
         _ => [""; 3],
     }
@@ -1946,6 +1953,7 @@ impl Menu {
             "OCHIN_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "OCHIN_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
             SHARPEN => crate::sharpen::set(value),
+            SHARPENER => crate::sharpen::set_sharpener(value),
             _ => {}
         }
     }
@@ -3063,7 +3071,7 @@ mod tests {
         assert_eq!(crate::compose::shadow_lift(), 0.3);
     }
 
-    /// SHARPEN (NIS) is on the PICTURE page and live: each value sets what the next DLSS
+    /// SHARPEN AMOUNT is on the PICTURE page and live: each value sets what the next DLSS
     /// upscaling reads (`crate::sharpen::strength`) and is saved at once; OFF is 0, and an
     /// unset value shows as OFF.
     #[test]
@@ -3102,7 +3110,7 @@ mod tests {
         let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
         turn_to(&mut menu, "picture");
         assert!(menu.rows().contains(&row));
-        for (value, expected) in [("0.2", 0.2), ("0.35", 0.35), ("0.5", 0.5), ("0.7", 0.7), ("1", 1.0), ("0", 0.0)] {
+        for (value, expected) in [("0.05", 0.05), ("0.1", 0.1), ("0.15", 0.15), ("0.2", 0.2), ("0.25", 0.25), ("0.3", 0.3), ("0.35", 0.35), ("0.4", 0.4), ("0.45", 0.45), ("0.5", 0.5), ("0.55", 0.55), ("0.6", 0.6), ("0.65", 0.65), ("0.7", 0.7), ("0.75", 0.75), ("0.8", 0.8), ("0.85", 0.85), ("0.9", 0.9), ("0.95", 0.95), ("1", 1.0), ("1.1", 1.1), ("1.2", 1.2), ("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.6", 1.6), ("1.7", 1.7), ("1.8", 1.8), ("1.9", 1.9), ("2", 2.0), ("0", 0.0)] {
             menu.change_and_save(row, 1);
             assert_eq!(menu.values[row], value);
             assert_eq!(crate::sharpen::strength(), expected);

@@ -1344,15 +1344,19 @@ pub(crate) fn log_removal_context() {
 /// making: `(faulting address, breadcrumbs)`. The faulting address in every
 /// build (it costs next to nothing); breadcrumbs (which list stopped, at
 /// which command) with the diagnostics switches, and with hardware ray
-/// tracing (`OCHIN_HW_RT=1`), whose device losses name nothing otherwise.
+/// tracing (`OCHIN_HW_RT=1`, whose device losses name nothing otherwise)
+/// when asked for with `OCHIN_D3D12_DRED=1` or `light`, in any build: on
+/// an RTX 2080 Ti they took the card from 49 to 134 ms a frame.
 /// `OCHIN_D3D12_DRED=0`: none.
 pub(crate) fn dred_kept() -> (bool, bool) {
     static KEPT: OnceLock<(bool, bool)> = OnceLock::new();
     *KEPT.get_or_init(|| {
-        if std::env::var_os("OCHIN_D3D12_DRED").is_some_and(|v| v == "0") {
+        let asked = std::env::var_os("OCHIN_D3D12_DRED");
+        if asked.as_ref().is_some_and(|v| v == "0") {
             return (false, false);
         }
-        (true, dred_on() || dred_light() || crate::hwrt::requested())
+        let rt_crumbs = asked.is_some_and(|v| v == "1" || v == "light") && crate::hwrt::requested();
+        (true, dred_on() || dred_light() || rt_crumbs)
     })
 }
 
@@ -1685,6 +1689,34 @@ fn vram_budget_cap() -> Option<u64> {
         tracing::info!(mb, "the card's memory: no more than this is taken as the budget (OCHIN_VRAM_BUDGET_MB)");
         Some(mb << 20)
     })
+}
+
+/// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
+const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+
+/// What a small card's budget is planned under, in bytes, when no `OCHIN_VRAM_BUDGET_MB` is
+/// given (`OCHIN_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
+fn small_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("OCHIN_SMALL_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            .min(2048)
+    }) << 20
+}
+
+/// The budget planned with for a system budget of `system` bytes: `cap` when given; else, on a
+/// card under [`SMALL_CARD_BUDGET`], `system` less `headroom`, never under 2 GiB nor over `system`.
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+    if let Some(cap) = cap {
+        return system.min(cap);
+    }
+    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system.saturating_sub(headroom).max(2048 << 20).min(system)
 }
 
 /// The host if it has been made (never makes it).
@@ -4986,6 +5018,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Uploads other lists' texture passes recorded, claimed by this list's
+    /// prelude ahead of its own (`crate::texture::hoist`): held as long.
+    hoisted_uploads: Vec<crate::texture::PreludeUpload>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -5112,6 +5147,7 @@ impl Deferred {
         self.copies.trim();
         self.uploads.trim();
         self.prelude_uploads.clear();
+        self.hoisted_uploads.clear();
         self.upload_bytes = 0;
         self.kept.trim();
         self.bound.trim();
@@ -8112,6 +8148,7 @@ pub(crate) mod card_copy;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
+pub(crate) mod heap_order;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
@@ -11135,6 +11172,15 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // With thin lists and `OCHIN_THIN_HEAP_ORDER`: the refreshes heap
+        // buffer passes found, once the passes this submission's lists may
+        // have skipped have ended, go in front of its first list's steps,
+        // before anything plans or asks about them (`heap_order`).
+        if let Some(first) = runs.first()
+            && heap_order::on()
+        {
+            heap_order::take_into(first);
+        }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -11437,7 +11483,20 @@ impl Host {
         // Whether a list ahead in the submission writes title memory in
         // place from shaders ([`card_copy`]).
         let mut card_wait = false;
+        // With thin lists and `OCHIN_THIN_UPLOAD_ORDER`: the uploads that
+        // texture passes recorded, once the passes this submission's lists
+        // may have read slots of have ended, go on the prelude of its first
+        // title list, ahead of that list's own (`crate::texture::hoist`).
+        // (Our list of steps done on the card, if any, samples no title
+        // texture.)
+        let mut hoisted = if crate::texture::hoist::on() { crate::texture::hoist::take() } else { Vec::new() };
+        let first_title_run = usize::from(own.is_some());
         for (run_idx, list) in runs.iter().enumerate() {
+            let mut claimed = Vec::new();
+            if run_idx == first_title_run && !hoisted.is_empty() {
+                batch.flush_copy();
+                claimed = list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted));
+            }
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
                 batch.flush_copy();
@@ -11449,7 +11508,11 @@ impl Host {
                 batch.flush_copy();
             }
             // (None unless `OCHIN_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            let mut uploads = list.prelude_uploads(&mut batch);
+            if !claimed.is_empty() {
+                claimed.append(&mut uploads);
+                uploads = claimed;
+            }
             if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_wait) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
@@ -14481,8 +14544,45 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|upload| {
+                let first = upload.finish_refresh();
+                if upload.was_hoisted() {
+                    crate::texture::hoist::own_list(first.is_some());
+                }
+                first.map(|first| (upload, first))
+            })
             .collect()
+    }
+
+    /// At submission, before the list's steps: the uploads texture passes of
+    /// other lists recorded (`crate::texture::hoist::take`), claimed for this
+    /// list's prelude ahead of its own uploads, each with whether it is the
+    /// first upload into its host copy. Their staging buffers are refreshed
+    /// first, and those claimed are held until the list is reset.
+    fn claim_hoisted(
+        &self,
+        batch: &mut Batch,
+        hoisted: Vec<crate::texture::PreludeUpload>,
+    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        for upload in &hoisted {
+            let staging = upload.staging();
+            if batch.texture_due_staging(&staging) {
+                batch.due.push(staging);
+            }
+        }
+        batch.refresh_textures();
+        let total = hoisted.len();
+        let claimed: Vec<_> = hoisted
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect();
+        crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
+        let mut deferred = self.deferred();
+        for (upload, _) in &claimed {
+            upload.note_hoisted();
+            deferred.hoisted_uploads.push(upload.clone());
+        }
+        claimed
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -18448,6 +18548,8 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::texture::hoist::line();
+            heap_order::line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =
@@ -19098,14 +19200,22 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // `OCHIN_SHARPEN` with two planes: the scene sharpened before the
+            // interface goes over it; what is composed, and what frame
+            // generation is given as the colour without the interface.
+            let sharpened = match planes {
+                Some((_, Some(_))) if p.composer.is_some() => crate::sharpen::at_present(self, copy, texture, state, video),
+                _ => None,
+            };
+            let (scene, scene_state) = sharpened.as_ref().map_or((texture, state), |(t, s)| (t, *s));
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
                     copy.keep(over);
                 }
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    if scene_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(scene, scene_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     if let Some((over, over_state, _)) = over
                         && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -19119,7 +19229,7 @@ impl Host {
                         self,
                         compose_slot,
                         list,
-                        (texture, base_fmt, placement[0]),
+                        (scene, base_fmt, placement[0]),
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
                         &back,
                         (width, height),
@@ -19145,8 +19255,8 @@ impl Host {
                         );
                     }
                     let mut post = Vec::with_capacity(3);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
+                    if scene_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(scene, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, scene_state));
                     }
                     if let Some((over, over_state, _)) = over
                         && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -19310,7 +19420,7 @@ impl Host {
                 list,
                 [width, height],
                 format,
-                (texture, state_u32),
+                (scene, scene_state.0 as u32),
                 composed && overlay.is_some(),
                 video,
             );
@@ -19365,7 +19475,7 @@ impl Host {
             let presenting = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
-                    base: (texture, state_u32),
+                    base: (scene, scene_state.0 as u32),
                     overlay: overlay.filter(|_| composed),
                     size: [width, height],
                 },
@@ -20139,8 +20249,19 @@ impl Host {
             }
             VIDEO_MEMORY_AT.store(now_ms() + 1, Ordering::Release);
         }
-        // (`OCHIN_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (`OCHIN_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
+        // small card is planned under its budget, [`small_card_headroom`])
+        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if budget < own.Budget && vram_budget_cap().is_none() {
+            SAID.call_once(|| {
+                tracing::info!(
+                    system_mb = own.Budget >> 20,
+                    planned_mb = budget >> 20,
+                    "small card: planned under the system's budget (OCHIN_SMALL_CARD_HEADROOM_MB=0 turns it off)"
+                );
+            });
+        }
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

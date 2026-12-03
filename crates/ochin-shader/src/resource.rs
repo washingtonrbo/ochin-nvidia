@@ -67,6 +67,13 @@ fn raw_high() -> bool {
     *ON.get_or_init(|| std::env::var_os("OCHIN_RAW_HIGH").is_some_and(|v| v == "1"))
 }
 
+/// Whether waterfall loops over an M0 register index are proven and run once
+/// per lane (`OCHIN_MOVREL_WATERFALL`, on unless `0`).
+fn movrel_waterfalls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCHIN_MOVREL_WATERFALL").is_none_or(|v| v != "0"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -390,6 +397,45 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index (12-02): the compiler loops
+    // `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI; s_and_saveexec;
+    // s_mov m0, sX; v_movreld/v_movrels; exec ^= vcc` until every lane wrote
+    // (or read) its own register. Lowered per lane, M0 can be each lane's own
+    // index: proven like a descriptor's loop, one pass serves every lane
+    // instead of one pass per distinct index, each pass a select over the
+    // whole register range (CS_ShadowTileBalanceRTCost: 7 such loops over 87
+    // registers). Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

@@ -1364,12 +1364,33 @@ fn zz_u16(v: u8) -> u16 {
     u16::from(v >> 1) ^ u16::from(v & 1).wrapping_neg()
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring (~21.5 KiB) reused across decode calls so
+    /// DirectStorage texture requests never pay per-call heap allocation or
+    /// zero-initialisation. [`pick`] only reads slots `i - r` (`1 <= r <= i`)
+    /// written earlier in the same decode call.
+    static BC7_HISTORY: std::cell::RefCell<Box<[(Bc7Ep, Bc7Ix); HISTORY]>> =
+        std::cell::RefCell::new(alloc_boxed_array());
+}
+
 #[inline(never)]
 fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    BC7_HISTORY.with_borrow_mut(|history| {
+        let history: &mut [(Bc7Ep, Bc7Ix); HISTORY] = history;
+        decode_bc7_with(src, dst, t, history)
+    })
+}
+
+#[inline(always)]
+fn decode_bc7_with(
+    src: &[u8],
+    dst: &mut [u8],
+    t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
-    let mut history = alloc_boxed_array::<(Bc7Ep, Bc7Ix), HISTORY>();
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     let dict = &t.bc7;
     let ctrl7_meta = &t.ctrl7_meta;
@@ -1389,7 +1410,7 @@ fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
             let subsets = usize::from(meta.subsets);
             let prec = meta.prec;
             let columns = usize::from(meta.columns);
-            let r = &pick(i, ep_ref, &history, dict, &zero).0;
+            let r = &pick(i, ep_ref, history, dict, &zero).0;
             let mut ep = Bc7Ep {
                 ctrl: meta.ctrl,
                 rows: [[0; 8]; 3],
@@ -1445,7 +1466,7 @@ fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
             }
 
             let bits = meta.idx_bits;
-            let rx = &pick(i, ix_ref, &history, dict, &zero).1;
+            let rx = &pick(i, ix_ref, history, dict, &zero).1;
             let mut ix = Bc7Ix {
                 bits,
                 ix: [[0; 16]; 2],
@@ -1717,12 +1738,30 @@ const fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
+thread_local! {
+    /// Per-thread BC6H history ring (~11 KiB) reused across decode calls.
+    static BC6_HISTORY: std::cell::RefCell<Box<[(Bc6Ep, Bc6Ix); HISTORY]>> =
+        std::cell::RefCell::new(alloc_boxed_array());
+}
+
 #[inline(never)]
 fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    BC6_HISTORY.with_borrow_mut(|history| {
+        let history: &mut [(Bc6Ep, Bc6Ix); HISTORY] = history;
+        decode_bc6_with(src, dst, t, history)
+    })
+}
+
+#[inline(always)]
+fn decode_bc6_with(
+    src: &[u8],
+    dst: &mut [u8],
+    t: &Tables,
+    history: &mut [(Bc6Ep, Bc6Ix); HISTORY],
+) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
-    let mut history = alloc_boxed_array::<(Bc6Ep, Bc6Ix), HISTORY>();
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1749,7 +1788,7 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
             let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
             let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
             let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
-            let r = &pick(i, ep_ref, &history, dict, &zero).0;
+            let r = &pick(i, ep_ref, history, dict, &zero).0;
             let mut ep = Bc6Ep::default();
             let m0 = 0xffffu16 << shift[0];
             let m1 = [
@@ -1783,7 +1822,7 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
                 ep.e[3] = ep.e[1];
             }
 
-            let rx = &pick(i, ix_ref, &history, dict, &zero).1;
+            let rx = &pick(i, ix_ref, history, dict, &zero).1;
             let bits = bc6_index_bits(mode);
             let mut ix = Bc6Ix { mode, ix: [0; 16] };
             decode_index_set(

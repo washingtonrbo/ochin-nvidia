@@ -703,6 +703,8 @@ pub fn run(
     // OCHIN_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = ochin_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    #[cfg(windows)]
+    let with_dlls = ochin_hle::modules::xboxbvh::Interpose { inner: &with_dlls };
     // The builder's two methods get wrappers when compacted sizes are
     // answered; every other import binds as before.
     #[cfg(windows)]
@@ -1276,9 +1278,11 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
-                // As at startup: Bink imports of DLLs loaded later too
-                // (OCHIN_SKIP_BINK; bound as before otherwise).
+                // As at startup: Bink imports and RT-off `XboxBvhBuilder.dll`
+                // stubs apply to DLLs loaded later too.
                 let resolver = ochin_hle::modules::bink::SkipMovies { inner: &resolver };
+                #[cfg(windows)]
+                let resolver = ochin_hle::modules::xboxbvh::Interpose { inner: &resolver };
                 let bound = (|| -> Result<()> {
                     for (name, dll) in &new {
                         bind(name, dll, &resolver)?;

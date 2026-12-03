@@ -340,6 +340,8 @@ mod upload;
 mod facewatch;
 #[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+pub mod window;
 mod askcost;
 #[cfg(windows)]
 mod askfast;

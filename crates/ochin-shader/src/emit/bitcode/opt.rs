@@ -146,6 +146,8 @@ struct Tree {
     preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
     idom: Vec<usize>,
+    /// RPO position per block (`usize::MAX` if unreachable).
+    number: Vec<usize>,
 }
 
 /// Whether block `a` dominates block `b` in the dominator tree `idom`.
@@ -608,6 +610,7 @@ impl Module {
             children,
             preds,
             idom,
+            number,
         }
     }
 
@@ -1958,6 +1961,9 @@ impl Module {
     }
 
     /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`).
+    /// Pins natural loop headers and irreducible RPO back-edge targets BEFORE
+    /// checking `!has_writes && !has_loops`, preventing `DOM_LOADS` from merging
+    /// SRV reads across polling loops even when a shader has no buffer stores.
     fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
         let n = self.blocks.len();
         let block_write: Vec<Option<usize>> = (0..n)
@@ -1970,23 +1976,27 @@ impl Module {
                     .map(|&i| n + i as usize)
             })
             .collect();
-        if !tree.order.iter().any(|&b| block_write[b].is_some()) {
-            return vec![0; n];
-        }
+        let has_writes = tree.order.iter().any(|&b| block_write[b].is_some());
         let mut entry = vec![0usize; n];
         let mut exit = vec![None; n];
         let mut pinned = vec![false; n];
-        // Every loop header starts a region of its own: a load inside a loop
-        // never takes the value of one before it, nor of an earlier iteration.
-        // Without this a loop with no store in it (a wait on memory other
-        // waves write: `v = load(); while (v == 0) v = load();`) kept the
-        // region from before the loop, its load was merged with the first and
-        // the wave never left it (GPU hang, DXGI_ERROR_DEVICE_HUNG).
+        let mut has_loops = false;
+        // Every loop header (and irreducible RPO back-edge target) starts a
+        // region of its own: a load inside a loop never takes the value of one
+        // before it, nor of an earlier iteration.
         for &b in &tree.order {
-            if b != 0 && tree.preds[b].iter().any(|&p| dominates(&tree.idom, b, p)) {
+            if b != 0
+                && tree.preds[b]
+                    .iter()
+                    .any(|&p| dominates(&tree.idom, b, p) || tree.number[b] <= tree.number[p])
+            {
                 pinned[b] = true;
                 entry[b] = b;
+                has_loops = true;
             }
+        }
+        if !has_writes && !has_loops {
+            return entry;
         }
         let mut changed = true;
         while changed {
@@ -8629,5 +8639,95 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn polling_loop_backedge_never_merges_srv_load_with_pre_loop_or_across_iterations() {
+        let raw_srv_setup = |m: &mut Module, b: usize, idx: V| -> (V, V) {
+            let i32t = m.int(32);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+            m.ptr(ann_ty);
+            let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            m.ptr(load_ty);
+            let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+            let op_ann = m.i32(216);
+            let k11 = m.i32(11);
+            let k0 = m.i32(0);
+            let props = m.aggregate(props_ty, &[k11, k0]);
+            let h = m.call(b, ann, vec![op_ann, idx, props]);
+            (h, load)
+        };
+
+        // 1. Tight spin-wait polling loop (`v = load(); while (v == 0) v = load();`)
+        //    with NO global buffer write anywhere in the shader.
+        {
+            let mut k = kit();
+            let b0 = k.b;
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let pre_load = k.m.call(b0, load, vec![load_op, h, x]);
+            let pre_zero = k.m.cmp(b0, pred::EQ, pre_load, zero);
+            let hdr = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(b0, Term::CondBr(pre_zero, hdr, exit));
+
+            let poll_load = k.m.call(hdr, load, vec![load_op, h, x]);
+            let still_zero = k.m.cmp(hdr, pred::EQ, poll_load, zero);
+            k.m.terminate(hdr, Term::CondBr(still_zero, hdr, exit));
+
+            let phi = k.m.phi(exit, i32t);
+            k.m.set_phi(phi, vec![(pre_load, b0), (poll_load, hdr)]);
+            let void_i32_2 = k.m.func_ty(void, vec![i32t, i32t]);
+            let tex_store = k.m.function("dx.op.textureStore.f32", void_i32_2, Some(Attr::NoUnwind), false);
+            let op_tex = k.m.i32(67);
+            k.m.call(exit, tex_store, vec![op_tex, phi]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert!(
+                k.m.blocks[hdr].body.contains(&match poll_load {
+                    V::Inst(id) => id,
+                    _ => unreachable!(),
+                }),
+                "polling loop header must retain its SRV load across backedge"
+            );
+            k.m.write();
+        }
+
+        // 2. Irreducible two-entry loop (`b0 -> a | b`, `a <-> b`).
+        {
+            let mut k = kit();
+            let b0 = k.b;
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let c = k.m.cmp(b0, pred::NE, x, zero);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let pre_load = k.m.call(b0, load, vec![load_op, h, x]);
+            let a = k.m.new_block();
+            let b_blk = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(b0, Term::CondBr(c, a, b_blk));
+            k.m.terminate(a, Term::Br(b_blk));
+            let irr_load = k.m.call(b_blk, load, vec![load_op, h, x]);
+            let keep_going = k.m.cmp(b_blk, pred::EQ, irr_load, zero);
+            k.m.terminate(b_blk, Term::CondBr(keep_going, a, exit));
+            k.m.call(exit, k.writes, vec![pre_load, irr_load]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&k.m, exit),
+                [vec![pre_load, irr_load]],
+                "irreducible polling loop must not reuse pre-loop load"
+            );
+            k.m.write();
+        }
     }
 }

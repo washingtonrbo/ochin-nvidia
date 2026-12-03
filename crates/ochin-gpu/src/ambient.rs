@@ -769,8 +769,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Drop magenta/violet/blue/chromatic probe garbage before mixing sky reflections
+    // so specular reflections never tint cars or indoor chrome green/purple
+    // (`HUAXIANs/VIctory-RTX v3.1.0`, GPL-3.0).
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -799,8 +811,17 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1384,10 +1405,11 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
+    words[12] = u32::from(chroma_scrub());
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just written the image through this view, so its texture is in the
@@ -1396,7 +1418,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1406,6 +1428,13 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         uav_barrier(l);
     }
     true
+}
+
+/// Whether `Role::Miss` needs to run `place` + `gather` before `reflect_light`.
+/// Reuses `Role::Resolve`'s gathered room points once populated in `Set::Estimate`
+/// mode, avoiding a redundant 160x90x2304 GPU gather dispatch each frame.
+fn miss_needs_gather(mode: Set, gathered: bool) -> bool {
+    !(matches!(mode, Set::Estimate(_)) && gathered)
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1528,15 +1557,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 uav_barrier(l);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                l.SetPipelineState(&pass.place);
-                l.Dispatch(8, 9, 1);
-                uav_barrier_for(l, &pass.cells);
-                l.SetPipelineState(&pass.gather);
-                l.Dispatch(20, 12, 1);
-                uav_barrier_for(l, &pass.points);
-                GATHERED.store(true, Ordering::Relaxed);
+                // Reuse the points already gathered each frame by `Role::Resolve`
+                // when `OCHIN_AMBIENT` is an estimate and points were already
+                // populated (saving a redundant 160x90x2304 gather dispatch,
+                // ~5 ms GPU time, while `reflect_light` still computes per-pixel
+                // normals and reflection rays from this frame's depth;
+                // `HUAXIANs/VIctory-RTX v3.1.0`, GPL-3.0).
+                if miss_needs_gather(set(), GATHERED.load(Ordering::Relaxed)) {
+                    l.SetPipelineState(&pass.place);
+                    l.Dispatch(8, 9, 1);
+                    uav_barrier_for(l, &pass.cells);
+                    l.SetPipelineState(&pass.gather);
+                    l.Dispatch(20, 12, 1);
+                    uav_barrier_for(l, &pass.points);
+                    GATHERED.store(true, Ordering::Relaxed);
+                }
                 l.SetPipelineState(&pass.reflect);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 uav_barrier(l);
@@ -1567,10 +1602,19 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
-            assert!(code.is_ok(), "{part}: {:?}", code.err());
+            for extra in ["", "#define CLEAN\n"] {
+                let code = crate::host::compile(&format!("#define {part}\n{extra}{SOURCE}"), entry, s!("cs_5_1"));
+                assert!(code.is_ok(), "{part} ({extra:?}): {:?}", code.err());
+            }
         }
+    }
+
+    #[test]
+    fn miss_reuses_gathered_points_only_after_estimate_gather() {
+        assert!(!miss_needs_gather(Set::Estimate(0.85), true));
+        assert!(miss_needs_gather(Set::Estimate(0.85), false));
+        assert!(miss_needs_gather(Set::Constant(0.4), true));
+        assert!(miss_needs_gather(Set::Off, true));
     }
 
     #[test]

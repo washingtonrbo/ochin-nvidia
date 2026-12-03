@@ -482,6 +482,9 @@ pub extern "system" fn XMemVirtualAlloc(
         return base;
     }
     let (lowest, highest) = address_range(flags);
+    let _window_guard = (highest >= ochin_gpu::window::TITLE.0
+        && lowest <= ochin_gpu::window::TITLE.1)
+        .then(ochin_gpu::window::allocating);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,

@@ -826,6 +826,13 @@ fn held_at(given: i32, max: Option<i32>) -> i32 {
     }
 }
 
+/// Priority restored when the `OCHIN_STARTUP_PRIORITIES` window ends:
+/// applies the post-window `cap = true` rule and `OCHIN_TITLE_PRIORITY_MAX`
+/// (ported from Androtim/MiniVI #377).
+fn startup_restore_priority(asked: i32, max: Option<i32>) -> i32 {
+    held_at(title_priority(asked, false, true), max)
+}
+
 /// `OCHIN_STARTUP_PRIORITIES`, in seconds.
 fn startup_window() -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
@@ -896,10 +903,12 @@ fn give_back_startup_raises() {
         return;
     };
     let threads = raised.len();
+    let p_max = priority_max();
     for (thread, asked) in raised {
+        let restore = startup_restore_priority(asked, p_max);
         // SAFETY: our own duplicate of the thread's handle, closed once.
         unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, asked);
+            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, restore);
             CloseHandle(thread as _);
         }
     }

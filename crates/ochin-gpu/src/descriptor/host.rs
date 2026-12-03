@@ -345,6 +345,12 @@ pub(crate) struct HostHeap {
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        purge_pending_for_heap(std::ptr::from_ref(self) as usize);
+    }
+}
+
 /// Since the last frame line: writes that left `placed` alone
 /// ([`spans_quick`]), writes that took its lock.
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -779,6 +785,25 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
 
 fn remove_pending_list_flip(id: u64) {
     let _ = take_pending_list_flip(id);
+}
+
+/// Purges deferred upload/flip entries targeting `heap` so a destroyed
+/// shader-visible heap cannot retain `Arc<HostTexture>` references or alias a
+/// future heap allocated at the same address (ported from Androtim/MiniVI #376).
+fn purge_pending_for_heap(heap: usize) {
+    if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|p| p.flip.heap != heap);
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+    FLIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|f| f.heap != heap);
+    NEW_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(h, _, _)| h != heap);
 }
 
 /// Makes the slots whose new texture's upload has run

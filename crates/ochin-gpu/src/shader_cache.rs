@@ -200,6 +200,13 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&ochin_shader::emit::shader_opt().to_le_bytes());
+        // Per-instruction fast-math flags (`OCHIN_FAST_MATH`): only appended
+        // when non-zero so default cache keys stay unchanged.
+        let fm = ochin_shader::emit::fast_math();
+        if fm != 0 {
+            bytes.extend_from_slice(b"OCHIN_FAST_MATH=");
+            bytes.push(fm);
+        }
         // Ray-tracing node tests answering no hit (`OCHIN_BVH_NO_HIT=1`,
         // opt-in; off by default and never active with `OCHIN_BVH_BUILDER=1`).
         // Keyed only when active so default full-traversal caches stay valid.

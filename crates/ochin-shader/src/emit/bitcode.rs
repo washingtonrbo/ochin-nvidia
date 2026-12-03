@@ -171,6 +171,8 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    /// LLVM 3.7 `FastMathFlags` for float `Op::Bin` (0 = strict IEEE).
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -530,7 +532,7 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let block = self.follow(block);
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags: 0 });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -539,6 +541,20 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let v = self.bin(block, op, a, b);
+        if flags != 0 {
+            self.set_flags(v, flags);
+        }
+        v
+    }
+
+    pub fn set_flags(&mut self, v: V, flags: u8) {
+        if let V::Inst(i) = v {
+            self.insts[i as usize].flags = flags;
+        }
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -574,6 +590,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -1141,7 +1158,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

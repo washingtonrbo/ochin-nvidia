@@ -667,7 +667,27 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(fast_math());
     out
+}
+
+/// Per-instruction LLVM 3.7 fast-math flags for general floating-point ALU
+/// (`OCHIN_FAST_MATH`: `0` / unset = off; `1` or `2` = `nsz | arcp` (`0x18`,
+/// turns `v_rcp_f32` into 1-inst hardware reciprocal while strictly preserving
+/// NaN/Inf — `0x01` `UnsafeAlgebra` implies `nnan|ninf` which breaks volumetric
+/// raymarch exits, so it is restricted to explicit `3`/`fast`); `3`/`fast` = `0x1F`).
+/// Adapted from `ReTerryDavis/ReVIctory` (`40b5f9cc`, GPL-3.0).
+pub fn fast_math() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| parse_fast_math(std::env::var("OCHIN_FAST_MATH").ok().as_deref()))
+}
+
+fn parse_fast_math(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") | Some("2") => 0x18,
+        Some("3") | Some("fast") => 0x1F,
+        _ => 0,
+    }
 }
 
 /// `OCHIN_SHADER_OPT`'s value; every pass when it is unset or
@@ -2595,6 +2615,12 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+        assert_eq!(parse_fast_math(None), 0);
+        assert_eq!(parse_fast_math(Some("0")), 0);
+        assert_eq!(parse_fast_math(Some("1")), 0x18);
+        assert_eq!(parse_fast_math(Some("2")), 0x18);
+        assert_eq!(parse_fast_math(Some("3")), 0x1F);
+        assert_eq!(parse_fast_math(Some("fast")), 0x1F);
     }
 
     #[test]

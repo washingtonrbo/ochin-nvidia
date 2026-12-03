@@ -2,43 +2,50 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**Ochin-NVIDIA** (`ochin-nvidia.exe`) is a Windows Direct3D 12 native execution and shader translation layer engineered specifically for mainstream **6 GB VRAM NVIDIA GPUs** (RTX 3050 6 GB Laptop, RTX 2060 6 GB, GTX 1660 Ti) and **16–32 GB RAM** hybrid-core PCs.
+**Ochin-NVIDIA** (`ochin-nvidia.exe`) is a standalone Windows Direct3D 12 execution and RDNA2-to-DXIL shader translation runtime engineered specifically for mainstream **6–8 GB VRAM NVIDIA GPUs** (RTX 3050 6 GB Laptop, RTX 2060 6 GB, RTX 3060 / 4060 8 GB, RTX 40/50 Series) and **16–32 GB RAM** hybrid-core Windows 11 PCs.
+
+> **Live Verified Result (RTX 3050 6 GB Laptop, i5-13450HX, 32 GB DDR5):** **30+ FPS** in dense city gameplay with **NVIDIA DLSS Super Resolution (Performance, 952×536 cloud-aligned) + AMD FSR 3 Frame Generation 2X**, smoothly paced frametimes, **zero** VRAM spill into shared RAM (`~4.5 / 6.1 GiB` local VRAM), **zero** `host memory pressure` sweeps, and **~2 hours continuous crash-free stability**.
 
 ---
 
 ## Why Ochin-NVIDIA Exists
 
-Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and mainstream GPUs, default allocations quickly overflow the ~5.2 GB Windows DXGI local VRAM budget, causing:
+Most desktop D3D12 translation configurations assume 12–24 GB of local VRAM. On 6 GB laptop and mainstream GPUs, uncalibrated allocations immediately overflow the ~5.2–5.5 GB Windows DXGI local VRAM budget, causing:
 
 - **PCIe VRAM spill** (8+ GB overflowing into shared system RAM), collapsing GPU frame times from ~25 ms to 170–200 ms.
-- **Texture starvation** (`the card has no room for more; they wait`), leaving tens of thousands of surfaces untextured or gray.
-- **Multi-second pipeline stalls** when blocking shader waits or full GPU shadow-compare passes saturate a 2048-core mobile GPU.
+- **Texture starvation** (`the card has no room for more; they wait`), leaving tens of thousands of surfaces gray or untextured.
+- **Uneven Frame Generation bursts & multi-second stalls** when uncapped frame pacing fights FSR 3 FG or Windows standby cache dips trigger 1-second `HeapOptimizeResources` sweeps.
 
-**Ochin-NVIDIA** keeps local VRAM tightly bounded within 6 GB hardware limits while preserving NVIDIA DLSS Super Resolution, AMD FSR 3 Frame Generation 2X, anti-aliased F1 settings menu, slim F3 stats HUD, and precompiled shader caching.
+**Ochin-NVIDIA** keeps local VRAM tightly bounded inside 6 GB limits while squeezing maximum real GPU & CPU throughput from Ampere/Ada/Blackwell hardware.
 
 ---
 
-## Core Engineering & Performance Highlights
+## Original & Upstreamed Contributions
 
-| Area | Implementation | Benefit on 6 GB GPUs |
+| Contribution | Files | Impact |
 | :--- | :--- | :--- |
-| **Darner v2026.12.02.01 VRAM & Runtime Stack** | `crates/ochin-simd`, `OCHIN_PAGE_BUFFERS=3`, `OCHIN_TEX_PARK`, `OCHIN_HEAP_TWIN=1`, `OCHIN_CBV_ALIGN=1`, `OCHIN_WRITE_SITES=auto`, `OCHIN_ALIAS_SHARE=1`, `OCHIN_SAMPLED_MARKS=0`, `OCHIN_NONCOHERENT_NO_BACK=1`, `OCHIN_EXACT64=1`, `OCHIN_TITLE_AFFINITY=free`, `OCHIN_ASK_JOIN_COST=1` | Cuts 2+ GB shared-GPU RAM, removes per-texture shader atomic marks (-10 ms GPU), enables write-only GPU heap twins & HDR alias sharing, parks idle textures safely against RAM floors, and adds dedicated shader Preload GUI. |
-| **Groupshared Tiled Ambient Compute** | `crates/ochin-gpu/src/ambient.rs` | Parallelizes `mean` (64-thread tree reduction), tiles `gather` via `groupshared` memory (64× fewer global reads), steps AO spirals without per-tap `sin`/`cos`, and uses targeted per-buffer UAV barriers. |
-| **AVX2 Descriptor Scan & Per-Heap Page Writes** | `crates/ochin-gpu/src/descriptor/host.rs` | AVX2 SIMD fast path for 32-byte descriptor diffing, per-heap DirectStorage physical-page write tracking across multiple view heaps, and full 2,048-slot host sampler heaps. |
-| **Batched Indirect Clamp Fast-Path** | `crates/ochin-gpu/src/indirect/batch.rs` | Coalesces initial job/count/budget reads and uses a lock-free single-group `InterlockedAdd` fast path when jobs fit in the remaining frame budget. |
-| **Compact Open-Addressing Shader BDD** | `crates/ochin-shader/src/structure.rs` | Replaces `HashMap` unique table in lane-mask structurization with 4-byte open-addressing slots for lower memory usage and faster multi-threaded shader translation. |
-| **Thin-List Arena Leak & Cap Fix** | `crates/ochin-gpu/src/list/thin.rs` | Immediately reclaims untranslated `UPLOAD`/`EXTERNAL` arena slots from abandoned command recordings and caps idle list retention at 256. |
-| **Pure `SLOT_MEMORY` Loads, Global-Buffer SRV CSE (`DOM_LOADS`) & Clean Smoke/Air Probes** | `crates/ochin-shader/src/emit/`, `crates/ochin-gpu/src/ambient.rs`, `draw.rs`, `scripts/play-6gb.ps1` | Marks host-immutable `SLOT_MEMORY` directory loads pure and adds global-buffer-aware cross-block/cross-loop `RawBuffer` SRV CSE (`OCHIN_SHADER_OPT=1023`, `MiniVI #396` / `VIctory-xmem` / `ReVIctory`), adds world-space `CS_ShadeAlpha_` probe capping (`OCHIN_AMBIENT_AIR_PROBES=4`, `ScarlettPort #843`) + `OCHIN_AMBIENT_CLEAN=1` (`cool_fox #151`, via `VIctory-RTX v3.0.0`) to eliminate smoke/air glitches, and defaults 6 GB preset to cloud-aligned **DLSS Performance (`952×536`) + AMD CAS `0.55`**. |
-| **Adaptive Frame-Gen Pacer & Standby-Safe Residency (`OCHIN_FG_PACE`)** | `crates/ochin-gpu/src/frame.rs`, `host.rs`, `streamline/fsr.rs`, `residency.rs` | Ports `mandy #3062 + #3278`'s adaptive `Follow` pacer (`OCHIN_FG_PACE=auto|<fps>|0`) onto `frame.rs`'s host clock so **both AMD FSR 3 FG and DLSS-G** receive evenly paced real frames instead of uncapped alternating bursts (with cold-stall recovery), and prevents Windows standby RAM dips on ≥24 GB PCs from firing false-positive 1-second `HeapOptimizeResources`/pool-destroy stutters. |
-| **RT-Off GI Preset Auto-Tuning (Series S & X), Sky Early-Exit & Alpha Bound** | `crates/ochin-loader/src/rt_preset.rs`, `crates/ochin-gpu/src/ambient.rs`, `draw.rs`, `host.rs`, `list.rs` | Automatically tunes **both** Preset 0 (Series S) and Preset 1 (Series X) via `OCHIN_RT_PRESET=nort` when RT is off (8× fewer dead ScreenProbe GI rays, 3× smaller GI budget, half-res SSR/water kept intact), skips distant `>900 m` sky pixels in ambient compute, bounds indoor alpha/particle sky glow (`OCHIN_AMBIENT_ALPHA`), and caches per-`HostList` depth-state/indirect/bindless heap lookups (`MiniVI #388/#394`, `ReVIctory`). |
-| **DXIL Bitcode Float-PHI Promotion, ALU Folding & 256 B Upload Copy Filter** | `crates/ochin-shader/src/emit/bitcode/opt.rs`, `crates/ochin-gpu/src/shadow.rs` | Promotes bitcast-wrapped `i32` PHI webs directly to `f32` (`MiniVI #311`), algebraically folds idempotent `Saturate`/`FMax`/`FMin` calls (`MiniVI #314`), and skips unchanged 256-byte GPU upload blocks via `OCHIN_COPY_FILTER` (`ReZOnGithub/VIctory-lap` via `MiniVI #383`). |
-| **Darner v2026.12.02.02 & #295 NVIDIA Shader Levers** | `crates/ochin-shader`, `crates/ochin-gpu/src/sharpen.rs`, `host/heap_order.rs`, `texture/hoist.rs`, `pool.rs` | Ports all 6 `Darner #295` GPU shader levers (`OCHIN_LICM_CBUF=1`, `OCHIN_LEGACY_FINITE=31`, `OCHIN_MOVREL_WATERFALL`, `OCHIN_SHADER_OPT=511`, `OCHIN_SHADER_LOOP_LIMIT_OF`, unfolded Wave64 shadow masks — **-4.8 ms GPU / +13% FPS** on RTX), post-tonemap NIS + **AMD CAS** sharpening (`#308`), submission-order thin uploads/heap refreshes (`#302`, eliminates black skin flashes), 512 MB small-card VRAM headroom (`#247`), `TITLE_PRIORITY_MAX=0` (`#199`), lock-free pool reclaim (`#283`), and out-of-order UAV drain (`#279`). |
-| **Sharded Lock-Free List Lookups & Tiered Buffer Index (`MiniVI #331/#374/#376/#377/#372`)** | `crates/ochin-gpu/src/listcpu.rs`, `descriptor.rs`, `descriptor/host.rs`, `resource.rs`, `shadow.rs`, `compose.rs`, `kernel.rs` | `OCHIN_PLACED_SEEN`, `OCHIN_VIEWS_SHARDED`, and `OCHIN_SHADOW_SHARDED` eliminate shared `RwLock` contention; size-tiered `BTreeMap` indices (`4K/64K/1M/16M`) accelerate buffer lookups (`linkoovosh/LinkoArts-build`); `HostHeap::drop` purges deferred flip queues; `compose.rs` prevents NaN white-out blocks; and `startup_restore_priority` preserves `OCHIN_TITLE_PRIORITY_MAX`. |
-| **Native NVIDIA Hardware Float Ops (`OCHIN_HOST_FLOAT`)** | `crates/ochin-shader/src/emit/lower.rs`, `emit/mod.rs`, `crates/ochin-gpu/src/host.rs` | Lowers `v_max`, `v_min`, `v_med3`, and `v_mul_legacy` (`ZERO_SIGN`) directly to native NVIDIA hardware float instructions instead of software NaN/zero emulation branches in every shader (credited to `readmet3xt-lab/foxhound` via `HUAXIANs/VIctory-RTX`). |
-| **Lock-Free Kept Release, Epoch Filter & CPU Pool Scaling** | `crates/ochin-gpu/src/descriptor/host.rs`, `watch.rs`, `land.rs`, `list/thin.rs`, `shadow.rs` | `OCHIN_KEPT_APART=1` cuts dynamic descriptor lock wait by ~61% across 13.5k tables/frame (`Darner #239`), `PageEpochs::collect_after` filters stale heap twin epochs without extra allocations (`Darner #259`), and helper thread pools scale dynamically with CPU cores (`Darner #234`). |
-| **Present-Wait Early Release & Cloud-Safe Render Align** | `crates/ochin-gpu/src/queue/behind.rs`, `crates/ochin-gpu/src/streamline/plan.rs` | `OCHIN_PRESENT_RELEASE=2` releases the title's present wait when ≤2 submissions remain ahead (-4.2 ms p90), and `OCHIN_FFX_RENDER_ALIGN=8` aligns DLSS Balanced (`1096×616`) / Performance (`952×536`) render sides to 8-pixel multiples so volumetric clouds render cleanly (credited to `Androtim/MiniVI`). |
-| **Async Submit Split, Small-Buffer Pack & NIS Sharpening** | `scripts/play-6gb.ps1`, `apps/ochin-nvidia/src/play.rs` | Passes `--set OCHIN_SUBMIT_SPLIT=2` (safe mode-2 async submission thread, -5.5 to -7.5 ms CPU), `--set OCHIN_PACK_SMALL=1` (196 MB → 4 MB small card-hash buffers), `--set OCHIN_INDIRECT_BATCH=3`, `--set OCHIN_NARROW_BARRIERS=1`, `--set OCHIN_PROCESS_MEMORY=0`, and `OCHIN_SHARPEN=0.35` with `DLSS Balanced` + FSR 3 FG 2X. |
-| **Release Pipeline Deny-List & 6 GB Preset** | `crates/ochin-gpu/src/pipeline.rs`, `scripts/play-6gb.ps1` | Optional $O(1)$ `HashSet` pipeline skip list, compute-first pipeline compilation (`OCHIN_COMPUTE_FIRST=1`), and clean `play` subcommand integration without overriding verified VRAM defaults. |
+| **Dual Series S (`Preset 0`) + Series X (`Preset 1`) RT-Off GI Auto-Tuning (`OCHIN_RT_PRESET=nort`)** | `crates/ochin-loader/src/rt_preset.rs`, `apps/ochin-nvidia/src/run.rs` | Unlike upstream patches that only tuned Preset 1 (Series X), Ochin-NVIDIA verifies and patches **both** Preset 0 (Series S) and Preset 1 (Series X) when RT is off — cutting dead ScreenProbe GI rays **8×** (`1.0 → 0.125`) and GI budget **3×** while preserving half-res SSR/water reflections. |
+| **Polling-Loop Header Pinning in `DOM_LOADS` SRV CSE** *(upstreamed & credited in `Androtim/MiniVI #401`)* | `crates/ochin-shader/src/emit/bitcode/opt.rs` | Pins natural loop headers and irreducible RPO back-edges in `srv_memory_regions` before the `!has_writes` fast path, preventing cross-loop SRV merging from turning GPU spin-wait loops into multi-minute `DXGI_ERROR_DEVICE_HUNG` TDR hangs. |
+| **Unified Adaptive Frame-Gen Pacer (`OCHIN_FG_PACE=auto`)** | `crates/ochin-gpu/src/frame.rs`, `host.rs`, `streamline/fsr.rs` | Adapts the `Follow` pacer (with cold-stall protection) onto the host frame clock so **both AMD FSR 3 FG (RTX 20/30) and NVIDIA DLSS-G (RTX 40/50)** receive smoothly paced real frames instead of alternating burst/stall cadences. |
+| **Standby-Aware Host Residency on ≥24 GB Windows 11 PCs** | `crates/ochin-gpu/src/residency.rs` | Distinguishes Windows standby file-cache dips (`ullAvailPhys` ~256 MiB–3 GiB while 40–50 GiB commit is free) from real memory exhaustion, eliminating false-positive `HeapOptimizeResources` / warm-pool-destroy stutters. |
+| **6 GB VRAM Zero-Spill Preset (`scripts/play-6gb.ps1`)** | `scripts/play-6gb.ps1` | Auto-scales RAM/ReBAR tiers (16 GB vs 32 GB), pairs cloud-aligned DLSS Performance (`952×536`) + AMD CAS `0.55` + FSR 3 FG 2X + `OCHIN_POOL_TRIM=1` + `OCHIN_TEX_COMPACT=1` + safe `OCHIN_FAST_MATH=1` out of the box. |
+
+---
+
+## Full Optimization Stack
+
+| Area | Key Implementation | What It Delivers |
+| :--- | :--- | :--- |
+| **Safe Fast-Math & Hardware Reciprocal (`OCHIN_FAST_MATH=1`)** | `crates/ochin-shader/src/emit/bitcode.rs`, `lower.rs`, `opt.rs`, `shader_cache.rs` | Emits LLVM 3.7 `nsz \| arcp` (`0x18`) on general `f32` ALU (`v_rcp_f32` lowers to 1-cycle NVIDIA `MUFU.RCP` hardware reciprocal) while strictly preserving `NaN`/`Inf` semantics (zero volumetric regressions; keyed cleanly in shader cache). |
+| **Entry-Block User-Data Row Cache & Short Guest-Memory Writes** | `crates/ochin-shader/src/emit/shader.rs`, `lower.rs`, `crates/ochin-gpu/src/memory.rs` | Caches `cbufferLoadLegacy.i32` user-data rows/dwords across every shader (`VIctory-xmem #231`) and collapses guest-memory write slot selection to a single `IMax(number, 0)` instruction (`VIctory-xmem #232`). |
+| **DirectStorage 16-Shard Decoded Chunk LRU Cache (`OCHIN_DSTORAGE_CACHE`)** | `crates/ochin-hle/src/modules/dstorage.rs`, `crates/ochin-gpu/src/lib.rs`, `host.rs` | 16-way sharded LRU cache (1,536 MiB on ≥24 GB RAM / 512 MiB on <24 GB RAM) admitting `ZLIB`/`BCPACK` chunks on second access with 128-bit handle/mtime/size invalidation and commit-floor pressure trimming (`VIctory-lap` / `MiniVI #403`). |
+| **RT-Off `XboxBvhBuilder.dll` Zero-Overhead Stub (`OCHIN_BVH_STUB`)** | `crates/ochin-hle/src/modules/xboxbvh.rs`, `apps/ochin-nvidia/src/run.rs` | Stubs the 8 GPU BVH build/copy/rehydrate/validate exports as no-ops when RT is off (auto-disabled under `OCHIN_HW_RT=1`, `OCHIN_BVH_BUILDER=1`, or `OCHIN_RAYS=1`), keeping `ctor`/`dtor`/`PrebuildInfo` intact (`foxhound #418` / `VIctory-RTX v3.1.0` / `MiniVI #401`). |
+| **Pre-Title CUDA 37-Bit Window Fence (`OCHIN_CUDA_PRELOAD`)** | `crates/ochin-gpu/src/window.rs`, `streamline.rs`, `upload.rs`, `xmem.rs` | Fences `[4 GiB, 2^37)` during `cuInit(0)` before title startup so NVIDIA CUDA/NGX's 52 GiB virtual reservations land above `2^37` without stalling `slSetD3DDevice` (`VIctory-SandBar` / `MiniVI #401`). |
+| **DLSS Ghosting Fix & Bookkeeping** | `crates/ochin-gpu/src/streamline.rs`, `streamline/plan.rs` | Orders depth near/far planes (`planes_in_order()`), resets DLSS temporal history across pause/cutscene frame gaps (`>2` frames), filters unsupported `DLSS_ULTRA_QUALITY` probes, and enables Streamline present hooking when no FG owns the swap chain (`MiniVI #402`). |
+| **6–8 GB DXGI Pool Spare Cap & Best-Fit Compaction** | `crates/ochin-gpu/src/pool.rs`, `scripts/play-6gb.ps1` | Caps idle 64 MiB VRAM spare blocks to `≤1` below 80% / `≥1 GiB` headroom and `0` above on `≤7,500 MiB` DXGI budgets (`MiniVI #400`), paired with 16 MiB PC-side blocks (`OCHIN_POOL_TRIM=1`) and best-fit VRAM compaction (`OCHIN_TEX_COMPACT=1`). |
+| **Tiled Ambient Compute, Reflection Gather Reuse & Smoke Probe Capping** | `crates/ochin-gpu/src/ambient.rs`, `draw.rs` | `groupshared` tiled gather (64× fewer global reads), `>900 m` sky early-exit, `Role::Miss` gather reuse (~5 ms GPU saved, `VIctory-RTX v3.1.0`), world-space `CS_ShadeAlpha_` air-probe capping (`OCHIN_AMBIENT_AIR_PROBES=4`, `ScarlettPort #843`), one-bounce `OCHIN_AMBIENT_ONCE=1`, and chromatic probe-garbage scrub. |
+| **Native `x86-64-v3` (AVX2 / FMA / BMI2) Codegen & Lock-Free Lookups** | `.cargo/config.toml`, `crates/ochin-gpu/src/listcpu.rs`, `descriptor/host.rs`, `shadow.rs` | Compiles with `-C target-cpu=x86-64-v3` (`VIctory-RTX v3.1.0`), AVX2 32-byte descriptor diffing, 16-shard lock-free `ReadMostly<T>` lookups (`MiniVI #331`), `OCHIN_SHAPE_CACHE=1`, `OCHIN_KEPT_APART=1`, `OCHIN_COPY_FILTER`, `OCHIN_SUBMIT_SPLIT=2`, and `OCHIN_PRESENT_RELEASE=2`. |
+| **Shader Compiler Passes (`OCHIN_SHADER_OPT` + `Darner #295`)** | `crates/ochin-shader` | Native NVIDIA float ops (`OCHIN_HOST_FLOAT`), `OCHIN_LICM_CBUF=1`, `OCHIN_LEGACY_FINITE=31`, pure `SLOT_MEMORY` directory loads, float-PHI promotion (`MiniVI #311`), idempotent `Saturate`/`FMax`/`FMin` folding (`MiniVI #314`), and opt-in loop-safe `DOM_LOADS` (`OCHIN_SHADER_OPT=1023`). |
 
 ---
 
@@ -46,18 +53,19 @@ Most desktop configurations assume 12–24 GB of local VRAM. On 6 GB laptop and 
 
 **Test System:** Intel Core i5-13450HX (10C/16T), NVIDIA GeForce RTX 3050 6 GB Laptop GPU, 32 GB DDR5 RAM, Windows 11 x64.
 
-| Metric | Uncalibrated 6 GB Run | Ochin-NVIDIA (`scripts/play-6gb.ps1`) |
+| Metric | Uncalibrated 6 GB Baseline | Ochin-NVIDIA (`scripts/play-6gb.ps1`) |
 | :--- | :--- | :--- |
-| **Gameplay Base FPS (Series S)** | 4.4 – 6.6 FPS (stuttering) | **12 – 24 FPS native** (**23 – 48 FPS** with FSR 3 FG 2X) |
+| **City Gameplay FPS (Series S, DLSS Performance + FSR 3 FG 2X)** | 4.4 – 6.6 FPS (severe stutter) | **30+ FPS FG** with smooth paced frametimes |
+| **Local VRAM Residency** | 6.8+ GB (heavy PCIe shared spill) | **~4.5 / 6.1 GiB local VRAM** (~1.6 GiB headroom) |
 | **Textures Held Back for Room** | 27,368+ (gray/untextured surfaces) | **0** |
-| **Multi-Second Shader Freezes** | Frequent (up to 20s stalls) | **Eliminated** (precompiled pipeline library + shader cache) |
-| **Memory Residency** | 6.8 GB local + heavy shared spill | **4,514 / 6,144 MiB local VRAM** (~1.6 GB headroom) |
+| **Host Memory Pressure Sweeps (32 GB RAM)** | Frequent 1-second pool-destroy stutters | **0** across full sessions |
+| **Continuous Stability** | Frequent TDR / OOM stalls | **~2 hours continuous play**, clean exit code `0` |
 
 ---
 
 ## Building & Running
 
-### 1. Build from source (Windows 11 / Rust)
+### 1. Build from source (Windows 11 / Rust, `x86-64-v3` AVX2)
 
 ```powershell
 cargo build --release -p ochin-nvidia
@@ -71,7 +79,7 @@ This compiles `target\release\ochin-nvidia.exe`.
 .\scripts\play-6gb.ps1 -Game "C:\path\to\your\title.exe" -Console series-s
 ```
 
-Or double-click `Play-Ochin-NVIDIA.cmd` after building.
+Optional flags: `-DlssMode quality|balanced|performance|ultraperformance` (default `performance`), `-Console series-s|series-x` (default `series-s`).
 
 Settings, shader caches, and logs are stored in `%LOCALAPPDATA%\ochin-nvidia\` (or `OCHIN_HOME`). All runtime switches use the `OCHIN_*` prefix (saved by the in-game **F1** menu to `ochin-settings.txt`).
 
@@ -85,4 +93,4 @@ Settings, shader caches, and logs are stored in `%LOCALAPPDATA%\ochin-nvidia\` (
 ## Asset Policy & Acknowledgments
 
 - **GPL-3.0-or-later open-source code only:** No proprietary files, keys, executables, or copyrighted assets are hosted or linked in this repository.
-- **Dedicated credits & thanks:** Ochin-NVIDIA builds upon the open-source Xbox-to-PC D3D12 runtime ecosystem under GPL-3.0, with core architecture, VRAM reworks, and optimizations gratefully credited to **[TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner)**, **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**, **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**, and the many open-source contributors listed in [CREDITS.md](CREDITS.md).
+- **Open-source ecosystem credits:** Ochin-NVIDIA builds upon the open-source Xbox-to-PC D3D12 runtime ecosystem under GPL-3.0, with architecture, VRAM reworks, shader passes, and fixes gratefully credited to **[TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner)**, **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**, **[HUAXIANs/VIctory-RTX](https://github.com/HUAXIANs/VIctory-RTX)**, **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**, **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**, **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**, **[ReZOnGithub/VIctory-lap](https://github.com/ReZOnGithub/VIctory-lap)**, **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**, and all contributors listed in [CREDITS.md](CREDITS.md).

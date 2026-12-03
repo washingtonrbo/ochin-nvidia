@@ -127,7 +127,7 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     BufferRead(usize, u32, Vec<V>),
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -2083,7 +2083,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
@@ -2284,6 +2284,7 @@ impl Module {
                             && f2 == f
                             && let Some(&both) = known.get(&Key::Bin(
                                 Bin::And as u8,
+                                0,
                                 c1.min(c2),
                                 c1.max(c2),
                             ))
@@ -2299,6 +2300,7 @@ impl Module {
                             && t2 == t
                             && let Some(&either) = known.get(&Key::Bin(
                                 Bin::Or as u8,
+                                0,
                                 c1.min(c2),
                                 c1.max(c2),
                             ))

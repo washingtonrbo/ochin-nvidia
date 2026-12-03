@@ -52,7 +52,7 @@ fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("OCHIN_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8)).clamp(1, 16)
     })
 }
 
@@ -356,18 +356,21 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`OCHIN_UNDER_THREADS`, 6 with this one).
+/// (`OCHIN_UNDER_THREADS`, 6 or more with this one, by the CPU's size).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("OCHIN_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("darner-under", threads.clamp(1, 16))
+        let threads = std::env::var("OCHIN_UNDER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(6, |n| (n.get() / 2).clamp(6, 12)));
+        Pool::new("ochin-under", threads.clamp(1, 16))
     })
     .each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`OCHIN_VIEW_THREADS`, 4 with this one, 6 for records; 1:
+/// kept for making descriptors (`OCHIN_VIEW_THREADS`, 4 or more with this one, 6 or more for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
@@ -375,8 +378,11 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("OCHIN_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "darner-records" } else { "darner-views" }, threads.clamp(1, 16))
+            let threads = std::env::var("OCHIN_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+                let cpus = std::thread::available_parallelism().map_or(4, |p| p.get());
+                if records { (cpus / 2).clamp(6, 12) } else { (cpus / 4).clamp(4, 8) }
+            });
+            Pool::new(if records { "ochin-records" } else { "ochin-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
 }

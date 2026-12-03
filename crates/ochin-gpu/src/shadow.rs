@@ -3825,7 +3825,7 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (OCHIN_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 4).clamp(2, 16))
 }
 
 /// Picks the deepest runnable scoped slot under `workers.queue`, incrementing

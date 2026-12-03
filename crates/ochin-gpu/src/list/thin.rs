@@ -526,10 +526,10 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    // Cap default workers at half the logical processors (2..=8) so 8-vCPU
-    // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
+    // Default workers at three quarters of the logical processors (2..=16):
+    // the submitting thread waits on these, and idle cores do not help it.
     let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
+        .map(|n| (n.get() * 3 / 4).clamp(2, 16))
         .unwrap_or(4);
     let threads = std::env::var("OCHIN_THIN_THREADS")
         .ok()

@@ -555,6 +555,11 @@ impl PageEpochs {
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.collect_after(first, last, 0)
+    }
+
+    /// Collects only newer writes so a clean range needs no result allocation.
+    fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
             return Vec::new();
@@ -574,7 +579,7 @@ impl PageEpochs {
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
             let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+            return if w > since { vec![(first, w)] } else { Vec::new() };
         }
         let mut out = Vec::new();
         let mut page = first;
@@ -600,7 +605,7 @@ impl PageEpochs {
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
                     let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w != 0 {
+                    if w > since {
                         out.push((page, w));
                     }
                     page += 1;
@@ -2401,9 +2406,7 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
 pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_with(start, end, guarded, |j, first, last| {
         if j.sync_epochs {
-            let mut pages = WRITTEN_EPOCHS.collect_range(first, last);
-            pages.retain(|&(_, w)| w > after);
-            pages
+            WRITTEN_EPOCHS.collect_after(first, last, after)
         } else {
             j.written.range(first..last).filter(|&(_, &w)| w > after).map(|(&p, &w)| (p, w)).collect()
         }

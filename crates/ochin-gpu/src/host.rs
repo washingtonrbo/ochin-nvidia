@@ -1963,9 +1963,10 @@ fn create() -> anyhow::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `OCHIN_HOST_RDNA=1` takes any card for one, to time `OCHIN_RDNA_FLOAT`'s
             // host-neutral bits (2, the legacy products) elsewhere.
-            let amd = crate::indirect::amd(&device);
+            let vendor = crate::indirect::vendor(&device);
             let forced = std::env::var_os("OCHIN_HOST_RDNA").is_some_and(|v| v == "1");
-            ochin_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            ochin_shader::emit::set_host_rdna(forced || vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            ochin_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).

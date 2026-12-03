@@ -249,6 +249,7 @@ try {
             "--set", "OCHIN_PACK_SMALL=1",
             "--set", "OCHIN_INDIRECT_BATCH=3",
             "--set", "OCHIN_NARROW_BARRIERS=1",
+            "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_PROCESS_MEMORY=0"
         )
         if ($Console -eq "series-s") {

@@ -1059,6 +1059,7 @@ mod tests {
             "OCHIN_BVH_NO_HIT",
             "OCHIN_BVH_BUILDER",
             "OCHIN_RDNA_FLOAT",
+            "OCHIN_HOST_FLOAT",
             // #404: keyed only when on, beside OCHIN_BVH_NO_HIT.
             "OCHIN_PORT_CBV",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).

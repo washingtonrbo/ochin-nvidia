@@ -253,10 +253,8 @@ try {
             "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_PROCESS_MEMORY=0",
             "--set", "OCHIN_AMBIENT_AIR_PROBES=4",
-            "--set", "OCHIN_AMBIENT_CLEAN=1",
             "--set", "OCHIN_AMBIENT_ONCE=1",
             "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=1",
-            "--set", "OCHIN_RT_SKIP_DEAD=1",
             "--set", "OCHIN_SHAPE_CACHE=1"
         )
         if ($totalRamGb -ge 24) {

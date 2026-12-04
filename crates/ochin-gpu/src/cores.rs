@@ -763,6 +763,66 @@ fn placing() -> bool {
     enabled && !placed
 }
 
+/// A title thread whose group-0 processor mask was set through `ochin-hle`.
+struct TitlePin {
+    tid: u32,
+    handle: usize,
+    /// Mask the title (after `ochin-hle` remap) asked for.
+    base_mask: usize,
+    /// Mask last applied by [`settle_title_pins`].
+    given_mask: usize,
+}
+
+static TITLE_PINNED: std::sync::Mutex<Vec<TitlePin>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a title thread's TID and group-0 affinity mask so heavy-frame
+/// scheduling ([`settle_for_frame`]) can widen it to its full L3 cache group
+/// (`VIctory-lap 965e3271`, `OCHIN_TITLE_PINS=set` disables) and restore it
+/// in light frames.
+pub fn title_affinity_thread(tid: u32, mask: usize, group: u16) {
+    title_affinity(mask, group);
+    if group != 0 || mask == 0 || tid == 0 {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    let mut pinned = TITLE_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = pinned.iter_mut().find(|p| p.tid == tid) {
+        entry.base_mask = mask;
+        entry.given_mask = mask;
+        return;
+    }
+    // SAFETY: thread in this process; handle is kept open for heavy/light transitions.
+    let handle = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, tid) } as usize;
+    if handle != 0 {
+        pinned.push(TitlePin { tid, handle, base_mask: mask, given_mask: mask });
+    }
+}
+
+/// Widens `base_mask` to every logical processor sharing an L3 cache with it
+/// (`VIctory-lap 965e3271`).
+fn title_l3_mask(base_mask: usize, caches: &[(u64, u32)], all: usize) -> usize {
+    if base_mask == 0 || caches.is_empty() {
+        return base_mask;
+    }
+    let widened = caches
+        .iter()
+        .map(|&(mask, _)| mask as usize)
+        .filter(|&c| c & base_mask != 0)
+        .fold(base_mask, |m, c| m | c)
+        & all;
+    if widened == 0 { base_mask } else { widened }
+}
+
+fn title_pins_widen_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("OCHIN_TITLE_PINS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "set" | "0" | "off"))
+    })
+}
+
 /// A thread of the title's was given the logical processors `mask` of group
 /// `group` (`ochin-hle`'s `SetThreadGroupAffinity`, after its remap): a
 /// mask not seen before decides our threads' places again.
@@ -1098,6 +1158,59 @@ pub(crate) fn settle_for_frame(heavy: bool) {
             "worker thread priorities adapted for frame load (OCHIN_HEAVY_PRIO)"
         );
     }
+    drop(ours);
+
+    // 4. Heavy-frame title thread L3 cache-half widening (`VIctory-lap 965e3271`).
+    if title_pins_widen_enabled() {
+        static PIN_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
+        static PIN_LEN: AtomicUsize = AtomicUsize::new(0);
+        let mut pinned = TITLE_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        let pin_changed = PIN_WAS.load(Ordering::Relaxed) != u8::from(heavy);
+        let pin_grew = pinned.len() != PIN_LEN.load(Ordering::Relaxed);
+        if (pin_changed || pin_grew) && !pinned.is_empty() {
+            PIN_WAS.store(u8::from(heavy), Ordering::Relaxed);
+            PIN_LEN.store(pinned.len(), Ordering::Relaxed);
+            let m = Machine::here();
+            let all = m.all() as usize;
+            let mut moved = 0usize;
+            for entry in pinned.iter_mut() {
+                let want = if heavy {
+                    title_l3_mask(entry.base_mask, &m.caches, all)
+                } else {
+                    entry.base_mask
+                };
+                if want != entry.given_mask && want != 0 {
+                    let aff = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY {
+                        Mask: want,
+                        Group: 0,
+                        Reserved: [0; 3],
+                    };
+                    // SAFETY: open thread handle of this process and valid group-0 mask.
+                    if unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadGroupAffinity(
+                            entry.handle as _,
+                            &aff,
+                            std::ptr::null_mut(),
+                        )
+                    } != 0
+                    {
+                        entry.given_mask = want;
+                    }
+                }
+                if entry.given_mask != entry.base_mask {
+                    moved += 1;
+                }
+            }
+            if pin_changed {
+                tracing::info!(
+                    heavy,
+                    moved,
+                    threads = pinned.len(),
+                    "title thread L3 cache affinity updated (OCHIN_TITLE_PINS)"
+                );
+            }
+        }
+    }
 }
 
 /// `OCHIN_CPU_LOG=1`: once a second, for the title memory copies and the
@@ -1422,6 +1535,19 @@ mod tests {
             heavy_worker_priority_for(Role::List, true, Some(1), Some("-1"), false),
             Some(-1)
         );
+    }
+
+    #[test]
+    fn title_l3_cache_widening_stays_within_overlapping_l3_caches() {
+        // Dual-CCX 16T: L3_0 = 0x00ff, L3_1 = 0xff00.
+        let dual = [(0x00ffu64, 32 << 20), (0xff00u64, 32 << 20)];
+        assert_eq!(title_l3_mask(0x1f00, &dual, 0xffff), 0xff00);
+        assert_eq!(title_l3_mask(0x000f, &dual, 0xffff), 0x00ff);
+        // Single shared L3 (e.g. Intel 6P+4E = 16T): expands to all 16 threads.
+        let single = [(0xffffu64, 20 << 20)];
+        assert_eq!(title_l3_mask(0x1f00, &single, 0xffff), 0xffff);
+        // Empty cache info preserves original mask.
+        assert_eq!(title_l3_mask(0x1f00, &[], 0xffff), 0x1f00);
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `OCHIN_TEST_LOAD=<n>` (none

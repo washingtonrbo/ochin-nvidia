@@ -355,7 +355,7 @@ mod readwatch;
 mod root_args;
 
 #[cfg(windows)]
-pub use cores::{title_affinities_again, title_affinity};
+pub use cores::{title_affinities_again, title_affinity, title_affinity_thread};
 #[cfg(windows)]
 pub use host::on_failure;
 pub use host::log_defrag_counters;

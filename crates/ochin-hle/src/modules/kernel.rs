@@ -1225,7 +1225,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
+        GetThreadGroupAffinity, GetThreadId, SetThreadGroupAffinity as host_set,
     };
     let mode = title_affinity();
     if affinity.is_null() || mode == TitleAffinity::Keep {
@@ -1235,7 +1235,8 @@ pub extern "system" fn SetThreadGroupAffinity(
         if ok != 0
             && let Some(given) = unsafe { affinity.as_ref() }
         {
-            ochin_gpu::title_affinity(given.Mask, given.Group);
+            let tid = unsafe { GetThreadId(thread) };
+            ochin_gpu::title_affinity_thread(tid, given.Mask, given.Group);
         }
         return ok;
     }
@@ -1280,7 +1281,8 @@ pub extern "system" fn SetThreadGroupAffinity(
     // What its thread runs on now, after the remap: our own threads are
     // placed beside it (`ochin_gpu`'s `cores`).
     if ok != 0 {
-        ochin_gpu::title_affinity(asked.Mask, asked.Group);
+        let tid = unsafe { GetThreadId(thread) };
+        ochin_gpu::title_affinity_thread(tid, asked.Mask, asked.Group);
     }
     ok
 }

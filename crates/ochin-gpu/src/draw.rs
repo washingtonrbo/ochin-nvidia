@@ -595,6 +595,100 @@ pub(crate) fn quiet_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("OCHIN_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`OCHIN_IN_PLACE_ALONE`; ported from `lobomfz/VIctory-xmem #445`, GPL-3.0):
+/// `shadow` by default (the title's ray-traced shadow and trace dispatches,
+/// fixing 3–4 frame tree-shadow flicker when a culling/shadow pass writes
+/// triple-buffered argument records after a batch clamp opens), `dispatch` for
+/// every dispatch alone, `all` for every kind, `0`/`none`/`off` to batch all.
+fn in_place_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let set = std::env::var("OCHIN_IN_PLACE_ALONE").ok();
+        let mode = alone_mode(set.as_deref());
+        tracing::info!(
+            kinds = ["none", "dispatches", "all", "shadow"][usize::from(mode)],
+            "in-place indirect executions clamped alone (OCHIN_IN_PLACE_ALONE)"
+        );
+        mode
+    })
+}
+
+/// [`in_place_mode`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 the
+/// ray-traced shadow and trace dispatches (default).
+fn alone_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("all") => 2,
+        Some("dispatch") => 1,
+        Some("0" | "off" | "none") => 0,
+        _ => 3,
+    }
+}
+
+/// First 16 hex digits of the title's ray-traced shadow and trace dispatch
+/// shaders whose triple-buffered indirect records can be written after a batch
+/// clamp opens (`VIctory-xmem #445`).
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
+    mode == 2
+        || (mode == 1 && kind == 2)
+        || (mode == 3 && kind == 2 && hash.is_some_and(|h| RT_TRACE_SHADERS.contains(&h)))
+}
+
+/// The title's milliseconds a frame, smoothed over the last few frames, as the
+/// passes of `frame` see them (at least 1; ported from `VIctory-xmem #496`).
+fn frame_ms(frame: u64) -> u64 {
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SMOOTHED: AtomicU64 = AtomicU64::new(0);
+    let before = SEEN[0].load(Ordering::Relaxed);
+    if frame > before
+        && SEEN[0]
+            .compare_exchange(before, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let now = crate::host::now_ms();
+        let then = SEEN[1].swap(now, Ordering::Relaxed);
+        if before != 0 && then != 0 {
+            let each = (now.saturating_sub(then) / (frame - before)).min(1000) << 4;
+            let old = SMOOTHED.load(Ordering::Relaxed);
+            let new = if old == 0 { each } else { (old * 3 + each) / 4 };
+            SMOOTHED.store(new, Ordering::Relaxed);
+        }
+    }
+    match SMOOTHED.load(Ordering::Relaxed) >> 4 {
+        0 => 16,
+        ms => ms,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_dispatches_are_clamped_alone_unless_asked_otherwise() {
+    assert_eq!(alone_mode(None), 3);
+    assert_eq!(alone_mode(Some("dispatch")), 1);
+    assert_eq!(alone_mode(Some(" all ")), 2);
+    assert_eq!(alone_mode(Some("shadow")), 3);
+    assert_eq!(alone_mode(Some("0")), 0);
+    assert_eq!(alone_mode(Some("none")), 0);
+    assert!(alone_for(1, 2, None));
+    assert!(!alone_for(1, 0, None));
+    assert!(!alone_for(1, 10, None));
+    assert!(alone_for(2, 0, None));
+    assert!(alone_for(2, 10, None));
+    assert!(!alone_for(0, 2, None));
+    assert!(alone_for(3, 2, Some("a1b20bc47e3c9597")));
+    assert!(alone_for(3, 2, Some("0873f80dd84a3c5c")));
+    assert!(!alone_for(3, 2, Some("0000000000000000")));
+    assert!(!alone_for(3, 0, Some("a1b20bc47e3c9597")));
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -4561,10 +4655,11 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
-        static PASSED: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        let most = (4000 / took).clamp(16, 256);
+        // Timed from frame to frame (`VIctory-xmem #496`): timed from pass to
+        // pass (several a frame, of any heap and list) this stayed pinned at
+        // 256 frames (10–18 s at 14–25 FPS), delaying streamed textures by up
+        // to 16 s.
+        let most = (4000 / frame_ms(frame)).clamp(16, 256);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -7437,8 +7532,15 @@ impl State {
             why("mesh draws are switched off (OCHIN_MESH_TEST=skip)");
             return false;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        // One record without a count: clamped in a batch (`batches`), except
+        // in-place executions configured to clamp alone (`OCHIN_IN_PLACE_ALONE`,
+        // default `shadow` to prevent 3–4 frame tree-shadow flicker).
+        let hash = p.stages.first().map(|s| s.shader.hash.as_str());
+        let alone = args.in_place() && alone_for(in_place_mode(), kind, hash);
+        if alone {
+            self.batch = None;
+        }
+        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {

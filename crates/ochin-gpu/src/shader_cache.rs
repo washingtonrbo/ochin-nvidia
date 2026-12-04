@@ -207,6 +207,11 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"OCHIN_FAST_MATH=");
             bytes.push(fm);
         }
+        // Exact liveness for folded FP16 pixel interpolation (`OCHIN_OPT_INTERP_LIVE`,
+        // default on unless `=0`). Keyed when on so legacy caches never collide.
+        if ochin_shader::emit::opt_interp_live_on() {
+            bytes.extend_from_slice(b"OCHIN_OPT_INTERP_LIVE=1\0");
+        }
         // Ray-tracing node tests answering no hit (`OCHIN_BVH_NO_HIT=1`,
         // opt-in; off by default and never active with `OCHIN_BVH_BUILDER=1`).
         // Keyed only when active so default full-traversal caches stay valid.
@@ -1096,6 +1101,10 @@ mod tests {
             "OCHIN_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "OCHIN_HW_RT_LIFT",
+            // Safe per-instruction fast-math flags: keyed only when non-zero.
+            "OCHIN_FAST_MATH",
+            // Exact FP16 pixel-interpolation liveness: keyed when enabled.
+            "OCHIN_OPT_INTERP_LIVE",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

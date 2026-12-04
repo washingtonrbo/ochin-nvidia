@@ -1240,9 +1240,14 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the points have been gathered once (by either stand-in): what
-/// [`without_depth`] may read of them.
+/// Whether the points have been gathered once (`around`, `Role::Alpha`).
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frame index on which `place` + `gather` last populated `cells`/`points`
+/// (`u64::MAX` before the first gather). Prevents `Role::Miss` and `without_depth`
+/// from reading stale or uninitialized screen points when `Role::Resolve` did not
+/// run on the current frame (`Androtim/MiniVI` #409, GPL-3.0).
+static GATHERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// `OCHIN_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
 /// program whose tables hold the rays' image and no depth of the picture is
@@ -1404,7 +1409,11 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
+    let gathered = if gathered_points_fresh(GATHERED_FRAME.load(Ordering::Relaxed), crate::frame::current()) {
+        1.0f32
+    } else {
+        0.0
+    };
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
@@ -1430,11 +1439,19 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// Whether `points` holds a recent gather (current or immediately preceding
+/// frame) safe for `bound_light` (`without_depth`) instead of falling back to
+/// `cells[CELLS].rgb`.
+fn gathered_points_fresh(gathered_frame: u64, current_frame: u64) -> bool {
+    gathered_frame != u64::MAX && current_frame.saturating_sub(gathered_frame) <= 1
+}
+
 /// Whether `Role::Miss` needs to run `place` + `gather` before `reflect_light`.
-/// Reuses `Role::Resolve`'s gathered room points once populated in `Set::Estimate`
-/// mode, avoiding a redundant 160x90x2304 GPU gather dispatch each frame.
-fn miss_needs_gather(mode: Set, gathered: bool) -> bool {
-    !(matches!(mode, Set::Estimate(_)) && gathered)
+/// Reuses `cells`/`points` only when `place` + `gather` already populated them
+/// on the current frame (`gathered_frame == current_frame`) in `Set::Estimate`
+/// mode, so `reflect_light` never reads stale or uninitialized buffers.
+fn miss_needs_gather(mode: Set, gathered_frame: u64, current_frame: u64) -> bool {
+    !(matches!(mode, Set::Estimate(_)) && gathered_frame != u64::MAX && gathered_frame == current_frame)
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1551,19 +1568,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     l.Dispatch(20, 12, 1);
                     uav_barrier_for(l, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
+                    GATHERED_FRAME.store(crate::frame::current(), Ordering::Relaxed);
                 }
                 l.SetPipelineState(&pass.raise);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 uav_barrier(l);
             }
             Role::Miss => {
-                // Reuse the points already gathered each frame by `Role::Resolve`
-                // when `OCHIN_AMBIENT` is an estimate and points were already
-                // populated (saving a redundant 160x90x2304 gather dispatch,
-                // ~5 ms GPU time, while `reflect_light` still computes per-pixel
-                // normals and reflection rays from this frame's depth;
-                // `HUAXIANs/VIctory-RTX v3.1.0`, GPL-3.0).
-                if miss_needs_gather(set(), GATHERED.load(Ordering::Relaxed)) {
+                // Reuse the points already gathered on this same frame by `Role::Resolve`
+                // when `OCHIN_AMBIENT` is an estimate (saving a redundant 160x90x2304
+                // gather dispatch, ~5 ms GPU time, while `reflect_light` still computes
+                // per-pixel normals and reflection rays from this frame's depth;
+                // `HUAXIANs/VIctory-RTX v3.1.0` + `Androtim/MiniVI` #409, GPL-3.0).
+                let frame = crate::frame::current();
+                if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), frame) {
                     l.SetPipelineState(&pass.place);
                     l.Dispatch(8, 9, 1);
                     uav_barrier_for(l, &pass.cells);
@@ -1571,6 +1589,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     l.Dispatch(20, 12, 1);
                     uav_barrier_for(l, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
+                    GATHERED_FRAME.store(frame, Ordering::Relaxed);
                 }
                 l.SetPipelineState(&pass.reflect);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1611,10 +1630,15 @@ mod tests {
 
     #[test]
     fn miss_reuses_gathered_points_only_after_estimate_gather() {
-        assert!(!miss_needs_gather(Set::Estimate(0.85), true));
-        assert!(miss_needs_gather(Set::Estimate(0.85), false));
-        assert!(miss_needs_gather(Set::Constant(0.4), true));
-        assert!(miss_needs_gather(Set::Off, true));
+        assert!(!miss_needs_gather(Set::Estimate(0.85), 42, 42));
+        assert!(miss_needs_gather(Set::Estimate(0.85), u64::MAX, 0));
+        assert!(miss_needs_gather(Set::Estimate(0.85), 41, 42));
+        assert!(miss_needs_gather(Set::Constant(0.4), 42, 42));
+        assert!(miss_needs_gather(Set::Off, 42, 42));
+        assert!(!gathered_points_fresh(u64::MAX, 0));
+        assert!(gathered_points_fresh(42, 42));
+        assert!(gathered_points_fresh(41, 42));
+        assert!(!gathered_points_fresh(40, 42));
     }
 
     #[test]

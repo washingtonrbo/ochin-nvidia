@@ -2704,9 +2704,17 @@ mod decoded {
         }
     }
 
+    /// Maximum cache size when growing dynamically on >=24 GiB RAM hosts (4 GiB).
+    const GROW_MAX: u64 = 4096 << 20;
+    /// Step size for dynamic growth when full with ample free commit (256 MiB).
+    const GROW_STEP: u64 = 256 << 20;
+    /// Minimum free commit required to grow past the initial 1.5 GiB ceiling (6 GiB).
+    pub(super) const GROW_COMMIT_FLOOR: u64 = FREE_COMMIT_FLOOR * 2;
+
     pub(super) struct DecodedCache {
         shards: [Mutex<Shard>; SHARDS],
-        limit: u64,
+        limit: AtomicU64,
+        max_limit: u64,
         bytes: AtomicU64,
         clock: AtomicU64,
         trimming: Mutex<()>,
@@ -2718,9 +2726,14 @@ mod decoded {
 
     impl DecodedCache {
         pub(super) fn with_limit(limit: u64) -> Self {
+            Self::with_limits(limit, limit)
+        }
+
+        pub(super) fn with_limits(limit: u64, max_limit: u64) -> Self {
             Self {
                 shards: std::array::from_fn(|_| Mutex::default()),
-                limit,
+                limit: AtomicU64::new(limit),
+                max_limit: max_limit.max(limit),
                 bytes: AtomicU64::new(0),
                 clock: AtomicU64::new(1),
                 trimming: Mutex::default(),
@@ -2728,6 +2741,36 @@ mod decoded {
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn limit(&self) -> u64 {
+            self.limit.load(Ordering::Acquire)
+        }
+
+        /// Attempts to grow the active limit by `step` (up to `max_limit`) when
+        /// free commit is at least `GROW_COMMIT_FLOOR` (`ReZOnGithub/VIctory-lap@b18124ab`).
+        fn try_grow(&self, step: u64, commit_probe: &dyn Fn() -> Option<u64>) -> bool {
+            let now = self.limit.load(Ordering::Acquire);
+            if now == 0 || now >= self.max_limit {
+                return false;
+            }
+            if commit_probe().is_none_or(|left| left < GROW_COMMIT_FLOOR) {
+                return false;
+            }
+            let next = now.saturating_add(step).min(self.max_limit);
+            if self
+                .limit
+                .compare_exchange(now, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                tracing::info!(
+                    mb = next >> 20,
+                    "dstorage: decoded cache grown (limit reached with ample commit headroom)"
+                );
+                true
+            } else {
+                false
             }
         }
 
@@ -2759,20 +2802,12 @@ mod decoded {
                 .sum()
         }
 
-        #[cfg(test)]
-        pub(super) fn expire_commit_sample_for_test(&self) {
-            self.sampler
-                .last_check_ms
-                .store(u64::MAX, Ordering::Release);
-            self.sampler.added_since.store(0, Ordering::Relaxed);
-        }
-
         pub(super) fn get_with(
             &self,
             key: Key,
             commit_probe: &dyn Fn() -> Option<u64>,
         ) -> Option<Arc<[u8]>> {
-            if self.limit == 0 {
+            if self.limit() == 0 {
                 return None;
             }
             if self.bytes.load(Ordering::Acquire) > 0 && self.sampler.is_stale() {
@@ -2800,7 +2835,7 @@ mod decoded {
         }
 
         pub(super) fn trim_on_pressure(&self, critical: bool) {
-            if self.limit == 0 || self.bytes.load(Ordering::Acquire) == 0 {
+            if self.limit() == 0 || self.bytes.load(Ordering::Acquire) == 0 {
                 return;
             }
             if critical {
@@ -2833,7 +2868,8 @@ mod decoded {
             len: usize,
             commit_probe: &dyn Fn() -> Option<u64>,
         ) -> bool {
-            if self.limit == 0 || len == 0 || len > LARGEST || (len as u64) > self.limit {
+            let limit = self.limit();
+            if limit == 0 || len == 0 || len > LARGEST || (len as u64) > limit {
                 return false;
             }
             if self.bytes.load(Ordering::Acquire) > 0 && !self.check_commit(0, commit_probe) {
@@ -2856,9 +2892,16 @@ mod decoded {
             true
         }
 
-        pub(super) fn put(&self, key: Key, data: Arc<[u8]>) {
+        pub(super) fn put_with(
+            &self,
+            key: Key,
+            data: Arc<[u8]>,
+            step: u64,
+            commit_probe: &dyn Fn() -> Option<u64>,
+        ) {
             let len = data.len() as u64;
-            if self.limit == 0 || data.is_empty() || data.len() > LARGEST || len > self.limit {
+            let cur_limit = self.limit();
+            if cur_limit == 0 || data.is_empty() || data.len() > LARGEST || len > cur_limit {
                 return;
             }
             let tick = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -2877,9 +2920,17 @@ mod decoded {
                     self.bytes.fetch_add(len, Ordering::SeqCst);
                 }
             }
-            if self.bytes.load(Ordering::Acquire) > self.limit {
-                self.trim(self.limit);
+            let cur_limit = self.limit();
+            if self.bytes.load(Ordering::Acquire) > cur_limit
+                && !self.try_grow(step, commit_probe)
+            {
+                self.trim(self.limit());
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn put(&self, key: Key, data: Arc<[u8]>) {
+            self.put_with(key, data, GROW_STEP, &|| None);
         }
 
         pub(super) fn trim(&self, target: u64) {
@@ -2991,15 +3042,21 @@ mod decoded {
             let mb = std::env::var("OCHIN_DSTORAGE_CACHE_MB").ok();
             let small = ochin_gpu::small_host_ram();
             let limit = configured_limit(small, switch.as_deref(), mb.as_deref());
+            let max_limit = if !small && mb.is_none() && limit > 0 {
+                GROW_MAX.max(limit)
+            } else {
+                limit
+            };
             tracing::info!(
                 limit_mb = limit >> 20,
+                max_limit_mb = max_limit >> 20,
                 small_host_ram = small,
                 "dstorage: decoded chunk LRU cache (OCHIN_DSTORAGE_CACHE / OCHIN_DSTORAGE_CACHE_MB)"
             );
             if limit > 0 {
                 ochin_gpu::register_pressure_trim(trim_on_pressure);
             }
-            DecodedCache::with_limit(limit)
+            DecodedCache::with_limits(limit, max_limit)
         })
     }
 
@@ -3012,7 +3069,7 @@ mod decoded {
     }
 
     pub(super) fn put(key: Key, data: Arc<[u8]>) {
-        global().put(key, data);
+        global().put_with(key, data, GROW_STEP, &ochin_gpu::commit_left);
     }
 
     pub(super) fn stats() -> Stats {
@@ -5402,6 +5459,30 @@ mod tests {
         });
         assert!(cache.bytes() <= limit);
         assert_eq!(cache.bytes(), cache.exact_sum_for_test());
+    }
+
+    #[test]
+    fn decoded_cache_grows_dynamically_with_ample_commit_and_stops_at_max() {
+        let cache = decoded::DecodedCache::with_limits(2048, 4096);
+        let ample = || Some(decoded::GROW_COMMIT_FLOOR + (1 << 30));
+        let tight = || Some(decoded::GROW_COMMIT_FLOOR - 1);
+        let file = decoded::file_id(r"C:\assets\city.pak", test_stamp());
+        let k1 = decoded::key(file, 0x1000, 256, 1024, ZLIB);
+        let k2 = decoded::key(file, 0x2000, 256, 1024, ZLIB);
+        let k3 = decoded::key(file, 0x3000, 256, 1024, ZLIB);
+        let k4 = decoded::key(file, 0x4000, 256, 1024, ZLIB);
+        cache.put_with(k1, std::sync::Arc::from(vec![1u8; 1024]), 1024, &ample);
+        cache.put_with(k2, std::sync::Arc::from(vec![2u8; 1024]), 1024, &ample);
+        assert_eq!(cache.limit(), 2048);
+        // Reaching 3072 with ample commit grows limit to 3072 instead of evicting k1.
+        cache.put_with(k3, std::sync::Arc::from(vec![3u8; 1024]), 1024, &ample);
+        assert_eq!(cache.limit(), 3072);
+        assert_eq!(cache.bytes(), 3072);
+        assert!(cache.get(k1).is_some());
+        // With tight commit (< 6 GiB), does NOT grow; trims back to 3072.
+        cache.put_with(k4, std::sync::Arc::from(vec![4u8; 1024]), 1024, &tight);
+        assert_eq!(cache.limit(), 3072);
+        assert_eq!(cache.bytes(), 3072);
     }
 }
 

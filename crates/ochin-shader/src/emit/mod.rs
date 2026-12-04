@@ -668,7 +668,27 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(fast_math());
+    out.push(u8::from(opt_interp_live_on()));
     out
+}
+
+thread_local! {
+    /// A test's choice for [`opt_interp_live_on`], for its thread only.
+    pub(crate) static TEST_OPT_INTERP_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Exact liveness for folded `v_interp_p1*` pixel interpolation first halves
+/// (`OCHIN_OPT_INTERP_LIVE=0` disables; default on): ignores dead implicit
+/// VGPR old-destination reads on full-32-bit overwrites so FP16 packed pixel
+/// inputs stay on hardware interpolation instead of forcing `SV_Barycentrics`
+/// + `AttributeAtVertex` (`Bebrik229/VIctory-Ultra` `57f9202`, GPL-3.0-or-later).
+pub fn opt_interp_live_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_INTERP_LIVE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCHIN_OPT_INTERP_LIVE").is_none_or(|v| v != "0"))
 }
 
 /// Per-instruction LLVM 3.7 fast-math flags for general floating-point ALU
@@ -837,7 +857,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_structured(&p, &native, st.as_ref().ok())?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
 }
@@ -1084,11 +1104,11 @@ fn emit_strict(
                     return None;
                 }
             };
-            let io = match io::raise(&p, native) {
+            let io = match io::raise_structured(&p, native, Some(&st)) {
                 Ok(io) => io,
                 Err(e) => {
                     if why {
-                        eprintln!("WAVE64-FORM {label}: io::raise failed: {e}");
+                        eprintln!("WAVE64-FORM {label}: io::raise_structured failed: {e}");
                     }
                     return None;
                 }
@@ -1432,7 +1452,7 @@ fn emit_strict(
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
+    let io = io::raise_structured(&p, native, Some(&st))?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
@@ -1887,7 +1907,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
         }
     };
     let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &f)?;
+    let io = io::raise_structured(&p, &f, st.as_ref().ok())?;
     let st = st?;
     lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
 }
@@ -1943,7 +1963,7 @@ fn widen(
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
+        let io = io::raise_structured(p, native, Some(&st))?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = if pairs {
@@ -5747,5 +5767,89 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn fp16_interp_live_eliminates_weighted_and_validates_with_dxil() {
+        struct OptGuard(Option<bool>);
+        impl Drop for OptGuard {
+            fn drop(&mut self) {
+                super::TEST_OPT_INTERP_LIVE.set(self.0);
+            }
+        }
+
+        let words = [
+            0xD742_0002u32,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7E04_1703, // v_cvt_f32_f16 v2, v3 (full overwrite of p1ll temp VGPR)
+            0xF800_180F,
+            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![texcoord_input(true, false)],
+                input_addr: 1 << 1, // perspective center (i/j)
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let tex = element("TEXCOORD", 0, 0);
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[tex], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+
+        let _on = OptGuard(super::TEST_OPT_INTERP_LIVE.replace(Some(true)));
+        let io_on = io::raise_structured(&p, &native, Some(&st)).unwrap();
+        assert!(
+            !io_on
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, io::Interp::Weighted { .. })),
+            "OCHIN_OPT_INTERP_LIVE=1 must not emit Interp::Weighted: {:?}",
+            io_on.interps
+        );
+        let out_on = emit(&c, &native, &p, &st, &io_on, &res).unwrap();
+        validate(&out_on);
+        assert!(
+            !out_on
+                .dxil
+                .windows(b"SV_Barycentrics".len())
+                .any(|w| w == b"SV_Barycentrics"),
+            "optimized FP16 interpolation must not emit SV_Barycentrics"
+        );
+
+        super::TEST_OPT_INTERP_LIVE.set(Some(false));
+        let io_off = io::raise_structured(&p, &native, Some(&st)).unwrap();
+        assert!(
+            io_off
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, io::Interp::Weighted { .. })),
+            "OCHIN_OPT_INTERP_LIVE=0 must fall back to Interp::Weighted"
+        );
+        let out_off = emit(&c, &native, &p, &st, &io_off, &res).unwrap();
+        validate(&out_off);
+        assert!(
+            out_off
+                .dxil
+                .windows(b"SV_Barycentrics".len())
+                .any(|w| w == b"SV_Barycentrics"),
+            "fallback Weighted interpolation should emit SV_Barycentrics"
+        );
     }
 }

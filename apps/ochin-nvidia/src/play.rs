@@ -55,7 +55,7 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("OCHIN_THIN", "1"),
-    ("OCHIN_JOIN_PARTS", "8"),
+    ("OCHIN_JOIN_PARTS", "auto"),
     ("OCHIN_RELAY", "2"),
     ("OCHIN_RELAY_COPY", "1"),
     ("OCHIN_WIDE_BACK", "1"),

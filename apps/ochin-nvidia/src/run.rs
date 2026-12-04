@@ -858,6 +858,13 @@ pub fn run(
             }
         }
     }
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+        // 0xffff in is_free_node (+0xad52e2).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { ochin_loader::range_allocator::apply(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

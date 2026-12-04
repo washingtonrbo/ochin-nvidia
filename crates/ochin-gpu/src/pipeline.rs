@@ -404,7 +404,18 @@ pub(crate) fn builder_allowed() -> bool {
 /// (`crate::ambient`, `crate::mirror`) stand aside then.
 #[cfg(windows)]
 pub(crate) fn rays_found() -> bool {
-    builder_runs() || crate::hwrt::active()
+    crate::hwrt::active() || builder_runs() || builder_resting()
+}
+
+/// The builder is allowed and able (all of its pipelines made, as far as
+/// known) and rests for this frame only.
+#[cfg(windows)]
+fn builder_resting() -> bool {
+    if !builder_allowed() {
+        return false;
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    b.off != b.pipelines.len() && crate::frame::current() < b.rests
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

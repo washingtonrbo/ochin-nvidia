@@ -185,7 +185,7 @@ pub(crate) fn on(role: Role) -> bool {
 
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
 /// `estimate`, the `builder` running, the `band` asked for. Frames where the
-/// builder rests count as frames without rays, as for `OCHIN_AMBIENT`.
+/// builder rests count as frames with rays (`crate::pipeline::rays_found`).
 fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> bool {
     if builder {
         band && estimate && matches!(role, Role::Resolve | Role::Radiance)
@@ -305,6 +305,22 @@ fn specular() -> Option<Specular> {
 /// keep counts each place's light by that share. Light that is the
 /// surface's own (lamps) is counted down as well where the stand-in raised
 /// it: shortcut, no albedo to tell the two apart.
+/// `OCHIN_AMBIENT_CELL_FOLLOW=<share>`: how far each of the estimate's
+/// cells moves to what it sees now at each keep (`0.15` unset; `1.0`: at once,
+/// as before). Taken raw, the frame-to-frame swings of the light the title
+/// sends out made the estimate's light pulse dark and light about once a
+/// second with the eye still (`SandBar f1e2d772`).
+fn cell_follow() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("OCHIN_AMBIENT_CELL_FOLLOW")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.15, |v| v.min(1.0))
+    })
+}
+
 fn once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OCHIN_AMBIENT_ONCE").is_some_and(|v| v == "1"))
@@ -415,7 +431,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -427,6 +443,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    float cell_follow;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -477,7 +494,13 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    // Each cell follows what it sees at `cell_follow` a keep (1: at once):
+    // the light the title sends out swings from one frame to the next, and
+    // taken raw it made the light it gives pulse, dark and light about once
+    // a second, with the eye standing still.
+    float4 was = cells[at.y * CX + at.x];
+    float3 now = sum / 25.0;
+    cells[at.y * CX + at.x] = float4(was.a > 0.0 && all(isfinite(was.rgb)) ? lerp(was.rgb, now, cell_follow) : now, 1.0);
 }
 groupshared float3 mean_sum[64];
 [RootSignature(RS)]
@@ -973,9 +996,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+const WORDS: usize = 15;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+/// The word of `cell_follow` ([`cell_follow`]).
+const CELL_FOLLOW: usize = 14;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
@@ -1522,6 +1547,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[CELL_FOLLOW] = cell_follow().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -2238,7 +2264,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
 
-                    // RS: RootConstants(14, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
+                    // RS: RootConstants(15, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
                     let mut words = [0u32; WORDS];
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
@@ -2254,6 +2280,7 @@ mod tests {
                     words[11] = 0.0f32.to_bits(); // once
                     words[12] = u32::from(scrub_on); // chroma_scrub
                     words[LEAST] = 1.0f32.to_bits(); // least (without rays)
+                    words[CELL_FOLLOW] = 1.0f32.to_bits(); // cell_follow
 
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     list.SetComputeRootSignature(&pass.root);

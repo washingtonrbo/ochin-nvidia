@@ -6963,6 +6963,38 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+/// Whether the frames of late were heavy ones: 4,500 draws a frame and more
+/// over the last sixteen (4,000 and more once they were), for
+/// `OCHIN_JOIN_PARTS=auto` (`VIctory-lap 0e2a6dd9`).
+///
+/// In light scenes (~3,500 draws/frame), batching at most 2 parts lets prepared
+/// work reach the GPU sooner (-0.87 ms). In heavy scenes (5,400+ draws/frame),
+/// batching up to 8 parts reduces preparation overhead (-0.50 ms, -4 ms CPU).
+pub(crate) fn heavy_frames() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static HEAVY: AtomicBool = AtomicBool::new(false);
+    let frames = crate::queue::presented();
+    let last = AT[0].load(Ordering::Relaxed);
+    if frames >= last + 16 && AT[0].compare_exchange(last, frames, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let drawn = crate::draw::drawn();
+        let before = AT[1].swap(drawn, Ordering::Relaxed);
+        let a_frame = drawn.saturating_sub(before) / (frames - last);
+        let was = HEAVY.load(Ordering::Relaxed);
+        let heavy = a_frame >= if was { 4000 } else { 4500 };
+        if heavy != was {
+            HEAVY.store(heavy, Ordering::Relaxed);
+            tracing::info!(
+                draws = a_frame,
+                "frames are {} now (OCHIN_JOIN_PARTS=auto: {} parts max)",
+                if heavy { "heavy" } else { "light" },
+                if heavy { 8 } else { 2 }
+            );
+        }
+    }
+    HEAVY.load(Ordering::Relaxed)
+}
+
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -6971,6 +7003,13 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("OCHIN_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    // `OCHIN_JOIN_PARTS=auto`: adaptively picks 8 parts in heavy frames and 2 in light ones.
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    let parts = if *AUTO.get_or_init(|| std::env::var("OCHIN_JOIN_PARTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"))) {
+        if heavy_frames() { 8 } else { 2 }
+    } else {
+        parts
+    };
     (parts, lists)
 }
 

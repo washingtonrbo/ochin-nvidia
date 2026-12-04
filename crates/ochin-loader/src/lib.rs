@@ -37,6 +37,7 @@ pub mod frame_rate;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolve;
 pub mod rt_preset;
 pub mod scenes;

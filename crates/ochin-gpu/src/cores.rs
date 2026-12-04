@@ -715,11 +715,16 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
     let free = all & !pinned & !taken;
     let slow = all & !fast;
     let least = (m.lps.len() / 8).max(2) as u32;
+    // Confining 8-14 list translators and landing helpers to only 2 free E-cores
+    // (as on 6P+4E 16-thread Intel laptops like i5-13450HX) creates a severe CPU
+    // bottleneck. Require at least 6 free cores before isolating `lists` onto
+    // free E-cores or a small free slice; otherwise let them use all non-submit cores.
+    let list_least = least.max(6);
     let home_bits = m.under(home);
     let narrow = |set: u64| if (set & home_bits).count_ones() >= least { set & home_bits } else { set };
-    let lists = if (free & slow).count_ones() >= least {
+    let lists = if (free & slow).count_ones() >= list_least {
         narrow(free & slow)
-    } else if free.count_ones() >= least {
+    } else if free.count_ones() >= list_least {
         narrow(free)
     } else if taken != 0 {
         all & !taken
@@ -753,7 +758,9 @@ fn placing() -> bool {
     if let Some(on) = crate::ab::pick("OCHIN_PLACE_OURS") {
         return on && !placed;
     }
-    !placed
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| std::env::var_os("OCHIN_PLACE_OURS").is_none_or(|v| v != "0"));
+    enabled && !placed
 }
 
 /// A thread of the title's was given the logical processors `mask` of group
@@ -1121,9 +1128,10 @@ mod tests {
         }
         let m = Machine::of(&sets, &[(0xffff, 20 * MB)]);
         let p = decide(&m, &TITLE, None).unwrap();
-        // Title pins 0..13 (all 6 P-cores + 2 E-cores); E-cores 14..15 remain free for lists,
-        // submit picks the least-loaded P-core.
-        assert_eq!(processors(p.lists), "14-15");
+        // Title pins 0..13 leaving only 2 E-cores (14..15): never crush 12+
+        // list translators onto 2 E-cores; leave `lists == 0` (all cores)
+        // while `submit` picks the least-loaded P-core.
+        assert_eq!(p.lists, 0);
         assert_ne!(p.submit & m.fast(), 0);
     }
 

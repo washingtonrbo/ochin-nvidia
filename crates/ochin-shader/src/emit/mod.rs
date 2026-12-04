@@ -2632,18 +2632,20 @@ mod tests {
         );
         assert_eq!(
             usual,
-            all & !super::bitcode::opt::DOM_LOADS,
-            "every pass but DOM_LOADS (opt-in)"
+            all & !(super::bitcode::opt::DOM_LOADS
+                | super::bitcode::opt::INST_COMBINE
+                | super::bitcode::opt::SIMPLIFY_CFG),
+            "default runs every pass except opt-in DOM_LOADS/INST_COMBINE/SIMPLIFY_CFG"
         );
-        assert_eq!(usual, 3583);
+        assert_eq!(usual, 511);
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("4031")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("511")), 511);
+        assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("1023")), 1023);
-        assert_eq!(parse_shader_opt(Some("3583")), usual);
+        assert_eq!(parse_shader_opt(Some("3583")), 3583);
         assert_eq!(parse_shader_opt(Some("4095")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);

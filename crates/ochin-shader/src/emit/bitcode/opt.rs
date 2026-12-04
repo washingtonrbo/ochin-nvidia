@@ -105,11 +105,12 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS | INST_COMBINE | SIMPLIFY_CFG;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`DOM_LOADS`]
-/// (`3583`, [`WIDE`], [`INST_COMBINE`], and [`SIMPLIFY_CFG`] included; `4095`
-/// asks for [`DOM_LOADS`] too, opt-in since a play session on an RTX 3050 ended
-/// in a GPU hang after 5 min with it on).
-pub const DEFAULT: u32 = ALL & !DOM_LOADS;
+/// The passes that run when nothing says which (`511`): keeps [`DOM_LOADS`]
+/// (opt-in due to RTX 3050 TDR), [`INST_COMBINE`], and [`SIMPLIFY_CFG`]
+/// (opt-in after Wave 10 triggered 324 `nvgpucomp64.dll` first-chance SEH
+/// exceptions on NVIDIA) out of the default mask. `OCHIN_SHADER_OPT=3583` or
+/// `4095` enables them explicitly.
+pub const DEFAULT: u32 = ALL & !(DOM_LOADS | INST_COMBINE | SIMPLIFY_CFG);
 
 /// `OCHIN_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant

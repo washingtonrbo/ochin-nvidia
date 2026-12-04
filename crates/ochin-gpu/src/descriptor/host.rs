@@ -276,6 +276,9 @@ pub(crate) struct HostHeap {
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
     strides_wb: bool,
+    /// RAM shadow of [`HostHeap::strides`] so unchanged entries skip
+    /// write-combining `write_volatile` flushes (`ReTerryDavis/ReVIctory` `1ee967b` / `MiniVI #425`).
+    stride_shadow: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -3667,6 +3670,13 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
+            stride_shadow: (0..if strides.is_some() {
+                (count + extra).min(ochin_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             strides,
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
@@ -5754,12 +5764,19 @@ impl HostHeap {
     }
 
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
-    /// the host's [`ochin_shader::emit::SLOT_STRIDES`] table.
+    /// the host's [`ochin_shader::emit::SLOT_STRIDES`] table, skipping the
+    /// write-combining store when `stride_shadow` already holds `word`.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < ochin_shader::emit::SLOT_STRIDES_COUNT
         {
+            if let Some(cached) = self.stride_shadow.get(index as usize) {
+                if cached.load(std::sync::atomic::Ordering::Relaxed) == word {
+                    return;
+                }
+                cached.store(word, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).

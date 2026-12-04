@@ -615,6 +615,20 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
+/// Whether one of a title pipeline's shaders is among `hashes` (as the log
+/// names them). `this` is one of ours and alive, or null.
+pub(crate) fn has_shader(this: This, hashes: &[&str]) -> bool {
+    #[cfg(windows)]
+    {
+        !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash.as_str()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (this, hashes);
+        false
+    }
+}
+
 /// A frame reached our window (`OCHIN_HELD_FRAME_MS`).
 #[cfg(windows)]
 pub(crate) fn presented() {

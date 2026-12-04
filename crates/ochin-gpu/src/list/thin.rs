@@ -108,6 +108,17 @@ pub(super) struct Front {
     here: bool,
     /// Where in `words` the call [`Self::put`] wrote last begins.
     last: Option<usize>,
+    /// [`Order`]'s stamp of when the recording began (0: no order).
+    began: u64,
+    /// No piece of the recording was handed over yet.
+    first: bool,
+    /// The words not handed over yet hold the call that closes the list.
+    closing: bool,
+    /// The pipeline bound is one of the tree culling programs ([`TREE_CULLING`]).
+    culling: bool,
+    /// The recording holds a dispatch or indirect execution made with one
+    /// bound: recordings begun after it is closed wait for it ([`Order`]).
+    marked: bool,
 }
 
 impl Drop for Front {
@@ -145,6 +156,11 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.began = if order_on() { held(&ORDER).stamp() } else { 0 };
+        self.first = true;
+        self.closing = false;
+        self.culling = of_culling(pipeline);
+        self.marked = false;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -241,9 +257,18 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
+        let (first, closing) = (std::mem::take(&mut self.first), std::mem::take(&mut self.closing));
+        let marks = if self.began == 0 {
+            (0, 0)
+        } else {
+            (if first { self.began } else { 0 }, if closing && self.marked { held(&ORDER).closed() } else { 0 })
+        };
+        let number = older::handed();
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            inner.marks.push_back(marks);
+            inner.numbers.push_back(number);
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -261,9 +286,161 @@ impl Front {
         if self.closed {
             return;
         }
+        self.closing = true;
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+}
+
+/// Whether the lists the title records after a tree culling list wait for
+/// it (`OCHIN_THIN_ORDER`, on unless `0`; ported from `ReVIctory #42`).
+fn order_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCHIN_THIN_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// The tree culling programs, by shader hash.
+const TREE_CULLING: [&str; 3] = ["55679a0547649d0b", "89d08e561897d4e5", "f8f50ab85e7b10bb"];
+
+fn of_culling(pipeline: This) -> bool {
+    order_on() && crate::pipeline::has_shader(pipeline, &TREE_CULLING)
+}
+
+mod older {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    static WAITING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    static MOVED: Condvar = Condvar::new();
+    static SLEEPING: AtomicU64 = AtomicU64::new(0);
+    static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    const MOST: std::time::Duration = std::time::Duration::from_millis(20);
+
+    pub(super) fn handed() -> Option<u64> {
+        if !order_on() {
+            return None;
+        }
+        let mut waiting = held(&WAITING);
+        let number = HANDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        waiting.insert(number);
+        Some(number)
+    }
+
+    pub(super) fn translated(number: u64) {
+        let mut waiting = held(&WAITING);
+        let oldest = waiting.first() == Some(&number);
+        waiting.remove(&number);
+        if oldest && SLEEPING.load(Relaxed) != 0 {
+            MOVED.notify_all();
+        }
+    }
+
+    #[inline]
+    pub(super) fn at_call(front: &mut Front) {
+        if front.culling {
+            front.marked = true;
+            front.put(OLDER, &[HANDED.load(Acquire)]);
+        }
+    }
+
+    pub(super) fn at_translation(before: u64) {
+        STATS[0].fetch_add(1, Relaxed);
+        let older = |w: &mut BTreeSet<u64>| w.first().is_some_and(|&oldest| oldest <= before);
+        let mut waiting = held(&WAITING);
+        if !older(&mut waiting) {
+            return;
+        }
+        let began = std::time::Instant::now();
+        SLEEPING.fetch_add(1, Relaxed);
+        let (waiting, result) = MOVED.wait_timeout_while(waiting, MOST, older).unwrap_or_else(|e| e.into_inner());
+        SLEEPING.fetch_sub(1, Relaxed);
+        drop(waiting);
+        if result.timed_out() {
+            STATS[2].fetch_add(1, Relaxed);
+        }
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    pub(super) fn line(frames: f64) {
+        let [calls, micros, gave_up] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "tree culling calls per frame (OCHIN_THIN_ORDER): {calls:.1}; the translating threads waited {:.2} ms for older streams; {gave_up:.2} waits gave up after 20 ms",
+            micros / 1000.0
+        );
+    }
+}
+
+struct Order<T> {
+    last: u64,
+    pending: std::collections::BTreeSet<u64>,
+    held: Vec<(u64, T)>,
+}
+
+impl<T> Order<T> {
+    const fn new() -> Self {
+        Order { last: 0, pending: std::collections::BTreeSet::new(), held: Vec::new() }
+    }
+
+    fn stamp(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn closed(&mut self) -> u64 {
+        let at = self.stamp();
+        self.pending.insert(at);
+        at
+    }
+
+    fn may_run(&self, began: u64) -> bool {
+        self.pending.first().is_none_or(|&closed| closed >= began)
+    }
+
+    fn hold(&mut self, began: u64, what: T) {
+        self.held.push((began, what));
+    }
+
+    fn finished(&mut self, closed: u64) -> Vec<T> {
+        self.pending.remove(&closed);
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let first = self.pending.first().copied().unwrap_or(u64::MAX);
+        let mut free = Vec::new();
+        let mut i = 0;
+        while i < self.held.len() {
+            if self.held[i].0 <= first {
+                free.push(self.held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        free.sort_by_key(|f| f.0);
+        free.into_iter().map(|f| f.1).collect()
+    }
+}
+
+static ORDER: Mutex<Order<Arc<Recording>>> = Mutex::new(Order::new());
+static ORDER_HELD: AtomicU64 = AtomicU64::new(0);
+
+fn order_finished(closed: u64) {
+    let free = held(&ORDER).finished(closed);
+    if free.is_empty() {
+        return;
+    }
+    let several = free.len() > 1;
+    {
+        let mut ready = held(&READY);
+        for r in free.into_iter().rev() {
+            ready.push_front(r);
+        }
+    }
+    if several {
+        WORK.notify_all();
+    } else {
+        WORK.notify_one();
     }
 }
 
@@ -304,6 +481,10 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// For each of `chunks`: `(ask, tell)` stamps for [`Order`].
+    marks: VecDeque<(u64, u64)>,
+    /// For each of `chunks`: its stream number for [`older`].
+    numbers: VecDeque<Option<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     query_objects: std::collections::HashMap<usize, crate::query::Reference>,
@@ -368,20 +549,38 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, tell, number) = {
                 let mut inner = held(&self.inner);
+                if let Some(&(ask, _)) = inner.marks.front()
+                    && ask != 0
+                {
+                    let mut order = held(&ORDER);
+                    if !order.may_run(ask) {
+                        order.hold(ask, self.clone());
+                        ORDER_HELD.fetch_add(1, Relaxed);
+                        return;
+                    }
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                let (_, tell) = inner.marks.pop_front().unwrap_or_default();
+                let number = inner.numbers.pop_front().flatten();
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, tell, number)
             };
             let closed = self.translate_on(back, &chunk);
+            if let Some(number) = number {
+                older::translated(number);
+            }
+            if tell != 0 {
+                order_finished(tell);
+            }
             self.translated(chunk, closed, true);
         }
     }
@@ -510,6 +709,14 @@ fn recycle_back(back: usize) {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, tell) in inner.marks.drain(..) {
+            if tell != 0 {
+                order_finished(tell);
+            }
+        }
+        for number in inner.numbers.drain(..).flatten() {
+            older::translated(number);
+        }
         for chunk in &inner.chunks {
             drop_untranslated_uploads(chunk);
         }
@@ -611,6 +818,10 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (OCHIN_THIN=1)");
+    tracing::info!(
+        on = order_on(),
+        "a list is not translated before a tree culling list the title closed before it began it (OCHIN_THIN_ORDER=0: as their words come)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -642,6 +853,19 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    if order_on() {
+        older::line(frames);
+        let (waiting, pending) = {
+            let order = held(&ORDER);
+            (order.held.len(), order.pending.len())
+        };
+        tracing::info!(
+            "lists held back for a tree culling list recorded before them (OCHIN_THIN_ORDER): {:.1} a frame; held back now {}, culling lists closed and not translated yet {}",
+            ORDER_HELD.swap(0, Relaxed) as f64 / frames,
+            waiting,
+            pending
+        );
+    }
     tracing::info!(
         "list calls translated by threads of ours per frame (OCHIN_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (OCHIN_THIN_BAKE={}); repeated state calls left out {:.0}",
         s[0],
@@ -832,6 +1056,8 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+/// Wait for older streams before a tree-culling dispatch (`OCHIN_THIN_ORDER`).
+const OLDER: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -882,14 +1108,38 @@ fn record(handle: u64) -> [u64; RECORD] {
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let f = front(this);
+    f.culling = of_culling(pipeline);
     // Before it is written down: the bind is the first call translated at
     // the call, or the first written down again ([`in_order`]).
-    front(this).bound(bakes(pipeline));
+    f.bound(bakes(pipeline));
     put_pipeline(this, pipeline);
 }
 pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
-    front(this).bound(bakes(pipeline));
+    let f = front(this);
+    f.culling = of_culling(pipeline);
+    f.bound(bakes(pipeline));
     put_clear_state(this, pipeline);
+}
+extern "system" fn dispatch_noted(this: This, x: u32, y: u32, z: u32) {
+    older::at_call(front(this));
+    dispatch(this, x, y, z);
+}
+extern "system" fn dispatch_x_noted(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    older::at_call(front(this));
+    dispatch_x(this, x, y, z, flags);
+}
+extern "system" fn execute_indirect_noted(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    older::at_call(front(this));
+    execute_indirect(this, signature, max, arguments, offset, count, count_offset);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -1165,6 +1415,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             continue;
         }
+        if op == OLDER {
+            if !skip {
+                older::at_translation(w[0]);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
@@ -1284,7 +1540,7 @@ const MINE: [(usize, *const ()); 55] = [
     (11, clear_state as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
+    (14, dispatch_noted as *const ()),
     (15, copy_buffer_region as *const ()),
     (16, copy_texture_region as *const ()),
     (17, copy_resource as *const ()),
@@ -1320,14 +1576,14 @@ const MINE: [(usize, *const ()); 55] = [
     // These go through `external`, which writes them down in their order.
     (53, super::clear_uav_uint as *const ()),
     (54, super::clear_uav_float as *const ()),
-    (59, execute_indirect as *const ()),
+    (59, execute_indirect_noted as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
     (69, write32 as *const ()),
     (70, write64 as *const ()),
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
+    (78, dispatch_x_noted as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
@@ -1803,5 +2059,31 @@ mod tests {
         };
         // SAFETY: `popped` is our uniquely owned synthetic `Box::into_raw` list.
         unsafe { reclaim_back(popped) };
+    }
+
+    #[test]
+    fn a_list_waits_for_those_closed_before_it_began() {
+        let mut order = Order::<char>::new();
+        let c = order.stamp();
+        let c_closed = order.closed();
+        let d = order.stamp();
+        let e = order.stamp();
+        let d_closed = order.closed();
+        let e_closed = order.closed();
+        assert!(order.may_run(c));
+        assert!(!order.may_run(d) && !order.may_run(e));
+        order.hold(e, 'e');
+        order.hold(d, 'd');
+        assert_eq!(order.finished(c_closed), ['d', 'e']);
+        assert!(order.may_run(d) && order.may_run(e));
+        let f = order.stamp();
+        assert!(!order.may_run(f));
+        order.hold(f, 'f');
+        assert!(order.finished(e_closed).is_empty());
+        assert_eq!(order.finished(d_closed), ['f']);
+        assert!(order.pending.is_empty() && order.held.is_empty());
+        let (g, g_closed) = (order.stamp(), order.closed());
+        let (h, _) = (order.stamp(), order.closed());
+        assert!(g < g_closed && order.may_run(g) && !order.may_run(h));
     }
 }

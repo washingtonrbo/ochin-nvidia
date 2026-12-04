@@ -709,6 +709,9 @@ impl Work for Job {
             }
         }
         let jobs = jobs_of(queue as This, &lists);
+        for r in recordings.iter() {
+            r.return_back();
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);

@@ -259,7 +259,9 @@ try {
             "--set", "OCHIN_POOL_TRIM=1",
             "--set", "OCHIN_TEX_COMPACT=1",
             "--set", "OCHIN_FAST_MATH=1",
-            "--set", "OCHIN_PLACED_FILLS=1"
+            # Fixed DirectStorage decoded cache: no dynamic growth to 4 GiB on 6 GB cards
+            # (city run lost ~30 GB of commit and the driver failed a list close with E_OUTOFMEMORY).
+            "--set", "OCHIN_DSTORAGE_CACHE_MB=1024"
         )
         if ($totalRamGb -ge 24) {
             # Avoid throttling shader/pipeline compiles on Windows standby physical cache

@@ -461,8 +461,41 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }),
     }
+}
+
+/// Returns an unused, already-completed (or never-submitted) host list to
+/// [`IDLE`] so dropping an overflow backing list in `list/thin` never destroys
+/// a warm `HostList` and its pooled VRAM buffers.
+#[cfg(windows)]
+pub(super) fn return_idle_host(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let overflow = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            let now = crate::host::now_ms();
+            idle.1 += bytes;
+            idle.0.push(Idle(host, bytes, now));
+            None
+        } else {
+            Some(host)
+        }
+    };
+    drop(overflow);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -855,13 +888,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: (!thin).then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();

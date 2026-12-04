@@ -1,7 +1,9 @@
 //! Which processors our own threads run on, where a processor has two kinds
 //! of cores, and the whole process where it has two sizes of last-level cache
 //! (`OCHIN_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
-//! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
+//! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this). Once the title
+//! pins its threads, ours are placed beside them ([`decide`]); that idea is
+//! from Biskwit/VIctory-reloaded d923220, GPL-3.0-or-later.
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
@@ -414,7 +416,7 @@ pub(crate) fn keep_submit_core(what: &str) {
         GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
         THREAD_PRIORITY_HIGHEST,
     };
-    keep_on_fast_cores(what);
+    select_fast_cores(what, 1);
     let prio = match std::env::var("OCHIN_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
         None => {
@@ -437,6 +439,8 @@ pub(crate) fn keep_submit_core(what: &str) {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
     }
+    // (With a core of its own it stays there: [`place`] leaves it.)
+    remember(Role::Submit, what);
 }
 
 /// Asks the system to run the calling thread, which a frame waits for, on
@@ -484,6 +488,7 @@ pub(crate) fn keep_list_worker(what: &str) {
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "list translator priority (OCHIN_LIST_PRIORITY)");
     }
+    remember(Role::List, what);
 }
 
 /// The priority our own threads that a frame waits for, and those they share
@@ -506,6 +511,18 @@ fn ask(what: &str, from: u32) {
         tracing::debug!(what, priority, set, "the thread's priority (OCHIN_HELPER_PRIORITY)");
     }
     select_fast_cores(what, from);
+    remember(Role::Helper(from), what);
+}
+
+/// The sets of the fast cores ([`fast_of`]; none where all are alike), and how
+/// many sets there are.
+fn fast_cores() -> &'static (Vec<u32>, usize) {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    FAST.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        (fast_of(&classes), sets.len())
+    })
 }
 
 fn select_fast_cores(what: &str, from: u32) {
@@ -513,12 +530,7 @@ fn select_fast_cores(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
-    });
+    let (fast, of) = fast_cores();
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
@@ -529,6 +541,356 @@ fn select_fast_cores(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (OCHIN_FAST_CORES=0: not)");
+    }
+}
+
+// Our threads placed beside the title's (ported from SandBar cc0f7969 /
+// Biskwit/VIctory-reloaded d923220, GPL-3.0-or-later).
+
+/// A logical processor of group 0: its set id, its number, its physical core
+/// index, its efficiency class (higher is faster) and the last-level cache it
+/// is under (an index into [`Machine::caches`]).
+#[derive(Clone, Copy, Debug)]
+struct Lp {
+    id: u32,
+    lp: u8,
+    core: u8,
+    class: u8,
+    cache: usize,
+}
+
+impl Lp {
+    fn bit(&self) -> u64 {
+        if self.lp < 64 { 1 << self.lp } else { 0 }
+    }
+}
+
+/// What this machine is: its logical processors, and its last-level caches
+/// (the logical processors under each, a bit each, and their bytes).
+#[derive(Debug)]
+struct Machine {
+    lps: Vec<Lp>,
+    caches: Vec<(u64, u32)>,
+}
+
+impl Machine {
+    /// This PC's, read once.
+    fn here() -> &'static Machine {
+        static HERE: std::sync::OnceLock<Machine> = std::sync::OnceLock::new();
+        HERE.get_or_init(|| Machine::of(&cpu_sets(), &last_level_caches()))
+    }
+
+    /// From [`cpu_sets`] and [`last_level_caches`].
+    fn of(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Machine {
+        let caches: Vec<(u64, u32)> = caches.iter().map(|c| (c.0 as u64, c.1)).collect();
+        let lps = sets
+            .iter()
+            .map(|s| Lp {
+                id: s.0,
+                lp: s.2,
+                core: s.3,
+                class: s.1,
+                cache: caches.iter().position(|c| s.2 < 64 && c.0 >> s.2 & 1 != 0).unwrap_or(0),
+            })
+            .collect();
+        Machine { lps, caches }
+    }
+
+    fn all(&self) -> u64 {
+        self.lps.iter().fold(0, |m, l| m | l.bit())
+    }
+
+    /// The logical processors of the fastest class (all where they are alike).
+    fn fast(&self) -> u64 {
+        let best = self.lps.iter().map(|l| l.class).max().unwrap_or(0);
+        self.lps.iter().filter(|l| l.class == best).fold(0, |m, l| m | l.bit())
+    }
+
+    fn core(&self, core: u8) -> u64 {
+        self.lps.iter().filter(|l| l.core == core).fold(0, |m, l| m | l.bit())
+    }
+
+    fn under(&self, cache: usize) -> u64 {
+        self.lps.iter().filter(|l| l.cache == cache).fold(0, |m, l| m | l.bit())
+    }
+
+    fn ids(&self, mask: u64) -> Vec<u32> {
+        self.lps.iter().filter(|l| mask & l.bit() != 0).map(|l| l.id).collect()
+    }
+
+    /// What it is, for the log.
+    fn describe(&self) -> String {
+        let mut cores: Vec<u8> = self.lps.iter().map(|l| l.core).collect();
+        cores.sort_unstable();
+        cores.dedup();
+        let smt = if self.lps.len() > cores.len() { "SMT" } else { "no SMT" };
+        let mut classes: Vec<u8> = self.lps.iter().map(|l| l.class).collect();
+        classes.sort_unstable();
+        classes.dedup();
+        let kinds = if classes.len() > 1 {
+            format!("fast {} slow {}", processors(self.fast()), processors(self.all() & !self.fast()))
+        } else {
+            "one class".to_string()
+        };
+        let caches: Vec<String> =
+            self.caches.iter().map(|c| format!("{} {} MB", processors(c.0 & self.all()), c.1 >> 20)).collect();
+        format!("{} logical processors on {} cores ({smt}), {kinds}, caches {}", self.lps.len(), cores.len(), caches.join(", "))
+    }
+}
+
+/// Logical processors as "0-11,14".
+fn processors(mask: u64) -> String {
+    let mut out = Vec::new();
+    let mut i = 0u32;
+    while i < 64 {
+        if mask >> i & 1 == 0 {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < 64 && mask >> i & 1 != 0 {
+            i += 1;
+        }
+        out.push(if i - 1 == from { from.to_string() } else { format!("{from}-{}", i - 1) });
+    }
+    if out.is_empty() { "none".to_string() } else { out.join(",") }
+}
+
+/// Where our threads go (logical processors, a bit each; none: where they
+/// would be without this, [`usual`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Placement {
+    /// The submitting thread.
+    submit: u64,
+    /// The list translators, and the helpers that share work out (stages 2 and 3).
+    lists: u64,
+    /// The helpers a frame waits for one by one (stage 1).
+    helpers: u64,
+    /// The cache the title's threads are busiest under.
+    home: usize,
+}
+
+fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
+    let all = m.all();
+    let masks: Vec<u64> = masks.iter().map(|k| k & all).filter(|&k| k != 0 && k != all).collect();
+    let pinned = masks.iter().fold(0, |p, k| p | k);
+    if pinned == 0 {
+        return None;
+    }
+    let load = |bits: u64| -> f32 { masks.iter().map(|k| (k & bits).count_ones() as f32 / k.count_ones() as f32).sum() };
+    let bytes = |c: usize| m.caches.get(c).map_or(0, |c| c.1);
+    let home = (0..m.caches.len().max(1))
+        .max_by(|&a, &b| load(m.under(a)).total_cmp(&load(m.under(b))).then(bytes(a).cmp(&bytes(b))).then(b.cmp(&a)))
+        .unwrap_or(0);
+    let fast = m.fast();
+    let (submit, taken) = match kept {
+        Some(core) => (0, m.core(core)),
+        None => {
+            let tier = |l: &Lp| {
+                if m.core(l.core) & pinned == 0 {
+                    0
+                } else if l.bit() & pinned == 0 {
+                    1
+                } else {
+                    2
+                }
+            };
+            let best = m.lps.iter().filter(|l| l.bit() & fast != 0).min_by(|a, b| {
+                tier(a)
+                    .cmp(&tier(b))
+                    .then((a.cache != home).cmp(&(b.cache != home)))
+                    .then(load(m.core(a.core)).total_cmp(&load(m.core(b.core))))
+                    .then(a.lp.cmp(&b.lp))
+            });
+            match best {
+                None => (0, 0),
+                Some(l) => match tier(l) {
+                    0 => (m.core(l.core), m.core(l.core)),
+                    1 => (m.core(l.core) & !pinned, m.core(l.core)),
+                    _ => (m.core(l.core), 0),
+                },
+            }
+        }
+    };
+    let free = all & !pinned & !taken;
+    let slow = all & !fast;
+    let least = (m.lps.len() / 8).max(2) as u32;
+    let home_bits = m.under(home);
+    let narrow = |set: u64| if (set & home_bits).count_ones() >= least { set & home_bits } else { set };
+    let lists = if (free & slow).count_ones() >= least {
+        narrow(free & slow)
+    } else if free.count_ones() >= least {
+        narrow(free)
+    } else if taken != 0 {
+        all & !taken
+    } else {
+        0
+    };
+    let helpers = if (free & fast).count_ones() >= least {
+        narrow(free & fast)
+    } else if taken != 0 {
+        fast & !taken
+    } else {
+        0
+    };
+    Some(Placement { submit, lists, helpers, home })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Submit,
+    List,
+    Helper(u32),
+}
+
+static OURS: std::sync::Mutex<Vec<(usize, Role, String)>> = std::sync::Mutex::new(Vec::new());
+static TITLE_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static DECIDED: std::sync::Mutex<Option<Placement>> = std::sync::Mutex::new(None);
+
+fn placing() -> bool {
+    let placed = PLACED.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("OCHIN_PLACE_OURS") {
+        return on && !placed;
+    }
+    !placed
+}
+
+/// A thread of the title's was given the logical processors `mask` of group
+/// `group` (`ochin-hle`'s `SetThreadGroupAffinity`, after its remap): a
+/// mask not seen before decides our threads' places again.
+pub fn title_affinity(mask: usize, group: u16) {
+    if group != 0 || mask == 0 {
+        return;
+    }
+    let mut masks = TITLE_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if masks.contains(&(mask as u64)) {
+        return;
+    }
+    masks.push(mask as u64);
+    drop(masks);
+    place();
+}
+
+/// The title's threads were placed again (`ochin-hle`, a change of
+/// `OCHIN_TITLE_SLOW_SPREAD` in an A/B run): `masks` is what each has now.
+pub fn title_affinities_again(masks: &[usize]) {
+    let mut now: Vec<u64> = masks.iter().filter(|&&m| m != 0).map(|&m| m as u64).collect();
+    now.sort_unstable();
+    now.dedup();
+    *TITLE_MASKS.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    place();
+}
+
+fn usual(role: Role) -> Vec<u32> {
+    let fast = || fast_cores().0.clone();
+    match role {
+        Role::Submit if stage() >= 1 => fast(),
+        Role::List => if stage() >= 3 { fast() } else { Vec::new() },
+        Role::Helper(from) if stage() >= from => fast(),
+        _ => Vec::new(),
+    }
+}
+
+fn target(role: Role, decided: &Placement) -> Option<Vec<u32>> {
+    let bits = match role {
+        Role::Submit if SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire) != 0 => return None,
+        Role::Submit => decided.submit,
+        Role::List => decided.lists,
+        Role::Helper(1) => decided.helpers,
+        Role::Helper(from) if stage() < from => return None,
+        Role::Helper(_) => decided.lists,
+    };
+    (bits != 0).then(|| Machine::here().ids(bits))
+}
+
+fn select(handle: usize, sets: &[u32]) -> bool {
+    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+    let (ids, count) = if sets.is_empty() { (std::ptr::null(), 0) } else { (sets.as_ptr(), sets.len() as u32) };
+    // SAFETY: a thread of ours, opened for this; a list of the system's own set ids, or none.
+    unsafe { SetThreadSelectedCpuSets(handle as *mut std::ffi::c_void, ids, count) != 0 }
+}
+
+fn remember(role: Role, what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        static HUNG: std::sync::Once = std::sync::Once::new();
+        HUNG.call_once(|| {
+            crate::ab::on_change(|switch, _| {
+                if switch == "OCHIN_PLACE_OURS" {
+                    place();
+                }
+            })
+        });
+    }
+    // SAFETY: this thread of our own process; the handle is kept for the run.
+    let handle = unsafe {
+        OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId())
+    } as usize;
+    if handle == 0 {
+        return;
+    }
+    let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    ours.push((handle, role, what.to_string()));
+    let decided = *DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = decided
+        && let Some(sets) = target(role, &p)
+        && !select(handle, &sets)
+    {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be placed beside the title's");
+    }
+}
+
+fn place() {
+    let m = Machine::here();
+    let masks = TITLE_MASKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let kept = match SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        id => m.lps.iter().find(|l| l.id == id).map(|l| l.core),
+    };
+    let on = placing();
+    let decided = if on { decide(m, &masks, kept) } else { None };
+    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut was = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+    if *was == decided {
+        return;
+    }
+    *was = decided;
+    drop(was);
+    let mut failed = 0;
+    for (handle, role, _) in ours.iter() {
+        if *role == Role::Submit && SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            continue;
+        }
+        let sets = decided.as_ref().and_then(|p| target(*role, p)).unwrap_or_else(|| usual(*role));
+        failed += usize::from(!select(*handle, &sets));
+    }
+    let count = |r: fn(&Role) -> bool| ours.iter().filter(|o| r(&o.1)).count();
+    let pins: Vec<String> = masks.iter().map(|k| format!("{k:#x}")).collect();
+    let pinned = processors(masks.iter().fold(0, |p, k| p | k) & m.all());
+    let at = |bits: u64| if bits == 0 { "as before".to_string() } else { processors(bits) };
+    match decided {
+        Some(p) => tracing::info!(
+            machine = %m.describe(),
+            title = %format_args!("{pinned} ({})", pins.join(" ")),
+            home_cache = p.home,
+            submit = %format_args!("{} ({})", if kept.is_some() { "its own core".to_string() } else { at(p.submit) }, count(|r| *r == Role::Submit)),
+            lists = %format_args!("{} ({})", at(p.lists), count(|r| *r == Role::List)),
+            helpers = %format_args!("{} ({})", at(p.helpers), count(|r| matches!(r, Role::Helper(_)))),
+            failed,
+            "our threads placed beside the title's"
+        ),
+        None => tracing::info!(
+            machine = %m.describe(),
+            title = %format_args!("{pinned} ({})", pins.join(" ")),
+            on,
+            threads = ours.len(),
+            failed,
+            "our threads placed as before, not beside the title's"
+        ),
     }
 }
 
@@ -692,6 +1054,78 @@ pub(crate) mod log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TITLE: [u64; 5] = [0xff, 0x1f00, 0x3f00, 0x2000, 0x3fff];
+
+    fn machine(cores: u8, smt: u8, class: impl Fn(u8) -> u8, cache: impl Fn(u8) -> usize, caches: &[u32]) -> Machine {
+        let mut sets = Vec::new();
+        let mut lp = 0u8;
+        for core in 0..cores {
+            for _ in 0..smt {
+                sets.push((256 + u32::from(lp), class(core), lp, core));
+                lp += 1;
+            }
+        }
+        let masks: Vec<(usize, u32)> = caches
+            .iter()
+            .enumerate()
+            .map(|(c, &bytes)| {
+                let under = sets.iter().filter(|s| cache(s.3) == c).fold(0usize, |m, s| m | 1 << s.2);
+                (under, bytes)
+            })
+            .collect();
+        Machine::of(&sets, &masks)
+    }
+
+    const MB: u32 = 1 << 20;
+
+    #[test]
+    fn on_a_hybrid_the_submitting_thread_gets_the_free_fast_core_and_the_lists_the_slow_ones() {
+        let mut sets = Vec::new();
+        for lp in 0..32u8 {
+            let (class, core) = if lp < 16 { (1, lp / 2) } else { (0, lp - 8) };
+            sets.push((256 + u32::from(lp), class, lp, core));
+        }
+        let m = Machine::of(&sets, &[(0xffff_ffff, 36 * MB)]);
+        let p = decide(&m, &TITLE, None).unwrap();
+        assert_eq!(p.submit, 0xc000);
+        assert_eq!(p.lists, 0xffff_0000);
+        assert_eq!(p.helpers, 0x3fff);
+        assert_eq!(processors(p.submit), "14-15");
+        assert_eq!(decide(&m, &[], None), None);
+        assert_eq!(decide(&m, &[0xffff_ffff, u64::MAX], None), None);
+    }
+
+    #[test]
+    fn on_two_caches_the_submitting_thread_stays_under_the_titles() {
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
+        let p = decide(&m, &TITLE, None).unwrap();
+        assert_eq!((p.home, p.submit), (0, 0xc000));
+        assert_eq!(p.lists, 0xffff_0000);
+        assert_eq!(p.helpers, 0xffff_0000);
+        let p = decide(&m, &[0xff], None).unwrap();
+        assert_eq!(p.submit, 0x300);
+        assert_eq!(p.lists, 0xfc00);
+        let p = decide(&m, &TITLE, Some(7)).unwrap();
+        assert_eq!(p.submit, 0);
+        assert_eq!(p.lists, 0xffff_0000);
+    }
+
+    #[test]
+    fn on_i5_13450hx_hybrid_six_p_four_e_places_threads_cleanly() {
+        // 6 P-cores with SMT (0..11) + 4 E-cores (12..15), one L3 cache.
+        let mut sets = Vec::new();
+        for lp in 0..16u8 {
+            let (class, core) = if lp < 12 { (1, lp / 2) } else { (0, lp - 6) };
+            sets.push((256 + u32::from(lp), class, lp, core));
+        }
+        let m = Machine::of(&sets, &[(0xffff, 20 * MB)]);
+        let p = decide(&m, &TITLE, None).unwrap();
+        // Title pins 0..13 (all 6 P-cores + 2 E-cores); E-cores 14..15 remain free for lists,
+        // submit picks the least-loaded P-core.
+        assert_eq!(processors(p.lists), "14-15");
+        assert_ne!(p.submit & m.fast(), 0);
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

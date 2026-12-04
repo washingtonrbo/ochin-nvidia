@@ -455,7 +455,7 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `OCHIN_SHADER_OPT`:
-/// - unset: every pass but 512 (`511`); `1023` adds 512, read-only raw buffer
+/// - unset: every pass but 512 (`3583`); `4095` adds 512, read-only raw buffer
 ///   reads merged across blocks where no buffer store lies between (opt-in).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -464,9 +464,11 @@ pub(crate) fn bvh_no_hit_for(
 ///   thread-private store forwarding, and non-aliasing local/shared read reuse, 32 a first-lane read of two host
 ///   waves without the round that asks which half has a lane (where every lane
 ///   has one), 64 the dwords of one console load read by one call for every
-///   four (not on unless asked: `511` is every pass with it), 128 pure
-///   loop-invariant code motion, 256 adjacent and read-after-read redundant
-///   barrier elimination.
+///   four, 128 pure loop-invariant code motion, 256 adjacent and
+///   read-after-read redundant barrier elimination, 512 global-buffer-aware
+///   cross-block SRV CSE (opt-in), 1024 exact instruction combining, known-bits
+///   folding, and float `Select` + `PHI` web promotion, 2048 control-flow
+///   simplification and guard diamond coalescing.
 ///
 /// Part of the translation: the shader cache keys on it (`ochin-gpu`'s
 /// does).
@@ -2624,15 +2626,25 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 1023, "every pass including WIDE and DOM_LOADS");
-        assert_eq!(usual, all & !super::bitcode::opt::DOM_LOADS, "every pass but DOM_LOADS (opt-in)");
+        assert_eq!(
+            all, 4095,
+            "every pass including WIDE, DOM_LOADS, INST_COMBINE, and SIMPLIFY_CFG"
+        );
+        assert_eq!(
+            usual,
+            all & !super::bitcode::opt::DOM_LOADS,
+            "every pass but DOM_LOADS (opt-in)"
+        );
+        assert_eq!(usual, 3583);
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("959")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("511")), usual);
-        assert_eq!(parse_shader_opt(Some("1023")), all);
+        assert_eq!(parse_shader_opt(Some("4031")), all & !super::bitcode::opt::WIDE);
+        assert_eq!(parse_shader_opt(Some("511")), 511);
+        assert_eq!(parse_shader_opt(Some("1023")), 1023);
+        assert_eq!(parse_shader_opt(Some("3583")), usual);
+        assert_eq!(parse_shader_opt(Some("4095")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
         assert_eq!(parse_fast_math(None), 0);

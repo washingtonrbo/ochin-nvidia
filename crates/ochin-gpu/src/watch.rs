@@ -5054,12 +5054,18 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
     if !aliased.is_empty() {
         let one = open_one_view();
+        #[cfg(feature = "diagnostics")]
+        let mut opened = 0u64;
         for block in aliased {
             g.unalias(block);
             for other in crate::inplace::pages_of(block * BLOCK) {
                 let other = other / BLOCK;
                 if one {
                     // Before the first can be written.
+                    #[cfg(feature = "diagnostics")]
+                    if !(first..last).contains(&other) && g.clean.contains(other) {
+                        opened += 1;
+                    }
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
                     continue;
@@ -5071,7 +5077,14 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
             }
         }
         #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+        {
+            let count = if one {
+                opened
+            } else {
+                (blocks.len() - here) as u64
+            };
+            ALIASES[1].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     unguard(g, &blocks);
     here

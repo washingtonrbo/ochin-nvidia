@@ -95,7 +95,7 @@ $env:OCHIN_LAND_TAKEN = "1"
 $env:OCHIN_INDIRECT_WINDOW = "1"
 $env:OCHIN_INDIRECT_BATCH = "2"
 $env:OCHIN_MAP_THREADS = "$workerThreads"
-$env:OCHIN_TITLE_PRIORITIES = "0"
+# Leave OCHIN_TITLE_PRIORITIES unset so kernel.rs lifts IDLE (-15) streaming pager threads to BELOW_NORMAL (-1)
 $env:OCHIN_HELPER_PRIORITY = "1"
 $env:OCHIN_THREAD_TICKET = "1"
 $env:OCHIN_RAW_VIEW_CLAMP = "1"

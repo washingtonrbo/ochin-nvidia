@@ -1329,6 +1329,10 @@ extern "system" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
+    if frame & 15 == 0 {
+        crate::cores::settle_for_frame(crate::host::heavy_frames());
+    }
+    #[cfg(windows)]
     crate::texture::ahead::presented();
     #[cfg(windows)]
     crate::chain::present_called(frame);

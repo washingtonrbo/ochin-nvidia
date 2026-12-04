@@ -935,7 +935,8 @@ fn raised_priority(on: bool, number: Option<i32>) -> i32 {
 }
 
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
-/// each piece of work; it asks the system only when the switch has changed.
+/// each piece of work; it asks the system only when the switch or heavy-frame
+/// state has changed.
 pub(crate) struct Priority {
     applied: Option<bool>,
 }
@@ -949,7 +950,7 @@ impl Priority {
 
     pub(crate) fn keep(&mut self) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-        let on = helpers_raised();
+        let on = helpers_raised() && !(heavy_prio_enabled() && crate::host::heavy_frames());
         if self.applied == Some(on) {
             return;
         }
@@ -957,6 +958,145 @@ impl Priority {
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
+    }
+}
+
+/// Adaptive heavy-frame CPU scheduling (`VIctory-lap` `3744d83b` + `3c6dfa88` +
+/// `32b4cf3b` + `97f9058b`, GPL-3.0): enabled by default (`OCHIN_HEAVY_PRIO=0`
+/// disables). In heavy scenes (>=4,500 draws/frame), keeping only the critical
+/// serial threads (`Role::Submit`, `Role::Helper(1)`) above normal while letting
+/// parallel helpers and list translators run level at normal avoids priority
+/// inversion across 16-thread CPUs (-2.5 to -4 ms/frame measured on Windows 11).
+fn heavy_prio_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCHIN_HEAVY_PRIO").is_none_or(|v| v != "0"))
+}
+
+fn process_class_for(heavy: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => heavy,
+    }
+}
+
+fn wake_boost_off_for(heavy: bool, keep_env: Option<&str>) -> bool {
+    !matches!(keep_env.map(str::trim), Some("1")) && heavy
+}
+
+fn heavy_worker_priority_for(
+    role: Role,
+    heavy: bool,
+    helper_prio: Option<i32>,
+    list_override: Option<&str>,
+    is_placed: bool,
+) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    match role {
+        Role::Submit | Role::Helper(1) => Some(helper_prio.unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL)),
+        Role::Helper(_) => Some(if heavy {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            helper_prio.unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL)
+        }),
+        Role::List => {
+            if list_override.is_some() || is_placed {
+                list_priority_for(is_placed, list_override, helper_prio)
+            } else if heavy {
+                Some(THREAD_PRIORITY_NORMAL)
+            } else {
+                helper_prio
+            }
+        }
+    }
+}
+
+/// Applies adaptive heavy-frame process priority class (`OCHIN_PROCESS_ABOVE`),
+/// Windows wake-boost suppression (`OCHIN_WAKE_BOOST`), and worker thread
+/// priorities (`OCHIN_HEAVY_PRIO`). Called every 16 presented frames.
+pub(crate) fn settle_for_frame(heavy: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+        SetProcessPriorityBoost, SetThreadPriority,
+    };
+
+    // 1. Process priority class: ABOVE_NORMAL in heavy frames (or OCHIN_PROCESS_ABOVE=1).
+    static PROC_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static PROC_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
+    static PROC_EVER: AtomicBool = AtomicBool::new(false);
+    let proc_env = PROC_ENV.get_or_init(|| std::env::var("OCHIN_PROCESS_ABOVE").ok());
+    let proc_above = process_class_for(heavy, proc_env.as_deref());
+    if PROC_WAS.swap(u8::from(proc_above), Ordering::Relaxed) != u8::from(proc_above)
+        && (proc_above || PROC_EVER.load(Ordering::Relaxed))
+    {
+        PROC_EVER.store(true, Ordering::Relaxed);
+        // SAFETY: this process's own priority class.
+        let ok = unsafe {
+            SetPriorityClass(
+                GetCurrentProcess(),
+                if proc_above { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS },
+            )
+        };
+        tracing::info!(
+            above_normal = proc_above,
+            heavy,
+            ok = ok != 0,
+            "process priority class updated (OCHIN_PROCESS_ABOVE)"
+        );
+    }
+
+    // 2. Disable Windows scheduler wake-boost in heavy frames (unless OCHIN_WAKE_BOOST=1).
+    static WAKE_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static WAKE_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
+    static WAKE_EVER: AtomicBool = AtomicBool::new(false);
+    let wake_env = WAKE_ENV.get_or_init(|| std::env::var("OCHIN_WAKE_BOOST").ok());
+    let wake_off = wake_boost_off_for(heavy, wake_env.as_deref());
+    if WAKE_WAS.swap(u8::from(wake_off), Ordering::Relaxed) != u8::from(wake_off)
+        && (wake_off || WAKE_EVER.load(Ordering::Relaxed))
+    {
+        WAKE_EVER.store(true, Ordering::Relaxed);
+        // SAFETY: this process's own priority-boost setting.
+        let ok = unsafe { SetProcessPriorityBoost(GetCurrentProcess(), i32::from(wake_off)) };
+        tracing::info!(
+            wake_boost_disabled = wake_off,
+            heavy,
+            ok = ok != 0,
+            "process wake-boost policy updated (OCHIN_WAKE_BOOST)"
+        );
+    }
+
+    // 3. Adaptive worker priorities: keep Submit + Helper(1) above normal, level others in heavy frames.
+    if !heavy_prio_enabled() {
+        return;
+    }
+    static PRIO_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
+    static PRIO_LEN: AtomicUsize = AtomicUsize::new(0);
+    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = PRIO_WAS.load(Ordering::Relaxed) != u8::from(heavy);
+    let grew = ours.len() != PRIO_LEN.load(Ordering::Relaxed);
+    if !changed && !grew {
+        return;
+    }
+    PRIO_WAS.store(u8::from(heavy), Ordering::Relaxed);
+    PRIO_LEN.store(ours.len(), Ordering::Relaxed);
+    let list_override = std::env::var("OCHIN_LIST_PRIORITY").ok();
+    let placed_now = PLACED.load(Ordering::Acquire);
+    let helper_prio = helper_priority();
+    for &(handle, role, _) in ours.iter() {
+        if let Some(priority) =
+            heavy_worker_priority_for(role, heavy, helper_prio, list_override.as_deref(), placed_now)
+        {
+            // SAFETY: open thread handle of this process with THREAD_SET_LIMITED_INFORMATION.
+            unsafe { SetThreadPriority(handle as _, priority) };
+        }
+    }
+    if changed {
+        tracing::info!(
+            heavy,
+            threads = ours.len(),
+            "worker thread priorities adapted for frame load (OCHIN_HEAVY_PRIO)"
+        );
     }
 }
 
@@ -1230,6 +1370,58 @@ mod tests {
         // `OCHIN_HELPERS_RAISED=0` (or `OCHIN_AB` flipping it off): normal.
         assert_eq!(raised_priority(false, None), THREAD_PRIORITY_NORMAL);
         assert_eq!(raised_priority(false, Some(1)), THREAD_PRIORITY_NORMAL);
+    }
+
+    #[test]
+    fn heavy_frame_cpu_scheduling_keeps_serial_threads_above_normal() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // Process class and wake boost adapt automatically to heavy frames unless overridden.
+        assert!(!process_class_for(false, None));
+        assert!(process_class_for(true, None));
+        assert!(process_class_for(false, Some("1")));
+        assert!(!process_class_for(true, Some("0")));
+
+        assert!(!wake_boost_off_for(false, None));
+        assert!(wake_boost_off_for(true, None));
+        assert!(!wake_boost_off_for(true, Some("1")));
+
+        // In heavy frames, Submit and Helper(1) stay above normal while Helper(2/3) and List run at normal.
+        assert_eq!(
+            heavy_worker_priority_for(Role::Submit, true, Some(1), None, false),
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            heavy_worker_priority_for(Role::Helper(1), true, Some(1), None, false),
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            heavy_worker_priority_for(Role::Helper(2), true, Some(1), None, false),
+            Some(THREAD_PRIORITY_NORMAL)
+        );
+        assert_eq!(
+            heavy_worker_priority_for(Role::Helper(3), true, Some(1), None, false),
+            Some(THREAD_PRIORITY_NORMAL)
+        );
+        assert_eq!(
+            heavy_worker_priority_for(Role::List, true, Some(1), None, false),
+            Some(THREAD_PRIORITY_NORMAL)
+        );
+        // Light frames keep helpers above normal.
+        assert_eq!(
+            heavy_worker_priority_for(Role::Helper(2), false, Some(1), None, false),
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        // Placed V-Cache CCD or explicit OCHIN_LIST_PRIORITY override is preserved.
+        assert_eq!(
+            heavy_worker_priority_for(Role::List, true, Some(1), None, true),
+            Some(THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            heavy_worker_priority_for(Role::List, true, Some(1), Some("-1"), false),
+            Some(-1)
+        );
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `OCHIN_TEST_LOAD=<n>` (none

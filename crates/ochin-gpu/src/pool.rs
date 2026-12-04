@@ -1435,16 +1435,21 @@ fn card_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     heap
 }
 
-/// The heap properties of parked blocks: the PC's memory, which the CPU
-/// does not map (a texture of the card's own layout may lie there).
-fn parked_properties() -> D3D12_HEAP_PROPERTIES {
+/// The heap properties of parked blocks: the PC's memory (`MEMORY_POOL_L0`).
+fn parked_properties_with(page_property: D3D12_CPU_PAGE_PROPERTY) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        CPUPageProperty: page_property,
         MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
         CreationNodeMask: 0,
         VisibleNodeMask: 0,
     }
+}
+
+/// The default heap properties of parked blocks: the PC's memory, which the CPU
+/// does not map (a texture of the card's own layout may lie there).
+fn parked_properties() -> D3D12_HEAP_PROPERTIES {
+    parked_properties_with(D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
 }
 
 /// The PC's memory shared with the card as the system counts it: its budget and what is in
@@ -1478,16 +1483,33 @@ fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
         }
         return None;
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
-        Properties: parked_properties(),
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
-    };
+    let flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1);
     let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
-        crate::residency::allocation_error(&e);
+    let mut last_err = None;
+    for prop in [
+        D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+    ] {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: parked_properties_with(prop),
+            Alignment: 0,
+            Flags: flags,
+        };
+        // SAFETY: plain creation.
+        match crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe {
+            device.CreateHeap(&desc, &mut heap)
+        }) {
+            Ok(()) if heap.is_some() => {
+                last_err = None;
+                break;
+            }
+            Err(e) => last_err = Some(e),
+            _ => {}
+        }
+    }
+    if let Some(e) = &last_err {
+        crate::residency::allocation_error(e);
         tracing::warn!(error = %e, "no block of the PC's memory for parked textures");
     }
     if let Some(h) = &heap {

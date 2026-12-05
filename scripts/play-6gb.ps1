@@ -17,6 +17,7 @@ param(
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
+    [switch]$CityBoost,
     [switch]$NoSmoothMotion,
     [int]$WindowsBarMB = 3072,
     [int]$CardBuffersMb = 1024,
@@ -206,13 +207,23 @@ $sResMap = @{ "quality" = "720"; "balanced" = "626"; "performance" = "540"; "ult
 $seriesSRes = $sResMap[$DlssMode]
 
 $settingsFile = Join-Path $settingsDir "ochin-settings.txt"
+$sharpenVal = if ($CityBoost) { "0.60" } else { "0.55" }
+$ambientAirVal = if ($CityBoost) { "0" } else { "1.0" }
+$waterLightVal = if ($CityBoost) { "0" } else { "1" }
+$airProbesVal = if ($CityBoost) { "0" } else { "4" }
+$ambientOnceVal = if ($CityBoost) { "0" } else { "1" }
+$chromaScrubVal = if ($CityBoost) { "0" } else { "1" }
+if ($CityBoost -and -not $PSBoundParameters.ContainsKey("DlssMode")) {
+    $DlssMode = "ultraperformance"
+}
+
 $settingsContent = @"
-OCHIN_SHARPEN=0.55
+OCHIN_SHARPEN=$sharpenVal
 OCHIN_SHARPENER=cas
 OCHIN_AMBIENT=0.85
 OCHIN_AMBIENT_SPECULAR=0
-OCHIN_AMBIENT_AIR=1.0
-OCHIN_WATER_LIGHT=1
+OCHIN_AMBIENT_AIR=$ambientAirVal
+OCHIN_WATER_LIGHT=$waterLightVal
 OCHIN_MFG_UNLOCKER=0
 OCHIN_MENU_CONSOLE=$Console
 OCHIN_MENU_RES=1080to1440
@@ -232,7 +243,7 @@ $Game = (Resolve-Path $Game).Path
 # Auto-maintain and run native ochin-nvidia.exe
 $targetExe = $Exe
 
-Write-Host "Iniciando ochin-nvidia ($Console preset, DLSS: $DlssMode, Sharpen: 0.55 CAS, Executable: $(Split-Path -Leaf $targetExe))..."
+Write-Host "Iniciando ochin-nvidia ($Console preset, CityBoost: $CityBoost, DLSS: $DlssMode, Sharpen: $sharpenVal CAS, Executable: $(Split-Path -Leaf $targetExe))..."
 Push-Location (Split-Path $targetExe)
 try {
     # Check if executable supports play subcommand (with native FSR 3 Frame Generation + DLSS)
@@ -253,9 +264,11 @@ try {
             "--set", "OCHIN_NARROW_BARRIERS=1",
             "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_PROCESS_MEMORY=0",
-            "--set", "OCHIN_AMBIENT_AIR_PROBES=4",
-            "--set", "OCHIN_AMBIENT_ONCE=1",
-            "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=1",
+            "--set", "OCHIN_AMBIENT_AIR=$ambientAirVal",
+            "--set", "OCHIN_AMBIENT_AIR_PROBES=$airProbesVal",
+            "--set", "OCHIN_AMBIENT_ONCE=$ambientOnceVal",
+            "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=$chromaScrubVal",
+            "--set", "OCHIN_WATER_LIGHT=$waterLightVal",
             "--set", "OCHIN_SHAPE_CACHE=1",
             "--set", "OCHIN_POOL_TRIM=1",
             "--set", "OCHIN_POOL_SMALL=1",

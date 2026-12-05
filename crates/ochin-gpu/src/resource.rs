@@ -3596,9 +3596,12 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|mb| mb.min(8192) << 20)
     });
-    let most = requested.unwrap_or(match memory {
-        Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
-        _ => 3072 << 20,
+    let most = requested.unwrap_or(match crate::console::current() {
+        crate::console::Console::SeriesS => 1536 << 20,
+        crate::console::Console::SeriesX => match memory {
+            Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
+            _ => 3072 << 20,
+        },
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
@@ -3626,10 +3629,47 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FLAT.get_or_init(|| std::env::var_os("OCHIN_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+    let kept = if *FLAT.get_or_init(|| std::env::var_os("OCHIN_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
+        targets_kept(most, targets, now.saturating_sub(since), settle)
+    } else {
+        targets_kept_from_peak(most, targets, peak)
+    };
+    // Once the world has been drawn for 120 consecutive frames (`world_in`),
+    // render targets are already allocated; release excess reserve down to
+    // 128 MiB so 6-8 GB cards do not churn textures while GBs sit free
+    // (`VIctory-lap b77ef11d`, `OCHIN_CARD_ROOM_FOR_TARGETS_KEPT=1` disables).
+    const SETTLED: u64 = 128 << 20;
+    static THROUGHOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if world_in() && !*THROUGHOUT.get_or_init(|| std::env::var_os("OCHIN_CARD_ROOM_FOR_TARGETS_KEPT").is_some_and(|v| v == "1")) {
+        return kept.min(SETTLED);
     }
-    targets_kept_from_peak(most, targets, peak)
+    kept
+}
+
+/// Whether the world has been drawn for 120 consecutive frames (>=2,000 draws/frame,
+/// checked every 16 presents), for [`targets_room_kept`] (`VIctory-lap b77ef11d`).
+#[cfg(windows)]
+fn world_in() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static AT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static IN: AtomicBool = AtomicBool::new(false);
+    let frames = crate::queue::presented();
+    let last = AT[0].load(Relaxed);
+    if frames >= last + 16 && AT[0].compare_exchange(last, frames, Relaxed, Relaxed).is_ok() {
+        let drawn = crate::draw::drawn();
+        let before = AT[1].swap(drawn, Relaxed);
+        let world = drawn.saturating_sub(before) / (frames - last) >= 2000;
+        let streak = if world { AT[2].load(Relaxed) + (frames - last) } else { 0 };
+        AT[2].store(streak, Relaxed);
+        let now = streak >= 120;
+        if IN.swap(now, Relaxed) != now {
+            tracing::info!(
+                settled = now,
+                "world render-target reserve updated (OCHIN_CARD_ROOM_FOR_TARGETS_KEPT)"
+            );
+        }
+    }
+    IN.load(Relaxed)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of

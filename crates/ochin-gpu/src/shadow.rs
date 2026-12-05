@@ -1682,9 +1682,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !host.mapped_card_memory() {
         return None;
     }
-    // (and not past the texture queue's line, as other copies: [`card_copy_line`])
+    // Respect `OCHIN_WINDOWS_BAR_PERCENT` (e.g. 88% on 6 GB ReBAR) without clamping back to 80%.
+    let limit_pct = window_mapped_percent();
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > card_copy_line(budget, 80, crate::resource::room_line(budget)).min(budget / 100 * window_mapped_percent())
+        && used + size > card_copy_line(budget, limit_pct, crate::resource::room_line(budget)).min(budget / 100 * limit_pct)
     {
         return None;
     }

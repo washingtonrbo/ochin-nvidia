@@ -374,8 +374,11 @@ mod steady {
         if let Some(on) = crate::ab::pick("OCHIN_STEADY") {
             return on;
         }
+        // Opt-in (`OCHIN_STEADY=1`): off by default because FSR 3 / DLSS-G
+        // already paces frames (`OCHIN_FG_PACE=auto`); stacking two pacers
+        // adds ~15 ms/frame of artificial sleep in heavy city scenes.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("OCHIN_STEADY").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| std::env::var_os("OCHIN_STEADY").is_some_and(|v| v == "1"))
     }
 
     pub(super) fn kept() {

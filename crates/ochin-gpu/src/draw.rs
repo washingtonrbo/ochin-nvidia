@@ -4679,11 +4679,16 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("OCHIN_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `OCHIN_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // Cap upload passes at 1x (`per_frame / span`) even during `on_time >= 1024`
+        // city streaming backlogs (avoiding 3x burst stalls that starve CPU), and
+        // tighten to `128 MiB / 150 ms` whenever live staging is already >= 128 MiB
+        // (`VIctory-xmem #626`).
         let catchup_active = catchup && on_time >= 1024 && room && !pressured;
-        let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if crate::texture::live_staging_bytes() >= (128 << 20) {
+            (per_frame.min(128 << 20), span.min(std::time::Duration::from_millis(150)))
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)

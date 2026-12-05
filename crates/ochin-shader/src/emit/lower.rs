@@ -4394,15 +4394,24 @@ impl<'a> Lower<'a> {
     }
 
     fn scrub_nan_value(&mut self, f: V) -> V {
-        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
+        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN/Inf checks away.
+        // Replace NaN with 0.0 and clamp ±Inf to ±65504.0 (largest finite FP16 of the same sign)
+        // so bright sunset/sky highlights never turn into black holes in bloom/history (`VIctory-RTX v4.1.1`).
         let c = self.cur;
         let bits = self.as_int(f);
         let mask = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let half_max = self.s.m.i32(0x477F_E000); // 65504.0f32
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let held_bits = self.s.m.bin(c, Bin::Or, sign, half_max);
+        let held = self.as_float(held_bits);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        let no_inf = self.s.m.select(c, is_inf, held, f);
+        self.s.m.select(c, is_nan, zero, no_inf)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {

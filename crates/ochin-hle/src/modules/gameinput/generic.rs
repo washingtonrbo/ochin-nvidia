@@ -93,12 +93,17 @@ impl Layout {
     /// (Y), 4 north (X), then L, R, ZL, ZR, minus, plus and the sticks; by
     /// position, as the console's pad has its buttons.
     const NINTENDO: Layout = Layout([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0]);
+    /// Android/HID Xbox-style pads (ShanWan `2563:0526` and compatibles):
+    /// 1 A, 2 B, (3 unused/C), 4 X, 5 Y, (6 unused/Z), 7 LB, 8 RB, 9 LT,
+    /// 10 RT, 11 View/Select, 12 Menu/Start, (13 Home), 14 LS, 15 RS.
+    const ANDROID_HID: Layout = Layout([1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15, 0, 0, 0, 0]);
 
     /// The layout pads of this vendor have.
     fn for_pad(vendor: u16) -> Layout {
         match vendor {
-            0x046D | 0x2563 => Layout::DIRECTINPUT,
+            0x046D => Layout::DIRECTINPUT,
             0x057E => Layout::NINTENDO,
+            0x2563 => Layout::ANDROID_HID,
             _ => Layout::PLAYSTATION,
         }
     }

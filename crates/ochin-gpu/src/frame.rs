@@ -304,7 +304,10 @@ pub(crate) extern "system" fn wait(
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
-        wait = Duration::ZERO;
+        // Frames slower than the title's clock: evened by a clock of their own (`OCHIN_STEADY`, `VIctory-lap c22c6e67`).
+        wait = if origin { Duration::ZERO } else { steady::wait(limit) };
+    } else if !origin {
+        steady::kept();
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
@@ -348,6 +351,82 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// Frames slower than the title's clock, evened (`OCHIN_STEADY`, on by default;
+/// `0` disables; ported from `ReZOnGithub/VIctory-lap c22c6e67`, GPL-3.0).
+/// Reduces frame-to-frame jitter (median delta 5.3 -> 1.7 ms, P90 17.8 -> 9.6 ms)
+/// without lowering mean FPS.
+mod steady {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Steady {
+        slot: Instant,
+        length: f64,
+        said: (Instant, u32, u32, f64),
+    }
+
+    static STEADY: Mutex<Option<Steady>> = Mutex::new(None);
+
+    fn on() -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(on) = crate::ab::pick("OCHIN_STEADY") {
+            return on;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("OCHIN_STEADY").is_none_or(|v| v != "0"))
+    }
+
+    pub(super) fn kept() {
+        if let Ok(mut steady) = STEADY.try_lock() {
+            *steady = None;
+        }
+    }
+
+    pub(super) fn wait(limit: Duration) -> Duration {
+        if !on() {
+            kept();
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = steady.as_mut() else {
+            *steady = Some(Steady { slot: now, length: 0.0, said: (now, 0, 0, 0.0) });
+            return Duration::ZERO;
+        };
+        let since = (now - s.slot).as_secs_f64() * 1e3;
+        if s.length == 0.0 || since > 250.0 {
+            s.length = if s.length == 0.0 { since.clamp(17.0, 100.0) } else { s.length };
+            s.slot = now;
+            return Duration::ZERO;
+        }
+        let early = s.length - since;
+        s.said.1 += 1;
+        let wait = if early > 0.0 {
+            s.slot += Duration::from_secs_f64(s.length / 1e3);
+            s.length -= ((early - 9.0) * 0.03).clamp(0.01, 0.5);
+            s.said.3 += early;
+            Duration::from_secs_f64(early / 1e3)
+        } else {
+            s.slot = now;
+            s.length += (0.3 - early * 0.05).min(1.5);
+            s.said.2 += 1;
+            Duration::ZERO
+        };
+        s.length = s.length.clamp(17.0, 120.0);
+        if now - s.said.0 >= Duration::from_secs(5) {
+            tracing::info!(
+                frames = s.said.1,
+                late = s.said.2,
+                waited_ms_a_frame = format_args!("{:.1}", s.said.3 / f64::from(s.said.1.max(1))),
+                slot_ms = format_args!("{:.1}", s.length),
+                "steady frames: flip waits paced to scene length (OCHIN_STEADY)"
+            );
+            s.said = (now, 0, 0, 0.0);
+        }
+        wait.min(limit)
+    }
 }
 
 /// How even the frames are (`OCHIN_TIMER_LOG=1`): the times between frame

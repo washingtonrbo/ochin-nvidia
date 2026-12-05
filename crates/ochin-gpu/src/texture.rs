@@ -1662,11 +1662,210 @@ pub(crate) fn fill_ahead_line(frames: f64) {
     );
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed (`VIctory-xmem #507`).
+/// Uses hardware VAES-512 / AES-NI when available, falling back to 4-lane scalar folding.
+/// The digest depends on the CPU feature tier selected at runtime (in-memory change detection only).
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    digest_and_zero(bytes).0
+}
+
+fn digest_and_zero(bytes: &[u8]) -> (Digest, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("vaes")
+            && std::arch::is_x86_feature_detected!("aes")
+        {
+            // SAFETY: CPU features checked above.
+            return unsafe { digest_and_zero_vaes512(bytes) };
+        }
+        if std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            // SAFETY: CPU features checked above.
+            return unsafe { digest_and_zero_aesni(bytes) };
+        }
+    }
+    digest_and_zero_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+const DIGEST_SEEDS: [[u64; 8]; 4] = [
+    [
+        0xc2b2_ae3d_27d4_eb4f,
+        0x9e37_79b9_7f4a_7c15,
+        0xeb44_acca_b455_d165,
+        0x1d8e_4e27_c47d_124f,
+        0x5899_65cc_7537_4cc3,
+        0x8ebc_6af0_9c88_c6e3,
+        0xe703_7ed1_a0b4_28db,
+        0xa076_1d64_78bd_642f,
+    ],
+    [
+        0x3f84_d5b5_b547_0917,
+        0xc0ac_29b7_c97c_50dd,
+        0xbe54_66cf_34e9_0c6c,
+        0x4528_21e6_38d0_1377,
+        0x082e_fa98_ec4e_6c89,
+        0xa409_3822_299f_31d0,
+        0x1319_8a2e_0370_7344,
+        0x243f_6a88_85a3_08d3,
+    ],
+    [
+        0x6369_20d8_7157_4e69,
+        0x0801_f2e2_858e_fc16,
+        0x24a1_9947_b391_6cf7,
+        0xba7c_9045_f12c_7f99,
+        0xb8e1_afed_6a26_7e96,
+        0x2ffd_72db_d01a_dfb7,
+        0xd131_0ba6_98df_b5ac,
+        0x9216_d5d9_8979_fb1b,
+    ],
+    [
+        0x8e79_dcb0_603a_180e,
+        0xca41_7918_b8db_38ef,
+        0xc5d1_b023_2860_85f0,
+        0x9c30_d539_2af2_6013,
+        0x7b54_a41d_c25a_59b5,
+        0x718b_cd58_8215_4aee,
+        0x0d95_748f_728e_b658,
+        0xa458_fea3_f493_3d7e,
+    ],
+];
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx512f,vaes,aes")]
+unsafe fn digest_and_zero_vaes512(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut v0 = _mm512_loadu_si512(DIGEST_SEEDS[0].as_ptr().cast());
+        let mut v1 = _mm512_loadu_si512(DIGEST_SEEDS[1].as_ptr().cast());
+        let mut v2 = _mm512_loadu_si512(DIGEST_SEEDS[2].as_ptr().cast());
+        let mut v3 = _mm512_loadu_si512(DIGEST_SEEDS[3].as_ptr().cast());
+        let mut or0 = _mm512_setzero_si512();
+        let mut or1 = _mm512_setzero_si512();
+
+        let mut ptr = bytes.as_ptr();
+        let mut rem = bytes.len();
+        while rem >= 256 {
+            let d0 = _mm512_loadu_si512(ptr.cast());
+            let d1 = _mm512_loadu_si512(ptr.add(64).cast());
+            let d2 = _mm512_loadu_si512(ptr.add(128).cast());
+            let d3 = _mm512_loadu_si512(ptr.add(192).cast());
+            or0 = _mm512_or_si512(or0, _mm512_or_si512(d0, d1));
+            or1 = _mm512_or_si512(or1, _mm512_or_si512(d2, d3));
+            v0 = _mm512_aesenc_epi128(v0, d0);
+            v1 = _mm512_aesenc_epi128(v1, d1);
+            v2 = _mm512_aesenc_epi128(v2, d2);
+            v3 = _mm512_aesenc_epi128(v3, d3);
+            ptr = ptr.add(256);
+            rem -= 256;
+        }
+        while rem >= 64 {
+            let d = _mm512_loadu_si512(ptr.cast());
+            or0 = _mm512_or_si512(or0, d);
+            v0 = _mm512_aesenc_epi128(v0, d);
+            ptr = ptr.add(64);
+            rem -= 64;
+        }
+        if rem > 0 {
+            let mut tail = [0u8; 64];
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem);
+            let dt = _mm512_loadu_si512(tail.as_ptr().cast());
+            or1 = _mm512_or_si512(or1, dt);
+            v3 = _mm512_aesenc_epi128(v3, dt);
+        }
+
+        let len_v = _mm512_set1_epi64(bytes.len() as i64);
+        let mut s = _mm512_aesenc_epi128(v0, len_v);
+        s = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s, v1), len_v);
+        s = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s, v2), len_v);
+        s = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s, v3), len_v);
+
+        let k = _mm_loadu_si128(DIGEST_SEEDS[0].as_ptr().cast());
+        let mut out = _mm_aesenc_si128(_mm512_extracti32x4_epi32::<0>(s), k);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, _mm512_extracti32x4_epi32::<1>(s)), k);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, _mm512_extracti32x4_epi32::<2>(s)), k);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, _mm512_extracti32x4_epi32::<3>(s)), k);
+        out = _mm_aesenc_si128(
+            out,
+            _mm_set_epi64x(bytes.len() as i64, DIGEST_SEEDS[0][0] as i64),
+        );
+
+        let mut buf = [0u8; 16];
+        _mm_storeu_si128(buf.as_mut_ptr().cast(), out);
+        let or_all = _mm512_or_si512(or0, or1);
+        (
+            Digest(u128::from_le_bytes(buf)),
+            _mm512_test_epi64_mask(or_all, or_all) == 0,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn digest_and_zero_aesni(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut v0 = _mm_loadu_si128(DIGEST_SEEDS[0].as_ptr().cast());
+        let mut v1 = _mm_loadu_si128(DIGEST_SEEDS[0][2..].as_ptr().cast());
+        let mut v2 = _mm_loadu_si128(DIGEST_SEEDS[0][4..].as_ptr().cast());
+        let mut v3 = _mm_loadu_si128(DIGEST_SEEDS[0][6..].as_ptr().cast());
+        let mut or0 = _mm_setzero_si128();
+        let mut or1 = _mm_setzero_si128();
+
+        let mut ptr = bytes.as_ptr();
+        let mut rem = bytes.len();
+        while rem >= 64 {
+            let d0 = _mm_loadu_si128(ptr.cast());
+            let d1 = _mm_loadu_si128(ptr.add(16).cast());
+            let d2 = _mm_loadu_si128(ptr.add(32).cast());
+            let d3 = _mm_loadu_si128(ptr.add(48).cast());
+            or0 = _mm_or_si128(or0, _mm_or_si128(d0, d1));
+            or1 = _mm_or_si128(or1, _mm_or_si128(d2, d3));
+            v0 = _mm_aesenc_si128(v0, d0);
+            v1 = _mm_aesenc_si128(v1, d1);
+            v2 = _mm_aesenc_si128(v2, d2);
+            v3 = _mm_aesenc_si128(v3, d3);
+            ptr = ptr.add(64);
+            rem -= 64;
+        }
+        while rem >= 16 {
+            let d = _mm_loadu_si128(ptr.cast());
+            or0 = _mm_or_si128(or0, d);
+            v0 = _mm_aesenc_si128(v0, d);
+            ptr = ptr.add(16);
+            rem -= 16;
+        }
+        if rem > 0 {
+            let mut tail = [0u8; 16];
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem);
+            let dt = _mm_loadu_si128(tail.as_ptr().cast());
+            or1 = _mm_or_si128(or1, dt);
+            v3 = _mm_aesenc_si128(v3, dt);
+        }
+
+        let len_v = _mm_set_epi64x(bytes.len() as i64, DIGEST_SEEDS[0][1] as i64);
+        let k = _mm_loadu_si128(DIGEST_SEEDS[1].as_ptr().cast());
+        let mut out = _mm_aesenc_si128(v0, len_v);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v1), k);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v2), len_v);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v3), k);
+
+        let mut buf = [0u8; 16];
+        _mm_storeu_si128(buf.as_mut_ptr().cast(), out);
+        let or_all = _mm_or_si128(or0, or1);
+        (
+            Digest(u128::from_le_bytes(buf)),
+            _mm_testz_si128(or_all, or_all) != 0,
+        )
+    }
+}
+
+fn digest_and_zero_scalar(bytes: &[u8]) -> (Digest, bool) {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -1687,10 +1886,12 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         u64::from_le_bytes(w)
     };
     let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut or_acc = 0u64;
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
+            or_acc |= a | b;
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
@@ -1707,7 +1908,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let len = bytes.len() as u64;
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    (Digest(u128::from(low) << 64 | u128::from(high)), or_acc == 0)
 }
 
 /// See [`digest`].
@@ -2934,12 +3135,12 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                let (hash, blank) = digest_and_zero(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if blank {
                     return false;
                 }
                 self.detile(read);
@@ -4274,6 +4475,54 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[test]
+    fn digest_and_zero_across_tiers() {
+        let check = |f: fn(&[u8]) -> (super::Digest, bool)| {
+            let zeros = vec![0u8; 600];
+            for n in [0, 1, 15, 16, 17, 63, 64, 65, 128, 255, 256, 257, 600] {
+                assert!(f(&zeros[..n]).1);
+            }
+            for &n in &[1usize, 15, 16, 63, 64, 65, 255, 256, 257, 513] {
+                for pos in [0, n / 2, n - 1] {
+                    let mut buf = vec![0u8; n];
+                    buf[pos] = 0x40;
+                    let (d, zero) = f(&buf);
+                    assert!(!zero && d != f(&zeros[..n]).0);
+                }
+            }
+            let text: Vec<u8> = (0..300u32).map(|i| ((i * 37) >> 2) as u8).collect();
+            let mut seen: Vec<u128> = (0..300).map(|n| f(&zeros[..n]).0.0).collect();
+            for at in 0..299 {
+                let mut b = text.clone();
+                b.swap(at, at + 1);
+                if b != text {
+                    seen.push(f(&b).0.0);
+                }
+            }
+            seen.push(f(&text).0.0);
+            let total = seen.len();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), total);
+        };
+        check(super::digest_and_zero);
+        check(super::digest_and_zero_scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("aes")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+            {
+                check(|b| unsafe { super::digest_and_zero_aesni(b) });
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("vaes")
+                && std::arch::is_x86_feature_detected!("aes")
+            {
+                check(|b| unsafe { super::digest_and_zero_vaes512(b) });
+            }
+        }
     }
 
     /// What a texture met for the first time costs, by step, in

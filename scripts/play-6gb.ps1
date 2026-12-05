@@ -258,6 +258,7 @@ try {
             "--set", "OCHIN_AMBIENT_CHROMA_SCRUB=1",
             "--set", "OCHIN_SHAPE_CACHE=1",
             "--set", "OCHIN_POOL_TRIM=1",
+            "--set", "OCHIN_POOL_SMALL=1",
             "--set", "OCHIN_TEX_COMPACT=1",
             "--set", "OCHIN_FAST_MATH=1",
             # Fixed DirectStorage decoded cache: no dynamic growth to 4 GiB on 6 GB cards

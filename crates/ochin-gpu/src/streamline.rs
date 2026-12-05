@@ -316,11 +316,9 @@ struct Calls {
     /// Last render frame that evaluated DLSS SR (used to detect skipped-frame
     /// discontinuities such as pause menu / loading transitions).
     last_eval_frame: Option<u64>,
-    /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
-    /// the frame whose simulation began.
+    /// Frame generation: on, and the frames for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
-    simulating: Option<u32>,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
 }
@@ -331,7 +329,6 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
-    simulating: None,
     reflex_on: false,
 });
 
@@ -2777,7 +2774,6 @@ pub(crate) struct Planes<'a> {
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
-    frame: u32,
     snapshot: Option<Arc<FgSnapshot>>,
 }
 
@@ -2813,7 +2809,19 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         return None;
     };
     let began = std::time::Instant::now();
-    let frame = frame as u32;
+    let _ = frame;
+    let fresh = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .as_ref()
+            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+    };
+    // Use the upscaling's frame id (`VIctory-lap b7501969`), not the separate
+    // present count: Streamline keeps per-frame tags in a 32-entry ring
+    // (`ResourceTaggingForFrame`), and two independent counters collided in the
+    // ring causing "Failed to find global tag 'kBufferTypeDepth'".
+    let frame = fresh.as_ref().map_or_else(|| NEXT_ID.fetch_add(1, Relaxed) + 1, |f| f.0) as u32;
     let Some(token) = frame_token(sl, frame) else {
         once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
         return None;
@@ -2825,20 +2833,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
-    }
-    calls.simulating = None;
+    mark(abi::SIMULATION_START);
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
     let on = if let Some((id, depth, motion, camera)) = fresh {
@@ -3011,7 +3009,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame, snapshot })
+    Some(Presenting { token, snapshot })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -3166,19 +3164,14 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame, snapshot }) = presenting else { return };
+    let Some(Presenting { token, snapshot }) = presenting else { return };
     snapshot_presented(snapshot.as_deref());
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(functions) = FUNCTIONS.get() else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
     spent(T_MARKERS, began);
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
@@ -3234,7 +3227,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 FG_PER.store(1, Relaxed);
                 let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
                 tracing::warn!(
-                    frame,
+                    frame = PRESENTED_ID.load(Relaxed),
                     presents = rearm_after(),
                     rearms,
                     code,

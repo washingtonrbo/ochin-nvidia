@@ -615,7 +615,11 @@ impl Recording {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed) = {
+            #[cfg(windows)]
+            let _counts = super::CountBatch::begin();
+            translate(back, stream, || self.abandoned.load(Acquire))
+        };
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
@@ -754,6 +758,9 @@ fn drop_untranslated_uploads(stream: &[u64]) {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    if streams.is_empty() {
+        return;
+    }
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {

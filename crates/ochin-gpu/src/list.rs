@@ -3309,9 +3309,65 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+#[cfg(windows)]
+thread_local! {
+    static COUNT_BATCH: std::cell::Cell<Option<[u64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Batches per-command `DRAWS` / `DRAWS_EVER` / `DISPATCHES` atomic increments
+/// on the current thread during thin-list chunk translation (`VIctory-xmem #511`).
+#[cfg(windows)]
+pub(crate) struct CountBatch(bool);
+
+#[cfg(windows)]
+impl CountBatch {
+    #[inline]
+    pub(crate) fn begin() -> Self {
+        let outer = COUNT_BATCH.get().is_none();
+        if outer {
+            COUNT_BATCH.set(Some([0; 2]));
+        }
+        Self(outer)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CountBatch {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let [draws, dispatches] = COUNT_BATCH.replace(None).unwrap_or([0; 2]);
+        if draws != 0 {
+            DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+            DRAWS_EVER.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        }
+        if dispatches != 0 {
+            DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn count_add(draws: u64, dispatches: u64) {
+    #[cfg(windows)]
+    if let Some(mut c) = COUNT_BATCH.get() {
+        c[0] += draws;
+        c[1] += dispatches;
+        COUNT_BATCH.set(Some(c));
+        return;
+    }
+    if draws != 0 {
+        DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        DRAWS_EVER.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if dispatches != 0 {
+        DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0);
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
@@ -3440,7 +3496,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(0, 1);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

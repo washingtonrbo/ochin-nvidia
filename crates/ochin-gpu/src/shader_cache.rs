@@ -400,6 +400,7 @@ fn variant_key(
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use ochin_shader::emit;
+    let floor = cull_floor(container);
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -409,8 +410,18 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
+        let floored = || match floor {
+            None => run(),
+            Some(mb) => {
+                let (out, stores) = emit::with_store_floor(CULL_VIEW, mb << 20, run);
+                if out.is_ok() {
+                    floor_translated(&hash[..16], mb, stores);
+                }
+                out
+            }
+        };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = if masked { emit::with_pixel_mask(floored) } else { floored() };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -426,7 +437,14 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let mut key = variant_key(build(), link.as_ref(), masked);
+    if let Some(mb) = floor {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"cull-floor");
+        hasher.update(&mb.to_le_bytes());
+        key = *hasher.finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`OCHIN_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -446,6 +464,53 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Batch culling programs (`CS_Prop_BatchCull`, `CS_Tree_BatchCull`,
+/// `CS_Tree_BatchCull_ImposterOnly`, `CS_Prop_BatchNoCull`) whose raw UAV spans
+/// the graphics heap; stray atomics near heap start corrupt descriptor/allocator
+/// nodes during driving (`OCHIN_CULL_FLOOR_MB=16`, `VIctory-RTX v4.1.4`).
+const CULLS: [&str; 4] = ["17af15c4015cb4b6", "55679a0547649d0b", "89d08e561897d4e5", "fdd56d97a806bcca"];
+const CULL_VIEW: u32 = 5920;
+
+fn cull_floor_mb() -> u32 {
+    static MB: OnceLock<u32> = OnceLock::new();
+    *MB.get_or_init(|| parse_cull_floor(std::env::var("OCHIN_CULL_FLOOR_MB").ok().as_deref()))
+}
+
+fn parse_cull_floor(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(16).min(2047)
+}
+
+fn cull_floor(container: &[u8]) -> Option<u32> {
+    let mb = cull_floor_mb();
+    if mb == 0 {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    if !CULLS.contains(&hash) {
+        return None;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(
+            shader = hash,
+            mb,
+            "OCHIN_CULL_FLOOR_MB: batch culling raw UAV stores guarded below floor MiB (=0: off)"
+        );
+    }
+    Some(mb)
+}
+
+fn floor_translated(hash: &str, mb: u32, stores: u32) {
+    if stores == 0 {
+        tracing::warn!(shader = hash, mb, "OCHIN_CULL_FLOOR_MB: no store matched view byte 5920");
+    } else {
+        tracing::info!(shader = hash, mb, stores, "OCHIN_CULL_FLOOR_MB: culling program translated with floor guard");
+    }
 }
 
 /// The cache entry's converter: the build and the container in, the

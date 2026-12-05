@@ -2358,8 +2358,12 @@ fn most_generated(code: i32, max: u32) -> u32 {
     if state_read(code) { max.max(1) } else { 1 }
 }
 
-fn should_reset_dlss(raw_reset: bool, changed: bool, last_frame: Option<u64>, cur_frame: u64) -> bool {
-    raw_reset || changed || last_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
+/// Whether DLSS temporal history should reset on this frame: only on an
+/// explicit camera cut/reset from the title or a render/output mode change
+/// (never on a transient frame-counter gap during open-world streaming;
+/// `VIctory-RTX v4.1.4`).
+fn should_reset_dlss(raw_reset: bool, changed: bool, _last_frame: Option<u64>, _cur_frame: u64) -> bool {
+    raw_reset || changed
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -4241,7 +4245,7 @@ mod framegen_tests {
         assert!(!should_reset_dlss(false, false, None, 10));
         assert!(!should_reset_dlss(false, false, Some(10), 11));
         assert!(!should_reset_dlss(false, false, Some(10), 12));
-        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(!should_reset_dlss(false, false, Some(10), 13));
         assert!(should_reset_dlss(true, false, Some(10), 11));
         assert!(should_reset_dlss(false, true, Some(10), 11));
     }

@@ -97,7 +97,7 @@ impl Layout {
     /// The layout pads of this vendor have.
     fn for_pad(vendor: u16) -> Layout {
         match vendor {
-            0x046D => Layout::DIRECTINPUT,
+            0x046D | 0x2563 => Layout::DIRECTINPUT,
             0x057E => Layout::NINTENDO,
             _ => Layout::PLAYSTATION,
         }

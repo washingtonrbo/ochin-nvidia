@@ -815,12 +815,20 @@ fn title_l3_mask(base_mask: usize, caches: &[(u64, u32)], all: usize) -> usize {
     if widened == 0 { base_mask } else { widened }
 }
 
-fn title_pins_widen_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("OCHIN_TITLE_PINS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "set" | "0" | "off"))
-    })
+fn title_pins_widen_enabled(cache_count: usize) -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("OCHIN_TITLE_PINS").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "set" | "0" | "off") => 0,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "cache" | "1" | "on") => 2,
+        // Default (`auto`): widen only on multi-L3 (e.g. dual-CCD) CPUs; single-L3
+        // hybrid CPUs (6P+4E) must not spill title threads onto slower E-cores.
+        _ => 1,
+    });
+    match mode {
+        0 => false,
+        2 => true,
+        _ => cache_count > 1,
+    }
 }
 
 /// A thread of the title's was given the logical processors `mask` of group
@@ -1021,15 +1029,12 @@ impl Priority {
     }
 }
 
-/// Adaptive heavy-frame CPU scheduling (`VIctory-lap` `3744d83b` + `3c6dfa88` +
-/// `32b4cf3b` + `97f9058b`, GPL-3.0): enabled by default (`OCHIN_HEAVY_PRIO=0`
-/// disables). In heavy scenes (>=4,500 draws/frame), keeping only the critical
-/// serial threads (`Role::Submit`, `Role::Helper(1)`) above normal while letting
-/// parallel helpers and list translators run level at normal avoids priority
-/// inversion across 16-thread CPUs (-2.5 to -4 ms/frame measured on Windows 11).
+/// Adaptive heavy-frame worker demotion (`VIctory-lap` `3744d83b`..`97f9058b`):
+/// opt-in (`OCHIN_HEAVY_PRIO=1`; off by default so `Role::Helper(2)` threads
+/// like `shadow::wide` and `land` never drop below `Role::Submit` on 6P+4E CPUs).
 fn heavy_prio_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OCHIN_HEAVY_PRIO").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("OCHIN_HEAVY_PRIO").is_some_and(|v| v == "1"))
 }
 
 fn process_class_for(heavy: bool, env: Option<&str>) -> bool {
@@ -1126,42 +1131,41 @@ pub(crate) fn settle_for_frame(heavy: bool) {
         );
     }
 
-    // 3. Adaptive worker priorities: keep Submit + Helper(1) above normal, level others in heavy frames.
-    if !heavy_prio_enabled() {
-        return;
-    }
-    static PRIO_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
-    static PRIO_LEN: AtomicUsize = AtomicUsize::new(0);
-    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = PRIO_WAS.load(Ordering::Relaxed) != u8::from(heavy);
-    let grew = ours.len() != PRIO_LEN.load(Ordering::Relaxed);
-    if !changed && !grew {
-        return;
-    }
-    PRIO_WAS.store(u8::from(heavy), Ordering::Relaxed);
-    PRIO_LEN.store(ours.len(), Ordering::Relaxed);
-    let list_override = std::env::var("OCHIN_LIST_PRIORITY").ok();
-    let placed_now = PLACED.load(Ordering::Acquire);
-    let helper_prio = helper_priority();
-    for &(handle, role, _) in ours.iter() {
-        if let Some(priority) =
-            heavy_worker_priority_for(role, heavy, helper_prio, list_override.as_deref(), placed_now)
-        {
-            // SAFETY: open thread handle of this process with THREAD_SET_LIMITED_INFORMATION.
-            unsafe { SetThreadPriority(handle as _, priority) };
+    // 3. Adaptive worker priorities (opt-in via `OCHIN_HEAVY_PRIO=1`).
+    if heavy_prio_enabled() {
+        static PRIO_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
+        static PRIO_LEN: AtomicUsize = AtomicUsize::new(0);
+        let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = PRIO_WAS.load(Ordering::Relaxed) != u8::from(heavy);
+        let grew = ours.len() != PRIO_LEN.load(Ordering::Relaxed);
+        if changed || grew {
+            PRIO_WAS.store(u8::from(heavy), Ordering::Relaxed);
+            PRIO_LEN.store(ours.len(), Ordering::Relaxed);
+            let list_override = std::env::var("OCHIN_LIST_PRIORITY").ok();
+            let placed_now = PLACED.load(Ordering::Acquire);
+            let helper_prio = helper_priority();
+            for &(handle, role, _) in ours.iter() {
+                if let Some(priority) =
+                    heavy_worker_priority_for(role, heavy, helper_prio, list_override.as_deref(), placed_now)
+                {
+                    // SAFETY: open thread handle of this process with THREAD_SET_LIMITED_INFORMATION.
+                    unsafe { SetThreadPriority(handle as _, priority) };
+                }
+            }
+            if changed {
+                tracing::info!(
+                    heavy,
+                    threads = ours.len(),
+                    "worker thread priorities adapted for frame load (OCHIN_HEAVY_PRIO)"
+                );
+            }
         }
     }
-    if changed {
-        tracing::info!(
-            heavy,
-            threads = ours.len(),
-            "worker thread priorities adapted for frame load (OCHIN_HEAVY_PRIO)"
-        );
-    }
-    drop(ours);
 
     // 4. Heavy-frame title thread L3 cache-half widening (`VIctory-lap 965e3271`).
-    if title_pins_widen_enabled() {
+    // Automatic only on multi-L3 CPUs so single-L3 hybrid CPUs stay on P-cores.
+    let m = Machine::here();
+    if title_pins_widen_enabled(m.caches.len()) {
         static PIN_WAS: AtomicU8 = AtomicU8::new(u8::MAX);
         static PIN_LEN: AtomicUsize = AtomicUsize::new(0);
         let mut pinned = TITLE_PINNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1170,7 +1174,6 @@ pub(crate) fn settle_for_frame(heavy: bool) {
         if (pin_changed || pin_grew) && !pinned.is_empty() {
             PIN_WAS.store(u8::from(heavy), Ordering::Relaxed);
             PIN_LEN.store(pinned.len(), Ordering::Relaxed);
-            let m = Machine::here();
             let all = m.all() as usize;
             let mut moved = 0usize;
             for entry in pinned.iter_mut() {

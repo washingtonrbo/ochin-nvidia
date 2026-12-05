@@ -9414,6 +9414,19 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
 
+    /// Constant byte offset within the descriptor table for `src` ([`super::with_store_floor`]).
+    fn table_byte(&self, src: &Source) -> Option<u32> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { offset, soffset, .. } = &li.fields else {
+            return None;
+        };
+        matches!(soffset, Operand::Scalar { code: NULL, .. })
+            .then_some((*offset as u32).wrapping_add(4 * u32::from(*first)))
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -13948,6 +13961,32 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
+        // Guard raw stores/atomics in batch-culling shaders below `OCHIN_CULL_FLOOR_MB`
+        // so stray interlocked adds cannot corrupt descriptor/allocator nodes near heap start.
+        let guard = match super::store_floor() {
+            Some((table_byte, floor))
+                if (store || atomic.is_some()) && !typed && self.table_byte(src) == Some(table_byte) =>
+            {
+                let byte = match index {
+                    None => Some(off),
+                    Some(i) if used.is_some_and(|u| u.stride == 1) => Some(self.s.m.bin(c, Bin::Add, i, off)),
+                    Some(_) => None,
+                };
+                match byte {
+                    Some(byte) => {
+                        super::store_floor_given();
+                        let floor = self.s.m.i32(floor);
+                        let above = self.s.m.cmp(c, pred::IUGE, byte, floor);
+                        Some(match guard {
+                            Some(g) => self.s.m.bin(c, Bin::And, g, above),
+                            None => above,
+                        })
+                    }
+                    None => guard,
+                }
+            }
+            _ => guard,
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and

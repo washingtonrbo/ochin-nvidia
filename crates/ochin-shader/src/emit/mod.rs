@@ -200,6 +200,33 @@ pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
 /// STENCIL_OP_VAL_EXPORT_ENABLE and MASK_EXPORT_ENABLE.
 const DEPTH_STENCIL_COVERAGE_EXPORT: u32 = 0b111 | (1 << 8);
 
+thread_local! {
+    /// ([`with_store_floor`]) Table byte offset and byte floor for raw UAV stores/atomics.
+    static STORE_FLOOR: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    /// Number of raw store/atomic sites guarded during [`with_store_floor`].
+    static STORE_FLOOR_SITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Guards raw UAV stores and atomics through the descriptor loaded at `table_byte`
+/// against byte offsets below `floor` (`OCHIN_CULL_FLOOR_MB`; ported from
+/// `SandBar 09909814` / `ReVIctory c8e29fa7` / `VIctory-RTX v4.1.4`).
+pub fn with_store_floor<T>(table_byte: u32, floor: u32, f: impl FnOnce() -> T) -> (T, u32) {
+    let before = STORE_FLOOR.replace(Some((table_byte, floor)));
+    let sites = STORE_FLOOR_SITES.replace(0);
+    let out = f();
+    STORE_FLOOR.set(before);
+    let given = STORE_FLOOR_SITES.replace(sites);
+    (out, given)
+}
+
+pub(crate) fn store_floor() -> Option<(u32, u32)> {
+    STORE_FLOOR.get()
+}
+
+pub(crate) fn store_floor_given() {
+    STORE_FLOOR_SITES.set(STORE_FLOOR_SITES.get() + 1);
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`early_depth`] for the tests of one thread.

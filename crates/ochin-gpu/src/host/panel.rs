@@ -436,7 +436,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
 #[allow(clippy::too_many_arguments)]
 fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
     let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let [budget, used, _, shared] = host.video_memory_cached().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "SERIES S",
         crate::console::Console::SeriesX => "SERIES X",
@@ -870,7 +870,7 @@ impl Panel {
         };
         let (free, total, commit_left) = pc_memory();
         let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
+        let [budget, used, ..] = host.video_memory_cached().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
         let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
         for (graph, sample) in self.history.iter_mut().zip(samples) {
@@ -1292,7 +1292,7 @@ impl Advisor {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let [budget, used, shared_budget, shared] = host.video_memory().unwrap_or_default();
+        let [budget, used, shared_budget, shared] = host.video_memory_cached().unwrap_or_default();
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
         let dlss = dlss.and_then(|m| {

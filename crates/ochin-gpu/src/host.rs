@@ -1726,14 +1726,19 @@ pub(crate) fn host_made() -> Option<&'static Host> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let h = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if h.is_some() {
+        vram_sampler_start();
+    }
+    h
 }
 
 /// What `make` makes, made on a thread of ours (`name`) at the first ask
@@ -18428,7 +18433,7 @@ impl Meter {
             crate::alias_rt::report(crate::frame::current());
         }
         if crate::cardledger::on() && crate::cardledger::due(crate::frame::current()) {
-            crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
+            crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory_cached()));
         }
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -18672,7 +18677,7 @@ impl Meter {
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    crate::resource::room_terms(host().and_then(|h| h.video_memory_cached()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
@@ -20303,6 +20308,15 @@ impl Host {
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
         let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..n]), desc.Flags & 2 != 0))
+    }
+
+    /// Cached video memory for non-gating telemetry and HUD callers
+    /// (5 s stats line, `cardledger`, `panel`, `copystat`). Populated by a
+    /// 100 ms background thread (`ochin-vram-sampler`) with no locks held
+    /// across OS DXGI queries and no synchronous fallback on caller threads.
+    pub(crate) fn video_memory_cached(&self) -> Option<[u64; 4]> {
+        vram_sampler_start();
+        VRAM_SAMPLER.read(coarse_ms())
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
@@ -23426,6 +23440,102 @@ void main(uint3 tid : SV_DispatchThreadID) {
             after_sub_us * SUBS_PER_FRAME as f64,
             before_ns / after_ns,
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VramSample {
+    values: [u64; 4],
+    sampled_at_ms: u64,
+}
+
+/// Telemetry-only cached VRAM sampler populated by a 100 ms background
+/// thread (`ochin-vram-sampler`) with no locks held across OS DXGI queries
+/// and no synchronous fallback on caller threads.
+struct VramSampler {
+    latest: Mutex<Option<VramSample>>,
+    ticks: std::sync::atomic::AtomicU64,
+    stale_reads: std::sync::atomic::AtomicU64,
+}
+
+impl VramSampler {
+    const INTERVAL_MS: u64 = 100;
+    const MAX_AGE_MS: u64 = 500;
+
+    const fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            ticks: std::sync::atomic::AtomicU64::new(0),
+            stale_reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn publish(&self, sample: Option<[u64; 4]>, now_ms: u64) {
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+        let entry = sample.map(|values| VramSample {
+            values,
+            sampled_at_ms: now_ms,
+        });
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = entry;
+    }
+
+    fn read(&self, now_ms: u64) -> Option<[u64; 4]> {
+        let entry = *self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        match entry {
+            Some(s) if now_ms.saturating_sub(s.sampled_at_ms) <= Self::MAX_AGE_MS => {
+                Some(s.values)
+            }
+            _ => {
+                self.stale_reads.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+static VRAM_SAMPLER: VramSampler = VramSampler::new();
+
+fn vram_sampler_start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("ochin-vram-sampler".into())
+            .spawn(|| loop {
+                // No locks held across OS DXGI queries.
+                let sample = HOST
+                    .get()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|h| h.video_memory());
+                VRAM_SAMPLER.publish(sample, coarse_ms());
+                std::thread::sleep(std::time::Duration::from_millis(VramSampler::INTERVAL_MS));
+            });
+    });
+}
+
+#[cfg(test)]
+mod vram_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn vram_sampler_caches_fresh_samples_and_expires_without_sync_fallback() {
+        let sampler = VramSampler::new();
+        assert_eq!(sampler.read(100), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 1);
+
+        let sample = [6_000 << 20, 4_000 << 20, 16_000 << 20, 500 << 20];
+        sampler.publish(Some(sample), 1_000);
+        assert_eq!(sampler.ticks.load(Ordering::Relaxed), 1);
+        assert_eq!(sampler.read(1_000), Some(sample));
+        assert_eq!(sampler.read(1_500), Some(sample));
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 1);
+
+        assert_eq!(sampler.read(1_501), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 2);
+
+        sampler.publish(None, 1_600);
+        assert_eq!(sampler.ticks.load(Ordering::Relaxed), 2);
+        assert_eq!(sampler.read(1_600), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 3);
     }
 }
 

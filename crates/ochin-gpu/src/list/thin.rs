@@ -39,6 +39,26 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
+const SPLIT_MIN_CHUNKS: usize = 32;
+const SPLIT_MAX_CHECKPOINT_WORDS: usize = 4096;
+
+/// Parallel translation of eligible large closed graphics command lists
+/// (`OCHIN_THIN_SPLIT=1`; ported from `VIctory-xmem #599`). Off by default.
+fn split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("OCHIN_THIN_SPLIT").is_some_and(|v| v == "1")
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    })
+}
+
+fn split_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCHIN_THIN_SPLIT_CENSUS").is_some_and(|v| v == "1"))
+}
+
+// graphics closed, compatible, large, large compatible queued, actually split
+static SPLIT_CENSUS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether list calls are only written down (`OCHIN_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -119,6 +139,9 @@ pub(super) struct Front {
     /// The recording holds a dispatch or indirect execution made with one
     /// bound: recordings begun after it is closed wait for it ([`Order`]).
     marked: bool,
+    split: Option<SplitPlan>,
+    later: Option<Arc<Recording>>,
+    census_chunks: usize,
 }
 
 impl Drop for Front {
@@ -135,7 +158,12 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            if let Some(later) = &self.later {
+                later.abandoned.store(true, Release);
+            }
         }
+        self.later = None;
+        self.split = None;
         drop_untranslated_uploads(&self.words);
         self.words.clear();
         self.last = None;
@@ -161,6 +189,8 @@ impl Front {
         self.closing = false;
         self.culling = of_culling(pipeline);
         self.marked = false;
+        self.census_chunks = 0;
+        self.split = (kind == 0 && (split_on() || split_census())).then(SplitPlan::default);
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -176,6 +206,7 @@ impl Front {
             self.here = false;
             return;
         }
+        self.split = None;
         let Some(recording) = self.recording.clone() else { return };
         self.hand_over();
         let began = std::time::Instant::now();
@@ -257,6 +288,13 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
+        if split_census() {
+            self.census_chunks = self.census_chunks.saturating_add(1);
+        }
+        let checkpoint = if split_on() { self.split.as_ref().and_then(SplitPlan::checkpoint) } else { None };
+        if self.split.as_mut().is_some_and(|plan| !plan.follow(&words)) {
+            self.split = None;
+        }
         let (first, closing) = (std::mem::take(&mut self.first), std::mem::take(&mut self.closing));
         let marks = if self.began == 0 {
             (0, 0)
@@ -266,7 +304,7 @@ impl Front {
         let number = older::handed();
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back(Chunk { words, checkpoint });
             inner.marks.push_back(marks);
             inner.numbers.push_back(number);
             inner.handed += 1;
@@ -290,7 +328,159 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+        let compatible = self.split.take().is_some() && !self.marked && !self.here;
+        if split_census()
+            && let Some(recording) = &self.recording
+            && recording.kind == 0
+        {
+            let inner = held(&recording.inner);
+            let large = self.census_chunks >= SPLIT_MIN_CHUNKS;
+            let queued = compatible
+                && inner.scheduled
+                && inner.waiters == 0
+                && !inner.closed
+                && inner.chunks.len() >= SPLIT_MIN_CHUNKS;
+            for (counter, yes) in SPLIT_CENSUS.iter().zip([true, compatible, large, queued, false]) {
+                if yes {
+                    counter.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if compatible && split_on() {
+            self.try_split_closed();
+            if split_census() && self.later.is_some() {
+                SPLIT_CENSUS[4].fetch_add(1, Relaxed);
+            }
+        }
     }
+
+    /// Only split queued, complete recordings. No synchronous external call
+    /// can observe a different back list; the submission preserves both parts.
+    fn try_split_closed(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        let later = {
+            let mut inner = held(&recording.inner);
+            if !inner.scheduled
+                || inner.waiters > 0
+                || inner.closed
+                || inner.chunks.len() < SPLIT_MIN_CHUNKS
+            {
+                return;
+            }
+            let at = inner.chunks.len() / 2;
+            if inner.chunks[at].checkpoint.is_none() {
+                return;
+            }
+            let mut chunks = inner.chunks.split_off(at);
+            let marks = inner.marks.split_off(at);
+            let numbers = inner.numbers.split_off(at);
+            let moved = chunks.len() as u64;
+            let first = chunks.front_mut().expect("nonempty suffix");
+            let mut prefix = first.checkpoint.take().expect("checkpoint");
+            prefix.append(&mut first.words);
+            first.words = prefix;
+            // Every original word goes to exactly one worker. The prefix
+            // consists exclusively of copied title state-setting calls.
+            inner.chunks.push_back(Chunk { words: vec![CLOSE], checkpoint: None });
+            inner.marks.push_back((0, 0));
+            inner.numbers.push_back(None);
+            inner.handed = inner.handed.saturating_sub(moved) + 1;
+            let later = Arc::new(Recording::new(recording.kind));
+            {
+                let mut next = held(&later.inner);
+                next.chunks = chunks;
+                next.marks = marks;
+                next.numbers = numbers;
+                next.handed = moved;
+                next.scheduled = true;
+            }
+            later
+        };
+        self.later = Some(later.clone());
+        held(&READY).push_back(later);
+        WORK.notify_one();
+    }
+}
+
+/// A bounded checkpoint of the title state, not the host's caches or slots.
+/// Full replacements supersede older calls; partial root/vertex writes retain
+/// their order. The opt-in first stage refuses any unclassified operation.
+#[derive(Default)]
+struct SplitPlan {
+    state: Vec<Vec<u64>>,
+}
+
+impl SplitPlan {
+    fn checkpoint(&self) -> Option<Vec<u64>> {
+        (!self.state.is_empty()).then(|| self.state.concat())
+    }
+
+    fn follow(&mut self, stream: &[u64]) -> bool {
+        let mut i = 0;
+        while i < stream.len() {
+            let op = stream[i] & 0xffff;
+            let len = (stream[i] >> 16) as usize;
+            let Some(end) = i.checked_add(1).and_then(|i| i.checked_add(len)) else {
+                return false;
+            };
+            let Some(words) = stream.get(i..end) else { return false };
+            i = end;
+            if op == RESET {
+                if !self.state.is_empty() || len != 1 {
+                    return false;
+                }
+                self.state.push(words.to_vec());
+                continue;
+            }
+            // Only ordinary direct graphics draws and clears initially.
+            // In particular, do not split uploads, indirect/compute, copies,
+            // sync, waits or barriers whose translation has additional effects.
+            if op == CLOSE
+                || op == CLEAR_RTV
+                || op == CLEAR_DSV
+                || op == Plain::DRAW as u64
+                || op == Plain::DRAW_INDEXED as u64
+            {
+                continue;
+            }
+            let replace = matches!(
+                op,
+                VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | INDEX_BUFFER | TARGETS
+            ) || [
+                Plain::SET_PIPELINE as u64,
+                Plain::TOPOLOGY as u64,
+                Plain::STENCIL_REF as u64,
+                Plain::DEPTH_BOUNDS as u64,
+            ]
+            .contains(&op);
+            let partial = matches!(op, COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | VERTEX_BUFFERS)
+                || [
+                    Plain::COMPUTE_TABLE as u64,
+                    Plain::GRAPHICS_TABLE as u64,
+                    Plain::COMPUTE_CONSTANT as u64,
+                    Plain::GRAPHICS_CONSTANT as u64,
+                    Plain::COMPUTE_VIEW as u64,
+                    Plain::GRAPHICS_VIEW as u64,
+                ]
+                .contains(&op);
+            if !replace && !partial {
+                return false;
+            }
+            if replace {
+                self.state.retain(|old| old[0] & 0xffff != op);
+            }
+            self.state.push(words.to_vec());
+            if self.state.iter().map(Vec::len).sum::<usize>() > SPLIT_MAX_CHECKPOINT_WORDS {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Chunk {
+    words: Vec<u64>,
+    checkpoint: Option<Vec<u64>>,
 }
 
 /// Whether the lists the title records after a tree culling list wait for
@@ -480,7 +670,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Chunk>,
     /// For each of `chunks`: `(ask, tell)` stamps for [`Order`].
     marks: VecDeque<(u64, u64)>,
     /// For each of `chunks`: its stream number for [`older`].
@@ -572,7 +762,7 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This, tell, number)
+                (chunk.words, inner.back as This, tell, number)
             };
             let closed = self.translate_on(back, &chunk);
             if let Some(number) = number {
@@ -722,9 +912,16 @@ impl Drop for Recording {
             older::translated(number);
         }
         for chunk in &inner.chunks {
-            drop_untranslated_uploads(chunk);
+            drop_untranslated_uploads(&chunk.words);
         }
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(
+            inner
+                .chunks
+                .drain(..)
+                .map(|chunk| chunk.words)
+                .chain(std::mem::take(&mut inner.kept))
+                .collect(),
+        );
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -835,29 +1032,41 @@ fn start() {
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let seq = crate::heap_twin::stamp();
-    lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            let recording = front.recording.clone();
-            if seq != 0
-                && let Some(r) = &recording
-            {
-                r.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
+    let mut out = Vec::new();
+    for &l in lists {
+        if l.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+        front.close();
+        front.submitted = true;
+        for recording in front.recording.iter().chain(front.later.iter()) {
+            if seq != 0 {
+                recording.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
             }
-            recording
-        })
-        .collect()
+            out.push(recording.clone());
+        }
+    }
+    out.into()
 }
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    if split_census() {
+        let c = SPLIT_CENSUS.each_ref().map(|n| n.swap(0, Relaxed));
+        tracing::info!(
+            closed = c[0],
+            compatible = c[1],
+            large = c[2],
+            eligible_queued = c[3],
+            split = c[4],
+            frames,
+            "thin split census: actual closed graphics lists since last frame line"
+        );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     if order_on() {
@@ -2092,5 +2301,43 @@ mod tests {
         let (g, g_closed) = (order.stamp(), order.closed());
         let (h, _) = (order.stamp(), order.closed());
         assert!(g < g_closed && order.may_run(g) && !order.may_run(h));
+    }
+
+    #[test]
+    fn split_checkpoint_keeps_last_full_binding_and_partial_order() {
+        let mut plan = SplitPlan::default();
+        let cmd = |op, args: &[u64]| {
+            let mut out = vec![op | ((args.len() as u64) << 16)];
+            out.extend_from_slice(args);
+            out
+        };
+        let reset = cmd(RESET, &[1]);
+        let old = cmd(Plain::SET_PIPELINE as u64, &[2]);
+        let a = cmd(Plain::GRAPHICS_CONSTANT as u64, &[0, 7, 0]);
+        let b = cmd(Plain::GRAPHICS_CONSTANT as u64, &[0, 8, 1]);
+        let new = cmd(Plain::SET_PIPELINE as u64, &[3]);
+        let draw = cmd(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(plan.follow(&[reset.clone(), old, a.clone(), draw, b.clone(), new.clone()].concat()));
+        assert_eq!(plan.checkpoint().unwrap(), [reset, a, b, new].concat());
+        assert!(!plan.follow(&cmd(Plain::WAIT_VALUE as u64, &[0, 0, 0])));
+        assert!(!plan.follow(&cmd(UPLOAD, &[1])));
+    }
+
+    #[test]
+    fn split_checkpoint_refuses_unbounded_partial_state_and_unknown_words() {
+        let mut plan = SplitPlan::default();
+        assert!(plan.follow(&[RESET | (1 << 16), 0]));
+        let command = [Plain::GRAPHICS_CONSTANT as u64 | (3 << 16), 0, 1, 0];
+        let mut accepted = true;
+        for _ in 0..SPLIT_MAX_CHECKPOINT_WORDS {
+            if !plan.follow(&command) {
+                accepted = false;
+                break;
+            }
+        }
+        assert!(!accepted);
+        let mut plan = SplitPlan::default();
+        assert!(!plan.follow(&[0xffff]));
+        assert!(!plan.follow(&[RESET | (1 << 16)]));
     }
 }

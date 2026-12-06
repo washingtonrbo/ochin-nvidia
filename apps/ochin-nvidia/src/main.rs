@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod play;
 #[cfg(windows)]
 mod preload_ui;
@@ -589,6 +591,19 @@ enum Command {
         #[arg(long)]
         present: bool,
     },
+    /// Inspect or configure NVIDIA's driver shader heap (0x001ABC0F) for ochin-nvidia.exe.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the NVIDIA shader heap to 1024 (6-10 GB cards) or 2048 MiB (12+ GB cards).
+        #[arg(long, conflicts_with = "remove")]
+        mb: Option<u32>,
+        /// Remove the Ochin-NVIDIA NVIDIA driver profile.
+        #[arg(long)]
+        remove: bool,
+        /// Additional executable names to attach to the profile.
+        #[arg(long = "exe")]
+        exe: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -798,6 +813,20 @@ fn main() -> Result<()> {
                 None => println!("no device"),
             }
             Ok(())
+        }
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exe } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exe);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &exes)
+            } else {
+                nvprofile::status(&exes)
+            }
         }
         Command::Run {
             exe,

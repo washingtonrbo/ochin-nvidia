@@ -10231,50 +10231,70 @@ impl Shadow {
         if whole && let Some(em) = onepass.as_mut() {
             em.reserve(from - start, to - start);
         }
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        if whole && !upcheck {
+            // For a range without a previous copy, every byte must go up.
+            // Read straight into the independent CPU-side mapping instead of
+            // copying through the thread-local comparison page (`VIctory-xmem #715`).
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = upcheck.then(|| held.to_vec());
-                if whole {
-                    held.copy_from_slice(title);
-                    send_bytes += n as u64;
-                    send_runs += 1;
-                    if let Some(em) = onepass.as_mut() {
-                        em.run(at - start, n);
-                    }
-                } else {
-                    let runs = word_runs_and_update(at, title, held);
-                    if runs.is_empty() {
-                        send_unchanged += n as u64;
+                // nothing else reads or writes there.
+                unsafe { crate::host::copy_mapped(self.data.add(at - start), at as *const u8, n, false) };
+                send_total += n as u64;
+                send_bytes += n as u64;
+                send_runs += 1;
+                if let Some(em) = onepass.as_mut() {
+                    em.run(at - start, n);
+                }
+                at += n;
+            }
+        } else {
+            TITLE.with_borrow_mut(|title| {
+                title.resize(PAGE, 0);
+                let mut at = from;
+                while at < to {
+                    let n = (PAGE - at % PAGE).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    let was = upcheck.then(|| held.to_vec());
+                    if whole {
+                        held.copy_from_slice(title);
+                        send_bytes += n as u64;
+                        send_runs += 1;
+                        if let Some(em) = onepass.as_mut() {
+                            em.run(at - start, n);
+                        }
                     } else {
-                        send_runs += runs.len() as u64;
-                        let base = at - start;
-                        for (a, len) in runs {
-                            send_bytes += len as u64;
-                            all_runs.push((base + a, base + a + len));
-                            if let Some(em) = onepass.as_mut() {
-                                em.run(base + a, len);
+                        let runs = word_runs_and_update(at, title, held);
+                        if runs.is_empty() {
+                            send_unchanged += n as u64;
+                        } else {
+                            send_runs += runs.len() as u64;
+                            let base = at - start;
+                            for (a, len) in runs {
+                                send_bytes += len as u64;
+                                all_runs.push((base + a, base + a + len));
+                                if let Some(em) = onepass.as_mut() {
+                                    em.run(base + a, len);
+                                }
                             }
                         }
                     }
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, at - start, &was, held);
+                    }
+                    send_total += n as u64;
+                    at += n;
                 }
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
-                }
-                send_total += n as u64;
-                at += n;
-            }
-        });
+            });
+        }
         if let Some(em) = onepass {
             em.finish();
         }

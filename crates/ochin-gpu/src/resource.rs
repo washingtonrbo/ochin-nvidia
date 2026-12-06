@@ -6993,6 +6993,13 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A resource object's immutable dimension, without resolving its memory
+/// or making a host texture (`VIctory-xmem #717`).
+#[cfg(windows)]
+pub(crate) fn is_buffer_resource(this: This) -> bool {
+    !this.is_null() && resource(this).desc.dimension == BUFFER
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,

@@ -288,6 +288,17 @@ try {
             # while keeping OCHIN_COMMIT_FLOOR_MB=4096 active as the OOM safeguard.
             $playArgs += @("--set", "OCHIN_MEMORY_FLOOR_MB=0")
         }
+        if ($CityBoost) {
+            # Engine-level draw-call & shadow-cascade reduction (ReVIctory #234)
+            $playArgs += @(
+                "--set", "OCHIN_SHADOW_CASCADES=2",
+                "--set", "OCHIN_LOW_SHADOWS=1024",
+                "--set", "OCHIN_LOW_VOLUMETRIC=1",
+                "--set", "OCHIN_TREE_TESS=0",
+                "--set", "OCHIN_WORLD_DIST_SCALE=0.65",
+                "--set", "OCHIN_SMALL_CULL=1.5"
+            )
+        }
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }

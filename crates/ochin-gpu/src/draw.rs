@@ -8400,6 +8400,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     crate::copystat::stage("rd.buffer", &mut mark);
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            // Buffer refresh/retention and write declarations have already
+            // run above. A real buffer resource has no host texture, alias,
+            // twin, texture upload or texture state to prepare (`VIctory-xmem #717`).
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -8476,6 +8482,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             crate::readwatch::written(*resource as This, crate::readwatch::UAV);

@@ -31,6 +31,7 @@ pub mod cbv_align;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod detail;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;

@@ -789,6 +789,12 @@ pub fn run(
             {
                 println!("rt preset      {} (Series S: {p0:?}, Series X: {p1:?})", preset.name());
             }
+            // Opt-in persistent LOD, culling and engine detail switches
+            // (`OCHIN_LOD_SCALE`, `OCHIN_SMALL_CULL`, `OCHIN_VEHICLE_LOD_BIAS`,
+            // `OCHIN_LOW_SHADOWS`, `OCHIN_SHADOW_CASCADES`, `OCHIN_SHADOW_DIST`,
+            // `OCHIN_LOW_VOLUMETRIC`, `OCHIN_TREE_TESS`, `OCHIN_WORLD_DIST_SCALE`).
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            unsafe { ochin_loader::detail::apply_asked(image.base(), size) };
         }
     }
     // Descriptor heap hooks (OCHIN_HEAP_HOOKS=1): every store of the title's

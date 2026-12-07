@@ -693,6 +693,78 @@ fn plan(get: &dyn Fn(&str) -> Option<String>) -> Plan {
     plan
 }
 
+/// The title's state-block reset (`0x4e8aa70`, build 1.0.2.1): five back-to-back
+/// `clzero` loops zeroing `[rcx + 0x40, rcx + 0x7440)`. On Intel CPUs (which lack
+/// AMD's `clzero` instruction), every invocation raises an illegal-instruction
+/// exception into our VEH handler (~99% of all console-instruction faults).
+const STATE_RESET_CLZERO: Site = Site {
+    at: 0x04e8_aa70,
+    what: "state-block reset clzero loops",
+    bytes: &[
+        0x0f, 0x01, 0xfc,                               // clzero
+        0x48, 0x83, 0xc0, 0x40,                         // add rax, 40h
+        0x4c, 0x39, 0xd0,                               // cmp rax, r10
+        0x72, 0xf4,                                     // jb 0x4e8aa70
+        0x4c, 0x89, 0xd0,                               // mov rax, r10
+        0x49, 0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00,       // add r10, 1B80h
+        0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, // (of a ten-byte nop)
+    ],
+};
+
+/// Replacement on hosts without `clzero` (`larp #2230`): single `rep stosb` of
+/// `0x7400` bytes from `rax & -64`, restoring `rdi`/`rcx`, then jumping to `0x4e8aafc`.
+#[rustfmt::skip]
+const STATE_RESET_REP_STOSB: [u8; 30] = [
+    0x49, 0x89, 0xf8,             // mov r8, rdi
+    0x49, 0x89, 0xc9,             // mov r9, rcx
+    0x48, 0x89, 0xc7,             // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,       // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00, // mov ecx, 7400h
+    0x31, 0xc0,                   // xor eax, eax
+    0xf3, 0xaa,                   // rep stosb
+    0x4c, 0x89, 0xc7,             // mov rdi, r8
+    0x4c, 0x89, 0xc9,             // mov rcx, r9
+    0xeb, 0x6e,                   // jmp short 0x4e8aafc
+];
+
+/// Replaces the `clzero` state-block reset loops with `rep stosb` on CPUs that
+/// lack `clzero` (Intel; CPUID `0x8000_0008` EBX bit 0 == 0), eliminating ~99%
+/// of illegal-instruction VEH faults (`larp #2230`). Opt-out: `OCHIN_PATCH_CLZERO=0`.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_intel_clzero(base: usize, size: usize) {
+    if std::env::var_os("OCHIN_PATCH_CLZERO").is_some_and(|v| v == "0") {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let has_clzero = {
+        use std::arch::x86_64::__cpuid;
+        #[allow(unused_unsafe)]
+        unsafe {
+            __cpuid(0x8000_0000).eax >= 0x8000_0008 && (__cpuid(0x8000_0008).ebx & 1) != 0
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_clzero = true;
+    if has_clzero {
+        return;
+    }
+    // SAFETY: caller's promise; `write_site` verifies all 30 stock bytes first.
+    let done = unsafe { write_site(base, size, &STATE_RESET_CLZERO, &STATE_RESET_REP_STOSB) };
+    match done {
+        Patched::Done => {
+            tracing::info!("detail: patched state-reset clzero loops -> rep stosb (CPU lacks clzero)");
+            println!("detail: Intel clzero -> rep stosb at title+{:#x}: Done", STATE_RESET_CLZERO.at);
+        }
+        other => {
+            tracing::warn!(?other, "detail: state-reset clzero loops not patched");
+        }
+    }
+}
+
 /// Applies what the switches ask for, and keeps it so ([`hold`]); one
 /// `detail:` line per field with the value the title had and the one asked
 /// for, and a line for each switch refused.
@@ -1025,5 +1097,26 @@ mod tests {
         // broadcast so upper lanes of `xmm0` never corrupt LOD1/LOD2, and `xmm0`
         // is never overwritten.
         assert_eq!(code.windows(4).filter(|w| *w == [0xc5, 0xf2, 0x59, 0xc8]).count(), 1);
+    }
+
+    #[test]
+    fn intel_clzero_patch_matches_stock_length_and_refuses_mismatch() {
+        assert_eq!(STATE_RESET_CLZERO.bytes.len(), STATE_RESET_REP_STOSB.len());
+        assert_eq!(STATE_RESET_CLZERO.bytes.len(), 30);
+        #[cfg(windows)]
+        {
+            let mut buf = [0u8; 30];
+            buf.copy_from_slice(STATE_RESET_CLZERO.bytes);
+            let site = Site { at: 0, what: "test clzero", bytes: STATE_RESET_CLZERO.bytes };
+            let got = unsafe { write_site(buf.as_mut_ptr() as usize, buf.len(), &site, &STATE_RESET_REP_STOSB) };
+            assert_eq!(got, Patched::Done);
+            assert_eq!(buf, STATE_RESET_REP_STOSB);
+
+            let mut other = [0u8; 30];
+            other.copy_from_slice(STATE_RESET_CLZERO.bytes);
+            other[9] = 0xc8;
+            let got = unsafe { write_site(other.as_mut_ptr() as usize, other.len(), &site, &STATE_RESET_REP_STOSB) };
+            assert_eq!(got, Patched::Differs);
+        }
     }
 }

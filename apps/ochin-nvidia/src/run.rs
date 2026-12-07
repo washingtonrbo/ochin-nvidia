@@ -795,6 +795,10 @@ pub fn run(
             // `OCHIN_LOW_VOLUMETRIC`, `OCHIN_TREE_TESS`, `OCHIN_WORLD_DIST_SCALE`).
             // SAFETY: the image stays mapped, and nothing of it has run yet.
             unsafe { ochin_loader::detail::apply_asked(image.base(), size) };
+            // On Intel CPUs (lacking `clzero`), patch the hot state-block reset loops
+            // to `rep stosb` to eliminate ~99% of illegal-instruction VEH faults (`larp #2230`).
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            unsafe { ochin_loader::detail::apply_intel_clzero(image.base(), size) };
         }
     }
     // Descriptor heap hooks (OCHIN_HEAP_HOOKS=1): every store of the title's

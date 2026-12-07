@@ -167,6 +167,10 @@ struct Shared {
     /// One stream state per stream; a stream's commands run on one thread in
     /// order (`stream % threads`), so its lock is never contended.
     streams: Vec<Mutex<Option<Stream>>>,
+    /// Deactivated streams kept (with their Opus decoder and converter memory)
+    /// for subsequent activations of the same channel count, bounded by
+    /// `streams.len()`.
+    spare: Mutex<Vec<Stream>>,
     /// FIFO queue of `(slot, signal)` pairs mirroring `state.results` when
     /// `event != 0`, so `SetEvent` fires only once the contiguous completed
     /// FIFO prefix covers a `SIGNAL` command. Never held across decoding or
@@ -273,6 +277,7 @@ impl WorkerPool {
             let handle = std::thread::Builder::new()
                 .name(format!("ochin-apu-{i}"))
                 .spawn(move || {
+                    super::kernel::console_float_mode();
                     raise_priority();
                     while let Ok(job) = rx.recv() {
                         run_job(job);
@@ -373,17 +378,40 @@ fn run_job(job: Job) {
                 result.error = if guard.is_some() {
                     ALREADY_ACTIVE
                 } else {
-                    match Stream::new(process_kind, channels, start_pitch) {
-                        Some(s) => {
-                            *guard = Some(s);
-                            S_OK
+                    let kept = {
+                        let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
+                        spare
+                            .iter()
+                            .rposition(|s| s.channels() == channels as usize)
+                            .map(|at| spare.swap_remove(at))
+                    };
+                    if let Some(mut s) = kept {
+                        s.restart(start_pitch);
+                        *guard = Some(s);
+                        S_OK
+                    } else {
+                        match Stream::new(process_kind, channels, start_pitch) {
+                            Some(s) => {
+                                *guard = Some(s);
+                                S_OK
+                            }
+                            None => E_INVALIDARG,
                         }
-                        None => E_INVALIDARG,
                     }
                 };
             }
             Command::Deactivate => {
-                *guard = None;
+                // Keep for the next activation (bounded by stream count); drop
+                // any overflow outside the lock.
+                if let Some(s) = guard.take() {
+                    let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
+                    if spare.len() < shared.streams.len() {
+                        spare.push(s);
+                    } else {
+                        drop(spare);
+                        drop(s);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 opus_log(connection, stream, None);
             }
@@ -501,12 +529,14 @@ pub extern "system" fn XApuConnect(
         shared: Arc::new(Shared {
             event: event as usize,
             streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+            spare: Mutex::new(Vec::with_capacity(streams)),
             pending_signals: Mutex::new(VecDeque::new()),
             in_flight: AtomicU32::new(0),
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            // Room for every command the streams may have queued.
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
@@ -672,6 +702,26 @@ impl Stream {
         Some(Stream { decoder, converter })
     }
 
+    /// The channels it was activated with.
+    fn channels(&self) -> usize {
+        match (&self.decoder, &self.converter) {
+            (Some(d), _) => d.channels(),
+            (None, Some(c)) => c.channels,
+            (None, None) => 0,
+        }
+    }
+
+    /// A kept stream as a new activation would make it: both reset, the
+    /// converter at `start_pitch`, their memory kept.
+    fn restart(&mut self, start_pitch: f32) {
+        if let Some(d) = &mut self.decoder {
+            let _ = d.reset_state();
+        }
+        if let Some(c) = &mut self.converter {
+            c.restart(start_pitch);
+        }
+    }
+
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
@@ -799,7 +849,16 @@ impl Converter {
     }
 
     fn reset(&mut self) {
-        *self = Converter::new(self.channels, self.start_pitch);
+        self.pitch = self.start_pitch;
+        self.pos = 0.0;
+        self.input.clear();
+        self.output.clear();
+    }
+
+    /// As new at `start_pitch`, keeping the memory of its buffers.
+    fn restart(&mut self, start_pitch: f32) {
+        self.start_pitch = Converter::new(self.channels, start_pitch).start_pitch;
+        self.reset();
     }
 
     /// Converts as far as the input reaches (an output frame needs the
@@ -1483,6 +1542,7 @@ mod tests {
         let shared = Arc::new(Shared {
             event: 0,
             streams: (0..4).map(|_| Mutex::new(None)).collect(),
+            spare: Mutex::new(Vec::new()),
             pending_signals: Mutex::new(VecDeque::new()),
             in_flight: AtomicU32::new(0),
         });
@@ -1753,6 +1813,83 @@ mod tests {
         }
 
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn a_kept_stream_starts_as_new() {
+        let (handle, base) = connect(CONVERT_PCM, 256, 0);
+        let frames = 200usize;
+        let samples: Vec<f32> = (0..frames).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), base, samples.len() * 4) };
+        let command = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: frames as u32,
+            input_length: (samples.len() * 4) as u32,
+            input: base,
+            output_length: 256 * 2 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        let start = activate(0, 2, 0.5);
+        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+        run(handle, (&raw const command).cast());
+        let stop = id(DEACTIVATE, 0);
+        assert_eq!({ run(handle, (&raw const stop).cast()).error }, S_OK);
+        // SAFETY: a connection from `connect`.
+        assert_eq!(unsafe { &*handle }.shared.spare.lock().unwrap().len(), 1);
+
+        let again = activate(0, 2, 1.0);
+        assert_eq!({ run(handle, (&raw const again).cast()).error }, S_OK);
+        // SAFETY: as above.
+        assert_eq!(unsafe { &*handle }.shared.spare.lock().unwrap().len(), 0, "the kept stream was taken");
+        let first = run(handle, (&raw const command).cast());
+        let (given, data) = (first.frames, first.state_data);
+        assert_eq!(given, 0);
+        assert_eq!(data & 0xffff, 199, "as a new stream at pitch 1: nothing from before");
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn spare_streams_are_bounded_by_the_connection() {
+        let (handle, _) = connect(DECODE_OPUS, 0, 0);
+        let spare = || unsafe { &*handle }.shared.spare.lock().unwrap().len();
+        let cycle = |stream: u32, channels: u32| {
+            let start = activate(stream, channels, 1.0);
+            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+        };
+        let stop = |stream: u32| {
+            let stop = id(DEACTIVATE, stream);
+            assert_eq!({ run(handle, (&raw const stop).cast()).error }, S_OK);
+        };
+        for _ in 0..8 {
+            for channels in [1, 2] {
+                cycle(0, channels);
+                cycle(1, channels);
+                stop(0);
+                stop(1);
+                assert!(spare() <= 2, "{} spare streams for 2 streams", spare());
+            }
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn a_restarted_converter_is_as_new_and_keeps_its_memory() {
+        let mut c = Converter::new(2, 0.5);
+        c.input.extend(std::iter::repeat_n(0.25, 2 * 600));
+        c.run(2.0, 0.01);
+        assert!(!c.output.is_empty());
+        let (input_room, output_room) = (c.input.capacity(), c.output.capacity());
+        c.restart(3.0);
+        let new = Converter::new(2, 3.0);
+        assert_eq!((c.start_pitch, c.pitch, c.pos), (new.start_pitch, new.pitch, new.pos));
+        assert!(c.input.is_empty() && c.output.is_empty());
+        assert_eq!((c.input.capacity(), c.output.capacity()), (input_room, output_room));
+        c.restart(20.0);
+        assert_eq!(c.start_pitch, 8.0);
     }
 }
 

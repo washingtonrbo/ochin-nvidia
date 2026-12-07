@@ -373,6 +373,15 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    drop(xma);
+    // Pre-allocate every voice's PCM ring buffer now rather than on the audio deadline.
+    let mut pool = lock(&BUFFERS);
+    let limit = counts[4] as usize;
+    pool.limit = limit;
+    pool.kept.reserve(limit);
+    while pool.kept.len() < limit {
+        pool.kept.push(VoiceBuffers::new());
+    }
     S_OK
 }
 
@@ -380,6 +389,13 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            // No voices without contexts: release their pooled buffers outside the lock.
+            let kept = {
+                let mut pool = lock(&BUFFERS);
+                pool.limit = 0;
+                std::mem::take(&mut pool.kept)
+            };
+            drop(kept);
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -536,6 +552,53 @@ impl Xma {
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
+/// A voice's PCM sample buffer, kept from one voice to the next so enabling or
+/// disabling a voice on the audio deadline avoids heap allocations.
+struct VoiceBuffers {
+    pcm: VecDeque<i16>,
+}
+
+/// Room for a frame and a block on their way out, per channel.
+const VOICE_SAMPLES: usize = xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK;
+
+impl VoiceBuffers {
+    fn new() -> VoiceBuffers {
+        VoiceBuffers {
+            pcm: VecDeque::with_capacity(2 * VOICE_SAMPLES),
+        }
+    }
+
+    fn cleared(mut self) -> VoiceBuffers {
+        self.pcm.clear();
+        self
+    }
+}
+
+struct BufferPool {
+    kept: Vec<VoiceBuffers>,
+    limit: usize,
+}
+
+static BUFFERS: Mutex<BufferPool> = Mutex::new(BufferPool {
+    kept: Vec::new(),
+    limit: 0,
+});
+
+fn take_buffers() -> VoiceBuffers {
+    lock(&BUFFERS).kept.pop().unwrap_or_else(VoiceBuffers::new)
+}
+
+fn give_buffers(buffers: VoiceBuffers) {
+    let buffers = buffers.cleared();
+    let mut pool = lock(&BUFFERS);
+    if pool.kept.len() < pool.limit {
+        pool.kept.push(buffers);
+    } else {
+        drop(pool);
+        drop(buffers);
+    }
+}
+
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -594,9 +657,13 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        let VoiceBuffers { pcm } = match slot.take() {
+            Some(old) => VoiceBuffers { pcm: old.pcm }.cleared(),
+            None => take_buffers(),
+        };
         *slot = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -638,6 +705,7 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(VoiceBuffers { pcm: voice.pcm });
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -926,6 +994,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("darner XMA decoder".into())
                 .spawn(move || {
+                    // Fading voices decode to denormal floats otherwise.
+                    super::kernel::console_float_mode();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1794,6 +1864,29 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn the_voice_buffer_pool_is_bounded_and_goes_with_the_contexts() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 3, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert_eq!(lock(&BUFFERS).kept.len(), 3, "made with the contexts");
+        let taken: Vec<VoiceBuffers> = (0..3).map(|_| take_buffers()).collect();
+        assert!(lock(&BUFFERS).kept.is_empty());
+        taken.into_iter().chain([VoiceBuffers::new()]).for_each(give_buffers);
+        assert_eq!(lock(&BUFFERS).kept.len(), 3);
+
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        let pool = lock(&BUFFERS);
+        assert!(pool.kept.is_empty() && pool.limit == 0);
+        drop(pool);
+        give_buffers(VoiceBuffers::new());
+        assert!(lock(&BUFFERS).kept.is_empty());
     }
 }
 

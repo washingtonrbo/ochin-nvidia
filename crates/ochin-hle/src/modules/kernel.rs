@@ -1287,6 +1287,110 @@ pub extern "system" fn SetThreadGroupAffinity(
     ok
 }
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+pub(crate) const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`]: on unless `OCHIN_DENORMALS=keep`.
+pub(crate) fn flush_denormals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("OCHIN_DENORMALS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero as on the console (OCHIN_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
+/// console runs title code. A Windows thread starts with both off, and the
+/// title's audio (reverb tails, filters and voices fading out) then decays
+/// into denormal floats, which the processor handles 10 to 100 times slower.
+pub fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ThreadStart {
+    start: unsafe extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn title_thread_start(raw: *mut c_void) -> u32 {
+    // SAFETY: created by `CreateThread` below via `Box::into_raw`, exclusively for this thread.
+    let ThreadStart { start, parameter } = *unsafe { Box::from_raw(raw.cast::<ThreadStart>()) };
+    console_float_mode();
+    // SAFETY: forwarded from the caller of `CreateThread`.
+    unsafe { start(parameter) }
+}
+
+/// Wraps `kernel32!CreateThread` so every thread the title spawns starts with
+/// [`console_float_mode`] (MXCSR FTZ/DAZ), preventing denormal float slowdown
+/// in audio reverb/filter tails over long sessions.
+#[cfg(windows)]
+pub extern "system" fn CreateThread(
+    attributes: *const c_void,
+    stack: usize,
+    start: *const c_void,
+    parameter: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> *mut c_void {
+    use windows_sys::Win32::System::Threading::CreateThread as HostCreateThread;
+    let (routine, param, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a `LPTHREAD_START_ROUTINE`.
+        let routine = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(
+                start,
+            )
+        };
+        let boxed = Box::into_raw(Box::new(ThreadStart {
+            start: routine,
+            parameter,
+        }));
+        (
+            Some(title_thread_start as unsafe extern "system" fn(*mut c_void) -> u32),
+            boxed.cast::<c_void>(),
+            Some(boxed),
+        )
+    } else if !start.is_null() {
+        // SAFETY: the title passes a `LPTHREAD_START_ROUTINE`.
+        let routine = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(
+                start,
+            )
+        };
+        (Some(routine), parameter, None)
+    } else {
+        (None, parameter, None)
+    };
+    // SAFETY: forwarded to `kernel32!CreateThread`.
+    let thread = unsafe { HostCreateThread(attributes.cast(), stack, routine, param, flags, id) };
+    if thread.is_null()
+        && let Some(boxed) = wrapped
+    {
+        // SAFETY: no thread was created to take ownership of `boxed`.
+        drop(unsafe { Box::from_raw(boxed) });
+    }
+    thread
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -1331,6 +1435,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
+            #[cfg(windows)]
+            hle_export!(CreateThread),
         ],
     }
 }
@@ -2195,5 +2301,50 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn title_threads_flush_denormals() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetExitCodeThread, WaitForSingleObject};
+
+        fn mxcsr() -> u32 {
+            let mut csr = 0u32;
+            // SAFETY: reads this thread's SSE control word.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+            csr
+        }
+
+        extern "system" fn report(out: *mut c_void) -> u32 {
+            let tiny = std::hint::black_box(f32::from_bits(1));
+            // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
+            unsafe {
+                out.cast::<[u32; 2]>()
+                    .write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]);
+            }
+            7
+        }
+
+        let mut seen = [0u32; 2];
+        let thread = CreateThread(
+            std::ptr::null(),
+            0,
+            report as *const c_void,
+            (&raw mut seen).cast(),
+            0,
+            std::ptr::null_mut(),
+        );
+        assert!(!thread.is_null());
+        // SAFETY: valid thread handle created above.
+        unsafe {
+            assert_eq!(WaitForSingleObject(thread, 10_000), 0);
+            let mut exit = 0;
+            assert_ne!(GetExitCodeThread(thread, &mut exit), 0);
+            assert_eq!(exit, 7);
+            CloseHandle(thread);
+        }
+        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+        assert_eq!(seen[1], 0, "the denormal was kept");
     }
 }

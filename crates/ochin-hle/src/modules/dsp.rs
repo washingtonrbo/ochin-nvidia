@@ -228,6 +228,7 @@ impl WorkerPool {
             let handle = std::thread::Builder::new()
                 .name(format!("ochin-dsp-{i}"))
                 .spawn(move || {
+                    super::kernel::console_float_mode();
                     raise_priority();
                     while let Ok(job) = rx.recv() {
                         run_job(job);

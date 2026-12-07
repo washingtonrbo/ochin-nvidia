@@ -549,6 +549,20 @@ impl LoadedImage {
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
+                // Match the console's floating-point mode (MXCSR FTZ/DAZ) on the
+                // title's main thread unless `OCHIN_DENORMALS=keep`.
+                #[cfg(target_arch = "x86_64")]
+                if !std::env::var("OCHIN_DENORMALS")
+                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+                {
+                    let mut csr = 0u32;
+                    // SAFETY: sets FTZ|DAZ (0x8040) on this thread's SSE control word.
+                    unsafe {
+                        std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+                        csr |= 0x8000 | 0x0040;
+                        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+                    }
+                }
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =

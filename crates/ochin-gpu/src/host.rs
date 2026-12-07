@@ -2534,6 +2534,18 @@ const BATCH_SPARES_KEPT: usize = 512;
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
+const KEPT_LATELY: usize = 64;
+const PIPELINES_LATELY: usize = 32;
+
+#[inline]
+fn pipeline_name_tag(name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 1
+}
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -2548,6 +2560,10 @@ pub(crate) struct HostList {
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Lock-free recently-kept COM object pointers (`larp #1731`), cleared on reset.
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
+    /// Lock-free recently-seen pipeline name tags (`larp #1731`), cleared on reset.
+    pipelines_lately: [std::sync::atomic::AtomicU64; PIPELINES_LATELY],
     pub(crate) queries: Mutex<crate::query::Recording>,
     query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -5044,6 +5060,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Deduplication set for `kept` by raw COM pointer (`larp #1731`).
+    kept_ids: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Frame generation snapshots cannot be reused while this list can write them.
     fg_snapshots: Vec<std::sync::Arc<crate::streamline::FgSnapshot>>,
     /// The pipelines and root signatures [`HostList::bind_pipeline`] kept, by address.
@@ -5164,6 +5182,7 @@ impl Deferred {
         self.hoisted_uploads.clear();
         self.upload_bytes = 0;
         self.kept.trim();
+        self.kept_ids.trim();
         self.bound.trim();
         self.refreshed.trim();
         self.gpu_written.trim();
@@ -8751,6 +8770,8 @@ impl Host {
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
+                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; KEPT_LATELY],
+                pipelines_lately: [const { std::sync::atomic::AtomicU64::new(0) }; PIPELINES_LATELY],
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
@@ -12731,6 +12752,9 @@ impl HostList {
         }
         self.recycle_read_backs();
         self.deferred().clear();
+        for kept in &self.kept_lately {
+            kept.store(0, Ordering::Relaxed);
+        }
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
@@ -12742,6 +12766,9 @@ impl HostList {
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for p in &self.pipelines_lately {
+            p.store(0, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -13820,6 +13847,11 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        let tag = pipeline_name_tag(name);
+        let slot = &self.pipelines_lately[((tag >> 1) as usize) & (PIPELINES_LATELY - 1)];
+        if slot.load(Ordering::Relaxed) == tag {
+            return;
+        }
         {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             // The names only feed slow-submission warnings (which print a
@@ -13830,6 +13862,7 @@ impl HostList {
             if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }
+            slot.store(tag, Ordering::Relaxed);
         }
     }
 
@@ -14515,9 +14548,21 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
-        if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+        let raw = object.as_raw() as usize;
+        if raw == 0 {
+            return;
         }
+        let slot = &self.kept_lately[((raw >> 5) ^ (raw >> 11)) & (KEPT_LATELY - 1)];
+        if slot.load(Ordering::Relaxed) == raw {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(raw)
+            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        slot.store(raw, Ordering::Relaxed);
     }
 
     pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
@@ -23536,6 +23581,16 @@ mod vram_sampler_tests {
         assert_eq!(sampler.ticks.load(Ordering::Relaxed), 2);
         assert_eq!(sampler.read(1_600), None);
         assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn pipeline_name_tag_is_nonzero_and_distinguishes_names() {
+        let t1 = pipeline_name_tag("pso_gbuffer_main");
+        let t2 = pipeline_name_tag("pso_shadow_main");
+        assert_ne!(t1, 0);
+        assert_ne!(t2, 0);
+        assert_ne!(t1, t2);
+        assert_eq!(t1, pipeline_name_tag("pso_gbuffer_main"));
     }
 }
 

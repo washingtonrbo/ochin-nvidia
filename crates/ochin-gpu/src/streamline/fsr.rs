@@ -887,7 +887,7 @@ pub(crate) fn before_present(
             render_size: camera.render.into(),
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
-            frame_time_delta: inputs.frame_ms,
+            frame_time_delta: smooth_frame_ms(inputs.frame_ms, camera.reset),
             reset: camera.reset || (live.ml.is_some() && live.reset_history),
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
@@ -1185,6 +1185,51 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
     })
 }
 
+/// Rolling mean-of-8 frame-time pacer for FSR Frame Generation (`ReVIctory #331` /
+/// `bogdy v1.4`), smoothing frame-to-frame jitter while resetting across long pauses.
+struct FramePacer {
+    ring: [f32; 8],
+    len: usize,
+    pos: usize,
+}
+
+impl FramePacer {
+    const fn new() -> Self {
+        Self {
+            ring: [0.0; 8],
+            len: 0,
+            pos: 0,
+        }
+    }
+
+    fn push(&mut self, raw_ms: f32, reset: bool) -> f32 {
+        if reset || !raw_ms.is_finite() || raw_ms > 500.0 {
+            self.len = 0;
+            self.pos = 0;
+        }
+        let clamped = if raw_ms.is_finite() {
+            raw_ms.clamp(4.0, 100.0)
+        } else {
+            16.67
+        };
+        self.ring[self.pos] = clamped;
+        self.pos = (self.pos + 1) % self.ring.len();
+        if self.len < self.ring.len() {
+            self.len += 1;
+        }
+        let sum: f32 = self.ring[..self.len].iter().sum();
+        sum / self.len as f32
+    }
+}
+
+fn smooth_frame_ms(raw_ms: f32, reset: bool) -> f32 {
+    static PACER: std::sync::Mutex<FramePacer> = std::sync::Mutex::new(FramePacer::new());
+    PACER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(raw_ms, reset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,6 +1258,19 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+    }
+
+    #[test]
+    fn frame_pacer_smooths_over_eight_samples_and_resets_on_pause() {
+        let mut p = FramePacer::new();
+        assert!((p.push(20.0, false) - 20.0).abs() < 1e-4);
+        assert!((p.push(40.0, false) - 30.0).abs() < 1e-4);
+        assert!((p.push(1.0, false) - (20.0 + 40.0 + 4.0) / 3.0).abs() < 1e-3);
+        assert!((p.push(600.0, false) - 100.0).abs() < 1e-4);
+        for _ in 0..8 {
+            p.push(33.3, false);
+        }
+        assert!((p.push(33.3, false) - 33.3).abs() < 1e-3);
     }
 
     fn facts(dlss: bool, dlss_fg_supported: bool, fsr_loaded: bool, _series_s: bool) -> super::super::Facts {

@@ -155,6 +155,12 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host always sets to 0:
+/// added to every other user-data `cbufferLoadLegacy` row in graphics stages
+/// on NVIDIA hosts to work around an NVIDIA driver bug where constant-row
+/// user-data reads in mesh-shader pipelines return stale words from an earlier
+/// draw (`larp #2811`).
+pub const USER_ZERO: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -463,7 +469,10 @@ impl Shader {
     /// Read a dword from the constants the host binds for the whole shader.
     /// The entry block dominates all uses, including those behind stores
     /// (`lobomfz/VIctory-xmem` PR #231, GPL-3.0).
-    pub(crate) fn user_word(&mut self, index: u32) -> V {
+    /// A user-data dword: `row_offset` (if `Some(z)`, a host-provided zero
+    /// dword) is added to the cbuffer row index so NVIDIA's graphics-stage
+    /// driver does not serve stale constant-row user data (`USER_ZERO`).
+    pub(crate) fn user_word_at(&mut self, index: u32, row_offset: Option<V>) -> V {
         self.user_data = self.user_data.max(index + 1);
         let (row, column) = (index / 4, (index % 4) as usize);
         if let Some((value, words)) = self.user_rows.get_mut(&row) {
@@ -479,6 +488,10 @@ impl Shader {
             }
         };
         let row_index = self.m.i32(row);
+        let row_index = match row_offset {
+            Some(z) => self.m.bin(self.entry, super::bitcode::Bin::Add, row_index, z),
+            None => row_index,
+        };
         let value = self.op(
             self.entry,
             "cbufferLoadLegacy.i32",

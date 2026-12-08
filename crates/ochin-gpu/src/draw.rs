@@ -788,6 +788,10 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// Host-side vertex/index buffer views last emitted onto the active host
+    /// command list (`larp #3726`), avoiding redundant `IASetVertexBuffers` /
+    /// `IASetIndexBuffer` calls when host GPU views did not change.
+    host_input: HostInputViews,
     /// The host list (its address) and its epoch the tracking above is valid
     /// for. Another list, or the same list once its `HostList::reset` gave it
     /// a new epoch, has none of what the tracking says bound: a change here
@@ -861,6 +865,59 @@ impl Drop for State {
             SharedTables::let_go(heap, id, first, true);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct HostInputViews {
+    vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    vertex_count: u8,
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
+}
+
+impl Default for HostInputViews {
+    fn default() -> Self {
+        Self {
+            vertex: [D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: 0,
+                SizeInBytes: 0,
+                StrideInBytes: 0,
+            }; 32],
+            vertex_count: 0,
+            index: None,
+        }
+    }
+}
+
+impl HostInputViews {
+    fn clear(&mut self) {
+        self.vertex_count = 0;
+        self.index = None;
+    }
+}
+
+#[inline]
+fn vertex_views_match(
+    bound: &[D3D12_VERTEX_BUFFER_VIEW],
+    bound_count: u8,
+    next: &[D3D12_VERTEX_BUFFER_VIEW],
+) -> bool {
+    if next.len() > usize::from(bound_count) || next.len() > bound.len() {
+        return false;
+    }
+    bound[..next.len()].iter().zip(next).all(|(a, b)| {
+        a.BufferLocation == b.BufferLocation
+            && a.SizeInBytes == b.SizeInBytes
+            && a.StrideInBytes == b.StrideInBytes
+    })
+}
+
+#[inline]
+fn index_view_match(bound: Option<D3D12_INDEX_BUFFER_VIEW>, next: D3D12_INDEX_BUFFER_VIEW) -> bool {
+    bound.is_some_and(|a| {
+        a.BufferLocation == next.BufferLocation
+            && a.SizeInBytes == next.SizeInBytes
+            && a.Format == next.Format
+    })
 }
 
 impl State {
@@ -2245,6 +2302,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_input.clear();
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2295,6 +2353,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_input.clear();
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2619,6 +2678,7 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_input.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2689,6 +2749,10 @@ impl State {
         }
         if kind == ochin_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask().unwrap_or(0xf);
+        }
+        // Added to every other user-data row in NVIDIA graphics stages (`larp #2811`).
+        if kind == ochin_shader::emit::USER_ZERO {
+            return 0;
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == ochin_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2906,6 +2970,7 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
+            self.host_input.clear();
         }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
@@ -2954,11 +3019,19 @@ impl State {
                 StrideInBytes: v.stride,
             };
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
+        let emit_vb = count > 0
+            && !vertex_views_match(
+                &self.host_input.vertex,
+                self.host_input.vertex_count,
+                &views[..count],
+            );
+        if emit_vb {
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
+            self.host_input.vertex[..count].copy_from_slice(&views[..count]);
+            self.host_input.vertex_count = count as u8;
         }
         if indexed {
             let v = self.index;
@@ -2971,8 +3044,11 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !index_view_match(self.host_input.index, view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_input.index = Some(view);
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
@@ -7107,7 +7183,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -7158,6 +7234,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.host_input.vertex_count = 0;
         }
         true
     }

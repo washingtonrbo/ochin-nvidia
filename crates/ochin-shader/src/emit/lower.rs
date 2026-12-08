@@ -457,6 +457,9 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and re-entrancy guard.
+    user_zero: Option<V>,
+    user_zero_loading: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -1069,9 +1072,40 @@ pub fn set_host_rdna(on: bool) {
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on NVIDIA hardware
-/// ([`super::host_float`]: native hardware float forms checked on RTX GPUs).
+/// ([`super::host_float`]: native hardware float forms checked on RTX GPUs,
+/// plus [`super::shader::USER_ZERO`] on graphics stages).
 pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows:
+/// on NVIDIA, in graphics stages (`super::shader::USER_ZERO`).
+fn user_zero_wanted(stage: HwStage) -> bool {
+    host_nvidia() && stage != HwStage::Cs
+}
+
+/// Optional ceiling on ray extent in BVH node tests (`OCHIN_RAY_EXTENT_MAX`,
+/// positive finite f32; unset or <= 0: no ceiling), returned as f32 bits (0 = none).
+pub fn ray_extent_max() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_ray_extent_max(std::env::var("OCHIN_RAY_EXTENT_MAX").ok().as_deref()))
+}
+
+pub fn parse_ray_extent_max(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, f32::to_bits)
+}
+
+pub fn ray_extent_max_key() -> Option<u32> {
+    let bits = ray_extent_max();
+    (bits != 0).then_some(bits)
 }
 
 #[cfg(test)]
@@ -1818,6 +1852,8 @@ impl<'a> Lower<'a> {
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_reads: BTreeMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -3284,7 +3320,26 @@ impl<'a> Lower<'a> {
                 dword,
             },
         );
-        Val::I32(self.s.user_word(index))
+        Val::I32(self.read_user_word(index))
+    }
+
+    fn read_user_word(&mut self, index: u32) -> V {
+        let zero = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            None
+        } else {
+            let z = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            Some(z)
+        };
+        self.s.user_word_at(index, zero)
     }
 
     /// The user-data index that is dword 0 of the host's user data: 0, or
@@ -3336,7 +3391,7 @@ impl<'a> Lower<'a> {
                 index
             }
         };
-        self.s.user_word(index)
+        self.read_user_word(index)
     }
 
     /// Whether some instruction reads `v` as a number (or may, through a

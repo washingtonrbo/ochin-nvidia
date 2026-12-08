@@ -237,8 +237,17 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_float(v))
             .collect();
+        // `OCHIN_RAY_EXTENT_MAX` (VIctory-xmem #711 / ReVIctory #325): optional
+        // ceiling on ray extent (`dx.op.binary` FMin 36) to cut worst-case hitch frames.
+        let extent = match super::ray_extent_max() {
+            0 => f[0],
+            bits => {
+                let ceiling = self.s.m.f32(bits);
+                self.binary(36, f[0], ceiling)
+            }
+        };
         let ray = Ray {
-            extent: f[0],
+            extent,
             origin: [f[1], f[2], f[3]],
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],

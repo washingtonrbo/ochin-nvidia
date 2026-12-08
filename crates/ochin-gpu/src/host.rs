@@ -12481,6 +12481,21 @@ impl Host {
     }
 }
 
+// No array, mip, stencil plane, MSAA, read-only DSV or uncertain view.
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0
+        && d.Height != 0
+        && d.DepthOrArraySize == 1
+        && d.MipLevels == 1
+        && d.SampleDesc.Count == 1
+        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        && matches!((d.Format.0, v.Format.0), (53, 55) | (39, 40) | (55, 55) | (40, 40))
+        // SAFETY: the exact discriminant was checked above.
+        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+}
+
 impl HostList {
     /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
     /// enhanced barriers of `OCHIN_NARROW_BARRIERS` and of the placed copies
@@ -13305,6 +13320,30 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// The caller records a full depth clear immediately after this use.
+    /// Skips the dead twin-to-depth copy for an exact full single-plane clear (`VIctory-xmem #838`).
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
+    }
+
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(&ID3D12Resource, Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, u32, f32, u32)>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin. For non-UAV
         // depth draws, skip lazy twin allocation if no UAV has ever needed one.
@@ -13330,11 +13369,38 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission nor another copy.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+                self.bump_state_epoch();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        let overwrites = || {
+            CLEAR
+                && overwrite.is_some_and(|(texture, view, flags, z, count)| {
+                    flags == 1
+                        && count == 0
+                        && (0.0..=1.0).contains(&z)
+                        && view.is_some_and(|view| {
+                            texture.as_raw() == depth.texture.as_raw()
+                                && twin.plane.is_none()
+                                && twin.through.is_none()
+                                // SAFETY: `texture` is a live D3D12 resource.
+                                && full_depth_view(&unsafe { texture.GetDesc() }, view)
+                        })
+                })
+        };
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };

@@ -242,6 +242,10 @@ fn build() -> [u8; 32] {
         hash.update(b"OCHIN_PARTICLE_KNEE");
         hash.update(&knee.to_bits().to_le_bytes());
     }
+    if let Some(bits) = ochin_shader::emit::ray_extent_max_key() {
+        hash.update(b"OCHIN_RAY_EXTENT_MAX=");
+        hash.update(&bits.to_le_bytes());
+    }
     for value in ochin_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

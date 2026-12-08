@@ -1148,9 +1148,11 @@ fn note_asked_processors(thread: *mut c_void, mask: usize) {
 fn place_again(switch: &str, spread: bool) {
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows_sys::Win32::System::Threading::SetThreadGroupAffinity as host_set;
-    if switch != "OCHIN_TITLE_SLOW_SPREAD" {
-        return;
-    }
+    let spread = match switch {
+        "OCHIN_TITLE_SLOW_SPREAD" => spread,
+        "OCHIN_PLACE_OURS" => title_slow_spread(),
+        _ => return,
+    };
     let Some((order, fast)) = fast_first() else {
         return;
     };
@@ -1158,7 +1160,7 @@ fn place_again(switch: &str, spread: bool) {
     let mut placed = 0;
     let mut given = Vec::new();
     for &(_, thread, mask) in asked.iter() {
-        let mapped = if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) };
+        let mapped = off_submit_core(if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) });
         if mapped == 0 {
             continue;
         }
@@ -1167,7 +1169,13 @@ fn place_again(switch: &str, spread: bool) {
         placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
         given.push(mapped);
     }
-    tracing::info!(spread, threads = asked.len(), placed, "the title's threads placed again (OCHIN_TITLE_SLOW_SPREAD)");
+    tracing::info!(
+        spread,
+        kept_off = format_args!("{:#x}", ochin_gpu::submit_free_core()),
+        threads = asked.len(),
+        placed,
+        "the title's threads placed again (OCHIN_TITLE_SLOW_SPREAD, OCHIN_PLACE_OURS)"
+    );
     drop(asked);
     // Ours placed again beside them.
     ochin_gpu::title_affinities_again(&given);
@@ -1199,6 +1207,15 @@ fn spread_mask(mask: usize, order: &[u8], fast: usize) -> usize {
         };
     }
     out
+}
+
+/// `mask` without the dedicated fast core kept for the submitting thread
+/// (`ochin_gpu::submit_free_core`, `VIctory-SandBar #60`), unless that would
+/// leave the mask empty.
+#[cfg(windows)]
+fn off_submit_core(mask: usize) -> usize {
+    let off = ochin_gpu::submit_free_core();
+    if mask & !off != 0 { mask & !off } else { mask }
 }
 
 /// The title's processor mask with its processor `i` taken as the `i`-th of
@@ -1254,11 +1271,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     if asked.Group == 0
         && let Some((order, fast)) = fast_first()
     {
-        let mapped = if title_slow_spread() {
+        let mapped = off_submit_core(if title_slow_spread() {
             spread_mask(asked.Mask, order, fast)
         } else {
             remap_mask(asked.Mask, order)
-        };
+        });
         static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && !said.contains(&asked.Mask) {

@@ -278,7 +278,7 @@ try {
             "--set", "OCHIN_POOL_SMALL=1",
             "--set", "OCHIN_TEX_COMPACT=1",
             "--set", "OCHIN_STEADY=0",
-            "--set", "OCHIN_TITLE_AFFINITY=free",
+            "--set", "OCHIN_TITLE_AFFINITY=fast",
             "--set", "OCHIN_WINDOWS_BAR_MB=512",
             "--set", "OCHIN_WINDOWS_BAR_PERCENT=85",
             "--set", "OCHIN_TEXTURE_SOFT_MB=2200",

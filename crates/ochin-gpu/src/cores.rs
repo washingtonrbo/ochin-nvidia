@@ -763,6 +763,48 @@ fn placing() -> bool {
     enabled && !placed
 }
 
+/// The logical processors of one fast core (both SMT siblings, the last fast
+/// core) that `ochin-hle` keeps the title's threads off, so that [`decide`]
+/// finds that core free and gives it to the submitting thread alone
+/// (`VIctory-SandBar #60`).
+pub fn submit_free_core() -> usize {
+    if placing() {
+        free_core_mask(Machine::here())
+    } else {
+        0
+    }
+}
+
+/// How many of its processors the title pins its threads to (0..13).
+const TITLE_PROCESSORS: u32 = 14;
+
+/// The last fast core's logical processors where the title's processors cover
+/// every fast one (`<= 14` fast LPs) and there are at least 4 fast cores so the
+/// title keeps at least 3; 0 otherwise.
+fn free_core_mask(m: &Machine) -> usize {
+    let fast = m.fast();
+    let mut cores: Vec<u8> = m
+        .lps
+        .iter()
+        .filter(|l| l.bit() & fast != 0)
+        .map(|l| l.core)
+        .collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if fast.count_ones() > TITLE_PROCESSORS || cores.len() < 4 {
+        return 0;
+    }
+    let Some(last) = m
+        .lps
+        .iter()
+        .filter(|l| l.bit() & fast != 0)
+        .max_by_key(|l| l.lp)
+    else {
+        return 0;
+    };
+    m.core(last.core) as usize
+}
+
 /// A title thread whose group-0 processor mask was set through `ochin-hle`.
 struct TitlePin {
     tid: u32,
@@ -1593,5 +1635,18 @@ mod tests {
         let one = began.elapsed().as_secs_f64() * 1e3;
         let on = RAN_ON.load(Ordering::Relaxed);
         println!("{threads} busy threads, on logical processors {on:#x}: {rate:.0} passes a second; one more thread: 256 passes in {one:.1} ms");
+    }
+
+    #[test]
+    fn with_the_title_on_every_fast_core_one_is_kept_free_for_the_submitting_thread() {
+        // 4 fast cores (0-7) + 8 slow cores (8-23), SMT: keeps 6-7 (0xc0) free.
+        let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 8 * MB]);
+        assert_eq!(free_core_mask(&m), 0xc0);
+        // 6 fast cores with SMT (12 LPs, e.g. i5-13450HX P-cores): keeps last P-core (0xc00) free.
+        assert_eq!(free_core_mask(&machine(6, 2, |_| 0, |_| 0, &[32 * MB])), 0xc00);
+        // 8 fast cores with SMT (16 LPs): title's 0-13 already leave 14-15 free.
+        assert_eq!(free_core_mask(&machine(8, 2, |_| 0, |_| 0, &[32 * MB])), 0);
+        // 3 fast cores: too few to reserve one.
+        assert_eq!(free_core_mask(&machine(10, 2, |c| u8::from(c < 3), |_| 0, &[8 * MB])), 0);
     }
 }

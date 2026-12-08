@@ -235,7 +235,7 @@ OCHIN_MENU_SETTINGS_VERSION=2
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
-$env:OCHIN_LOG = "warn"
+$env:OCHIN_LOG = "info"
 $Exe = (Resolve-Path $Exe).Path
 $Game = (Resolve-Path $Game).Path
 
@@ -263,6 +263,8 @@ try {
             "--set", "OCHIN_NARROW_BARRIERS=1",
             "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_THIN_SPLIT=1",
+            "--set", "OCHIN_THIN_THREADS=6",
+            "--set", "OCHIN_MAP_THREADS=4",
             "--set", "OCHIN_GPU_DETILE=1",
             "--set", "OCHIN_BCPACK_FAST=1",
             "--set", "OCHIN_PROCESS_MEMORY=0",
@@ -276,7 +278,7 @@ try {
             "--set", "OCHIN_POOL_SMALL=1",
             "--set", "OCHIN_TEX_COMPACT=1",
             "--set", "OCHIN_STEADY=0",
-            "--set", "OCHIN_TITLE_AFFINITY=fast",
+            "--set", "OCHIN_TITLE_AFFINITY=free",
             "--set", "OCHIN_WINDOWS_BAR_MB=512",
             "--set", "OCHIN_WINDOWS_BAR_PERCENT=85",
             "--set", "OCHIN_TEXTURE_SOFT_MB=2200",

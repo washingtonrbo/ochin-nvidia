@@ -6377,15 +6377,18 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
+        // SAFETY: a slot of our shader-visible heap; write directly to skip staging CopyDescriptorsSimple.
         unsafe {
             host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+                .CreateConstantBufferView(Some(&desc), self.cpu(index))
         };
-        self.put(index);
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
+        let has_twin = desc.SizeInBytes > 0 && (index as usize) < self.twins.len();
+        if has_twin {
             let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6400,14 +6403,68 @@ impl HostHeap {
                     },
                 },
             };
-            // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            // SAFETY: as above, written directly into the raw-twin slot of our shader-visible heap.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index))
+            };
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get((self.raw + index) as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin(index);
         }
-        self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+    }
+
+    /// Fast path for [`HostHeap::constant_raw_at`] (`ReVIctory #316`): uses cached
+    /// `(offset, width)` from [`crate::shadow::Shadow`], writes CBV + raw-twin
+    /// descriptors directly into the shader-visible heap (skipping staging
+    /// `CopyDescriptorsSimple` and COM `GetGPUVirtualAddress`/`GetDesc` calls),
+    /// and reuses `keep_ref` to avoid redundant COM `AddRef`/`Release`.
+    pub(crate) fn constant_raw_at_fast(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        offset: u64,
+        width: u64,
+        size: u32,
+    ) -> bool {
+        let Some(host) = host() else { return false };
+        if self.sampler || (index as usize) >= self.twins.len() {
+            return false;
+        }
+        let base = gpu.wrapping_sub(offset);
+        let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
+            return false;
+        };
+        // SAFETY: valid CPU handles of our shader-visible heap; ranges lie in `buffer`.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&cbv), self.cpu(index));
+            host.device
+                .CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index));
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = crate::host::coarse_ms() as u32;
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(written) = self.written.get((self.raw + index) as usize) {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        self.write_stride(index, 0);
+        self.keep_ref(index, Some(buffer));
+        true
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -6417,6 +6474,7 @@ impl HostHeap {
     /// constant buffer view of them where that can be (on 256 bytes), else a
     /// null one. Whether the twin was made (`false`: the caller copies the
     /// bytes as before).
+    #[allow(dead_code)]
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
         let Some(twin) = self.twin(index) else { return false };

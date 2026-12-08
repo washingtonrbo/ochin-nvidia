@@ -6885,7 +6885,14 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    if host.constant_raw_at_fast(
+                                        index,
+                                        &shadow.buffer,
+                                        shadow.gpu(address),
+                                        shadow.offset(address),
+                                        shadow.width(),
+                                        size,
+                                    ) {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }

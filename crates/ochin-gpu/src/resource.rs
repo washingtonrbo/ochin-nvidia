@@ -4550,7 +4550,9 @@ pub(crate) fn let_go_idle() {
     }
     let began = std::time::Instant::now();
     const PART: usize = 8192;
-    const MAX_SWEEP_US: u128 = 4_000;
+    // Allow a larger emergency sweep budget when draining under VRAM pressure (`most != u64::MAX`)
+    // and require at least one eviction before time-capping so 6 GB cards never stall on empty sweeps.
+    let max_sweep_us: u128 = if most != u64::MAX { 10_000 } else { 4_000 };
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("OCHIN_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
@@ -4601,7 +4603,8 @@ pub(crate) fn let_go_idle() {
         if !full_scan && most == u64::MAX {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
-        if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
+        let can_time_cap = if most != u64::MAX { went > 0 } else { true };
+        if !full_scan && can_time_cap && (looked & 255) == 0 && began.elapsed().as_micros() >= max_sweep_us {
             if most == u64::MAX {
                 FROM.store(at + 1, Relaxed);
             }

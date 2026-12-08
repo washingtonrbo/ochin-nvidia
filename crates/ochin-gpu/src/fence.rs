@@ -152,8 +152,16 @@ extern "system" fn completed_called(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
+    // Lock-free Acquire fast path: already reached, no mutex needed.
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
+        drop(waiters);
         if !event.is_null() {
             set_event(event as usize);
         }
@@ -266,16 +274,32 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-        }
-        !reached
-    });
-    drop(waiters);
+    let mut ready_inline = [0usize; 8];
+    let mut ready_count = 0usize;
+    let mut ready_extra: Vec<usize> = Vec::new();
+    {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        fence.value.store(value, Ordering::Release);
+        waiters.retain(|&(wanted, event)| {
+            let reached = wanted <= value;
+            if reached {
+                if ready_count < ready_inline.len() {
+                    ready_inline[ready_count] = event;
+                    ready_count += 1;
+                } else {
+                    ready_extra.push(event);
+                }
+            }
+            !reached
+        });
+    }
+    // Signal Win32 events outside `fence.waiters` to avoid holding the lock across kernel calls.
+    for &event in &ready_inline[..ready_count] {
+        set_event(event);
+    }
+    for event in ready_extra {
+        set_event(event);
+    }
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
@@ -287,25 +311,41 @@ pub(crate) fn set(this: This, value: u64) {
 /// console hands out its address), the events waiting for what the fence
 /// holds now are set, as a signal sets them.
 pub(crate) fn written(at: usize, bytes: usize) {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
-        return;
-    };
-    if start + size_of::<u64>() <= at {
-        return;
-    }
-    // SAFETY: a live fence: one being dropped is taken off the list first,
-    // under the lock held here.
-    let fence = unsafe { &*(fence as *const Fence) };
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    let value = fence.value.load(Ordering::Acquire);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
+    let mut ready_inline = [0usize; 8];
+    let mut ready_count = 0usize;
+    let mut ready_extra: Vec<usize> = Vec::new();
+    {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
+            return;
+        };
+        if start + size_of::<u64>() <= at {
+            return;
         }
-        !reached
-    });
+        // SAFETY: a live fence: one being dropped is taken off the list first,
+        // under the lock held here.
+        let fence = unsafe { &*(fence as *const Fence) };
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let value = fence.value.load(Ordering::Acquire);
+        waiters.retain(|&(wanted, event)| {
+            let reached = wanted <= value;
+            if reached {
+                if ready_count < ready_inline.len() {
+                    ready_inline[ready_count] = event;
+                    ready_count += 1;
+                } else {
+                    ready_extra.push(event);
+                }
+            }
+            !reached
+        });
+    }
+    for &event in &ready_inline[..ready_count] {
+        set_event(event);
+    }
+    for event in ready_extra {
+        set_event(event);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");

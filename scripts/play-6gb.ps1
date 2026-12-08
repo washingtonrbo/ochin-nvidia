@@ -277,8 +277,11 @@ try {
             "--set", "OCHIN_POOL_SMALL=1",
             "--set", "OCHIN_TEX_COMPACT=1",
             "--set", "OCHIN_STEADY=0",
-            "--set", "OCHIN_WINDOWS_BAR_MB=1024",
-            "--set", "OCHIN_WINDOWS_BAR_PERCENT=88",
+            "--set", "OCHIN_TITLE_AFFINITY=fast",
+            "--set", "OCHIN_WINDOWS_BAR_MB=512",
+            "--set", "OCHIN_WINDOWS_BAR_PERCENT=85",
+            "--set", "OCHIN_TEXTURE_SOFT_MB=2200",
+            "--set", "OCHIN_TEX_PARK_LESS_MB=1800",
             "--set", "OCHIN_FAST_MATH=1",
             # Fixed DirectStorage decoded cache: no dynamic growth to 4 GiB on 6 GB cards
             # (city run lost ~30 GB of commit and the driver failed a list close with E_OUTOFMEMORY).
@@ -290,14 +293,16 @@ try {
             $playArgs += @("--set", "OCHIN_MEMORY_FLOOR_MB=0")
         }
         if ($CityBoost) {
-            # Engine-level draw-call & shadow-cascade reduction (ReVIctory #234)
+            # Engine-level draw-call & shadow-cascade reduction (ReVIctory #234) + CPU reverb bypass
             $playArgs += @(
                 "--set", "OCHIN_SHADOW_CASCADES=2",
                 "--set", "OCHIN_LOW_SHADOWS=1024",
                 "--set", "OCHIN_LOW_VOLUMETRIC=1",
                 "--set", "OCHIN_TREE_TESS=0",
                 "--set", "OCHIN_WORLD_DIST_SCALE=0.65",
-                "--set", "OCHIN_SMALL_CULL=1.5"
+                "--set", "OCHIN_SMALL_CULL=1.5",
+                "--set", "OCHIN_LOD_SCALE=0.75",
+                "--set", "OCHIN_DSP_CONVOLVE=0"
             )
         }
         if ($Console -eq "series-s") {

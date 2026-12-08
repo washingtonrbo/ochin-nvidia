@@ -237,6 +237,8 @@ OCHIN_MENU_FRAMEGEN=2
 OCHIN_MENU_FG_TYPE=fsr
 OCHIN_MENU_FPS=1000
 OCHIN_MENU_SETTINGS_VERSION=2
+OCHIN_MNK=1
+OCHIN_NATIVE_MOUSE=1
 "@
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
@@ -276,6 +278,8 @@ try {
             "--set", "OCHIN_ASK_FAST=1",
             "--set", "OCHIN_LAZY_BACK=1",
             "--set", "OCHIN_FG_PACE=20",
+            "--set", "OCHIN_MNK=1",
+            "--set", "OCHIN_NATIVE_MOUSE=1",
             "--set", "OCHIN_PROCESS_MEMORY=0",
             "--set", "OCHIN_AMBIENT_AIR=$ambientAirVal",
             "--set", "OCHIN_AMBIENT_AIR_PROBES=$airProbesVal",

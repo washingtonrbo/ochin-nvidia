@@ -275,6 +275,7 @@ try {
             "--set", "OCHIN_SEND_ONEPASS=1",
             "--set", "OCHIN_ASK_FAST=1",
             "--set", "OCHIN_LAZY_BACK=1",
+            "--set", "OCHIN_FG_PACE=20",
             "--set", "OCHIN_PROCESS_MEMORY=0",
             "--set", "OCHIN_AMBIENT_AIR=$ambientAirVal",
             "--set", "OCHIN_AMBIENT_AIR_PROBES=$airProbesVal",

@@ -24,6 +24,11 @@ param(
     [string]$Log = "$env:TEMP\ochin-nvidia-6gb.log"
 )
 
+if (-not $Exe) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $Exe = Join-Path (Split-Path -Parent $scriptDir) "target\release\ochin-nvidia.exe"
+}
+
 foreach ($v in "OCHIN_CAPTURE", "OCHIN_CAPTURE_FRAMES", "OCHIN_DUMP_TARGETS", "OCHIN_LEVELS_ON_DEMAND") {
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
@@ -236,10 +241,6 @@ OCHIN_MENU_SETTINGS_VERSION=2
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
 $env:OCHIN_LOG = "info"
-if (-not $Exe) {
-    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-    $Exe = Join-Path (Split-Path -Parent $scriptDir) "target\release\ochin-nvidia.exe"
-}
 $Exe = (Resolve-Path $Exe).Path
 $Game = (Resolve-Path $Game).Path
 

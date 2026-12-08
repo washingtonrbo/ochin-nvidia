@@ -829,6 +829,71 @@ impl Module {
         }
     }
 
+    /// Whether `v` (already finite) is guaranteed `>= 0.0` (exact, no approximations).
+    fn exact_nonneg(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite() && k >= 0.0;
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Add, a, b) => {
+                self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                (self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth))
+                    || (*a == *b && self.bounded(*a, depth).is_some())
+            }
+            Op::Select(_, a, b) => {
+                self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|&op| self.int_k(op)) else {
+                    return false;
+                };
+                match (code, &args[1..]) {
+                    (7, [_]) => true,
+                    (6 | 22, [x]) => self.bounded(*x, depth).is_some(),
+                    (21, [x]) => self.bounded(*x, depth).is_some_and(|e| e <= 6.0),
+                    (24, [x]) => self.bounded(*x, depth).is_some() && self.exact_nonneg(*x, depth),
+                    (26..=29, [x]) => self.exact_nonneg(*x, depth),
+                    (35, [a, b]) => {
+                        (self.exact_nonneg(*a, depth) && self.bounded(*b, depth).is_some())
+                            || (self.exact_nonneg(*b, depth) && self.bounded(*a, depth).is_some())
+                    }
+                    (36, [a, b]) => {
+                        if self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth) {
+                            return true;
+                        }
+                        for (inner, hi_v) in [(*a, *b), (*b, *a)] {
+                            if self.float_k(hi_v).is_some_and(|k| k.is_finite() && k >= 0.0)
+                                && let V::Inst(ji) = inner
+                                && let Op::Call(_, iargs) = &self.insts[ji as usize].op
+                                && let [iop, ia, ib] = iargs.as_slice()
+                                && self.int_k(*iop) == Some((32, 35))
+                                && (self.float_k(*ia).is_some_and(|k| k.is_finite() && k >= 0.0)
+                                    || self.float_k(*ib).is_some_and(|k| k.is_finite() && k >= 0.0))
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    }
+                    (46, [a, b, c]) => {
+                        self.exact_nonneg(*c, depth)
+                            && ((*a == *b && self.bounded(*a, depth).is_some())
+                                || (self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth)))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `v` is taken as a number and no infinity: [`Self::bounded`], or (
     /// `OCHIN_LEGACY_FINITE` bits) a value read from a constant buffer (1), a texture (2) or
     /// a buffer (4), with 8 the sums, products, selects, minima and maxima of such values
@@ -1820,24 +1885,40 @@ impl Module {
                 }
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
+                if let (Some(x), Some(y)) = (self.float_k(a), self.float_k(b)) {
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                // Exact magnitude bound: if `x` is finite with `|x| <= 2^e < |k|`
+                // (`k != 0`), then `x < k` (for `k > 0`) or `x > k` (for `k < 0`)
+                // strictly, folding `v_cvt_i32_f32`/`v_cvt_u32_f32` overflow checks.
+                let (x, k, eff_p) = if let Some(k) = self.float_k(b) {
+                    (a, k, p)
                 } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    let k = self.float_k(a)?;
+                    let sw = (p & 9) | ((p & 2) << 1) | ((p & 4) >> 1);
+                    (b, k, sw)
                 };
-                Some(self.bool(holds))
+                if k.is_finite()
+                    && k != 0.0
+                    && let Some(e) = self.bounded(x, 8)
+                    && 2.0f32.powf(e) < k.abs()
+                {
+                    let holds = if k > 0.0 {
+                        (eff_p & 4) != 0
+                    } else {
+                        (eff_p & 2) != 0
+                    };
+                    return Some(self.bool(holds));
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -2039,6 +2120,30 @@ impl Module {
                         }
                         None
                     }
+                    Cast::FpToUi => {
+                        if let V::Inst(xi) = x
+                            && let Op::Call(f, ref args) = self.insts[xi as usize].op
+                            && self.funcs[f as usize].name == "dx.op.binary.f32"
+                            && let [op_v, a, b] = args.as_slice()
+                            && self.int_k(*op_v) == Some((32, 35))
+                        {
+                            let inner = if self.float_k(*b) == Some(0.0) {
+                                Some(*a)
+                            } else if self.float_k(*a) == Some(0.0) {
+                                Some(*b)
+                            } else {
+                                None
+                            };
+                            if let Some(src) = inner
+                                && self.bounded(src, 8).is_some()
+                                && self.exact_nonneg(src, 8)
+                            {
+                                self.insts[i as usize].op = Op::Cast(Cast::FpToUi, src);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -2057,23 +2162,55 @@ impl Module {
                 };
                 let name = self.funcs[f as usize].name.as_str();
                 let (_, code) = args.first().and_then(|&v| self.int_k(v))?;
+                let mut rewrite_arg1 = None;
                 if name == "dx.op.unary.f32"
                     && code == 7
                     && let [_, x] = args.as_slice()
                     && let V::Inst(j) = *x
                     && let Op::Call(f2, ref a2) = self.insts[j as usize].op
-                    && self.funcs[f2 as usize].name == "dx.op.unary.f32"
-                    && a2.len() == 2
-                    && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == 7)
                 {
-                    return Some(*x);
+                    if self.funcs[f2 as usize].name == "dx.op.unary.f32"
+                        && a2.len() == 2
+                        && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == 7)
+                    {
+                        return Some(*x);
+                    }
+                    if self.funcs[f2 as usize].name == "dx.op.binary.f32"
+                        && a2.len() == 3
+                        && self.int_k(a2[0]).is_some_and(|(_, c2)| matches!(c2, 35 | 36))
+                        && a2[1] == a2[2]
+                    {
+                        rewrite_arg1 = Some(a2[1]);
+                    }
+                }
+                if let Some(src) = rewrite_arg1 {
+                    if let Op::Call(_, ref mut cur_args) = self.insts[i as usize].op {
+                        cur_args[1] = src;
+                        *changed = true;
+                    }
+                    return None;
                 }
                 if name == "dx.op.binary.f32"
                     && matches!(code, 35 | 36)
                     && let [_, a, b] = args.as_slice()
                 {
+                    let (a, b) = (*a, *b);
                     if a == b {
-                        return Some(*a);
+                        return Some(a);
+                    }
+                    // Exact range-redundant FMax/FMin elimination:
+                    // - `FMax(x, k)` with finite `k < 0` and `|x| <= 2^e < |k|` -> `x`
+                    // - `FMin(x, k)` with finite `k > 0` and `|x| <= 2^e < k` -> `x`
+                    for (var, kv) in [(a, b), (b, a)] {
+                        if let Some(k) = self.float_k(kv)
+                            && k.is_finite()
+                            && k != 0.0
+                            && ((code == 35 && k < 0.0) || (code == 36 && k > 0.0))
+                            && let Some(e) = self.bounded(var, 8)
+                            && 2.0f32.powf(e) < k.abs()
+                        {
+                            return Some(var);
+                        }
                     }
                     let absorbs = |inner_v: V, other: V| {
                         let V::Inst(j) = inner_v else { return false };
@@ -2085,11 +2222,11 @@ impl Module {
                             && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == code)
                             && (a2[1] == other || a2[2] == other)
                     };
-                    if absorbs(*a, *b) {
-                        return Some(*a);
+                    if absorbs(a, b) {
+                        return Some(a);
                     }
-                    if absorbs(*b, *a) {
-                        return Some(*b);
+                    if absorbs(b, a) {
+                        return Some(b);
                     }
                 }
                 None

@@ -265,6 +265,7 @@ try {
             "--set", "OCHIN_THIN_COALESCE=1",
             "--set", "OCHIN_THIN_SPLIT=1",
             "--set", "OCHIN_GPU_DETILE=1",
+            "--set", "OCHIN_BCPACK_FAST=1",
             "--set", "OCHIN_PROCESS_MEMORY=0",
             "--set", "OCHIN_AMBIENT_AIR=$ambientAirVal",
             "--set", "OCHIN_AMBIENT_AIR_PROBES=$airProbesVal",

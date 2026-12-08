@@ -11,7 +11,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Game,
     [string]$Cache = "$env:LOCALAPPDATA\ochin-nvidia\cache-opt",
     [string]$Data = "$env:LOCALAPPDATA\ochin-nvidia\data",
-    [string]$Exe = "$PSScriptRoot\..\target\release\ochin-nvidia.exe",
+    [string]$Exe = "",
     [ValidateSet("series-s", "series-x")][string]$Console = "series-s",
     [ValidateSet("quality", "balanced", "performance", "ultraperformance")][string]$DlssMode = "performance",
     [double]$FrameIntervalMs = 0.0,
@@ -236,6 +236,10 @@ OCHIN_MENU_SETTINGS_VERSION=2
 [System.IO.File]::WriteAllText($settingsFile, $settingsContent)
 
 $env:OCHIN_LOG = "info"
+if (-not $Exe) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $Exe = Join-Path (Split-Path -Parent $scriptDir) "target\release\ochin-nvidia.exe"
+}
 $Exe = (Resolve-Path $Exe).Path
 $Game = (Resolve-Path $Game).Path
 

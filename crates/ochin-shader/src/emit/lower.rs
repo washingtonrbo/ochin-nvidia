@@ -4722,7 +4722,7 @@ impl<'a> Lower<'a> {
             // asked of the factors, not of the product (a product of two
             // numbers that are not 0 may round to -0, and stays -0).
             let exact = bits & super::rdna::ZERO_SIGN != 0;
-            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+            if !exact && (self.s.m.same_magnitude_source(a, b) || fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 return self.s.m.bin(c, Bin::Mul, a, b);
             }
             let m = self.s.m.bin(c, Bin::Mul, a, b);

@@ -7743,6 +7743,11 @@ pub(crate) fn let_go_idle() {
     release_idle_mirrors();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    if LOOSE.read().is_empty() {
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let card_ms = card_windows_idle_ms();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -7752,8 +7757,6 @@ pub(crate) fn let_go_idle() {
         }
         // (Measured on the sweep's thread, `crate::host::sweeper`.)
         let held = std::time::Instant::now();
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

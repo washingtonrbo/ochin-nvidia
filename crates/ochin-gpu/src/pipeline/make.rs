@@ -458,9 +458,8 @@ impl Pending {
                 }
             }
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        notify_done();
     }
 }
 
@@ -573,6 +572,32 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
+/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup (`larp #4037`).
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> DoneWaiter<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for DoneWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done() {
+    if DONE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1242,15 +1267,21 @@ fn screen_wait_once() -> bool {
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+    let pending_ready = |p: &Pending| {
+        p.made.get().is_some()
+            || p.retry_waits()
+            || (p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+    };
+    if pending_ready(p) {
+        return false;
+    }
+    let _waiter = DoneWaiter::enter(&DONE_WAITERS);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
-    while p.made.get().is_none()
-        && !p.retry_waits()
-        && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
-    {
+    while !pending_ready(p) {
         let rest = budget.saturating_sub(started.elapsed());
         if rest.is_zero() {
             return true;

@@ -6018,7 +6018,11 @@ impl HostHeap {
     /// Whether it was made (a view of a texture that was not shows the
     /// neutral texture: [`HostHeap::table_slot_unmade`]).
     pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = if !self.sampler && sampler_in_views(view, "make_at") {
+            None
+        } else {
+            make_twinned(view, self.at(index), self.twin(index))
+        };
         let made = kept.is_some();
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -6100,6 +6104,7 @@ impl HostHeap {
             // build in the same list.)
             if at >= ListViews::SLOTS
                 || matches!(view, View::Constant(..))
+                || sampler_in_views(&view, "make_listed")
                 || tlas_view_va(&view).is_some()
             {
                 return None;
@@ -6791,7 +6796,7 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let kept = if later || (!self.sampler && sampler_in_views(&view, "make_from")) {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
@@ -7948,6 +7953,22 @@ fn constant_twinned(
         }
     }
     crate::port_cbv::twinned();
+    true
+}
+
+/// A sampler's record in a heap of views: the title's view heap lies in its
+/// frame allocator memory, so a stale slot can hold a sampler record left from
+/// earlier use. D3D12 only allows `CreateSampler` in a sampler heap; emit a
+/// null view instead.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
     true
 }
 
@@ -13470,6 +13491,15 @@ mod view_limit_tests {
             }
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
+    }
+
+    #[test]
+    fn only_sampler_records_are_samplers_in_a_heap_of_views() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
     }
 }
 

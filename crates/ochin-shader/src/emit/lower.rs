@@ -1084,9 +1084,16 @@ pub fn host_nvidia() -> bool {
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows:
-/// on NVIDIA, in graphics stages (`super::shader::USER_ZERO`).
+/// opt-in (`OCHIN_NVIDIA_USER_ZERO=1`) on NVIDIA graphics stages so existing
+/// shader caches stay consistent and complex mesh/pixel shaders never exceed
+/// root-signature user-data limits.
 fn user_zero_wanted(stage: HwStage) -> bool {
-    host_nvidia() && stage != HwStage::Cs
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var("OCHIN_NVIDIA_USER_ZERO")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    });
+    enabled && host_nvidia() && stage != HwStage::Cs
 }
 
 /// Optional ceiling on ray extent in BVH node tests (`OCHIN_RAY_EXTENT_MAX`,

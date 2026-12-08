@@ -298,7 +298,7 @@ try {
             # (OCHIN_LOW_VOLUMETRIC omitted to avoid blocky smoke/fog artifacts)
             $playArgs += @(
                 "--set", "OCHIN_SHADOW_CASCADES=2",
-                "--set", "OCHIN_LOW_SHADOWS=512",
+                "--set", "OCHIN_LOW_SHADOWS=1024",
                 "--set", "OCHIN_TREE_TESS=0",
                 "--set", "OCHIN_WORLD_DIST_SCALE=0.60",
                 "--set", "OCHIN_SMALL_CULL=1.8",

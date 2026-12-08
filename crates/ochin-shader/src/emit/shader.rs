@@ -1460,12 +1460,12 @@ mod tests {
     #[test]
     fn user_data_reuses_entry_rows_and_dwords() {
         let mut s = Shader::new(false);
-        let a = s.user_word(1);
-        let b = s.user_word(3);
-        let c = s.user_word(63);
-        assert_eq!(s.user_word(1), a);
-        assert_eq!(s.user_word(3), b);
-        assert_eq!(s.user_word(63), c);
+        let a = s.user_word_at(1, None);
+        let b = s.user_word_at(3, None);
+        let c = s.user_word_at(63, None);
+        assert_eq!(s.user_word_at(1, None), a);
+        assert_eq!(s.user_word_at(3, None), b);
+        assert_eq!(s.user_word_at(63, None), c);
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_eq!(s.user_data, 64);

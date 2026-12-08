@@ -213,9 +213,8 @@ $waterLightVal = if ($CityBoost) { "0" } else { "1" }
 $airProbesVal = if ($CityBoost) { "0" } else { "4" }
 $ambientOnceVal = if ($CityBoost) { "0" } else { "1" }
 $chromaScrubVal = if ($CityBoost) { "0" } else { "1" }
-if ($CityBoost -and -not $PSBoundParameters.ContainsKey("DlssMode")) {
-    $DlssMode = "ultraperformance"
-}
+# Keep DLSS Performance (540p->1080p on Series S) as default even in -CityBoost:
+# Ultra Performance (360p internal) causes flashing black rectangles on post-FX passes.
 
 $settingsContent = @"
 OCHIN_SHARPEN=$sharpenVal
@@ -294,14 +293,14 @@ try {
         }
         if ($CityBoost) {
             # Engine-level draw-call & shadow-cascade reduction (ReVIctory #234) + CPU reverb bypass
+            # (OCHIN_LOW_VOLUMETRIC omitted to avoid blocky smoke/fog artifacts)
             $playArgs += @(
                 "--set", "OCHIN_SHADOW_CASCADES=2",
-                "--set", "OCHIN_LOW_SHADOWS=1024",
-                "--set", "OCHIN_LOW_VOLUMETRIC=1",
+                "--set", "OCHIN_LOW_SHADOWS=512",
                 "--set", "OCHIN_TREE_TESS=0",
-                "--set", "OCHIN_WORLD_DIST_SCALE=0.65",
-                "--set", "OCHIN_SMALL_CULL=1.5",
-                "--set", "OCHIN_LOD_SCALE=0.75",
+                "--set", "OCHIN_WORLD_DIST_SCALE=0.60",
+                "--set", "OCHIN_SMALL_CULL=1.8",
+                "--set", "OCHIN_LOD_SCALE=0.70",
                 "--set", "OCHIN_DSP_CONVOLVE=0"
             )
         }

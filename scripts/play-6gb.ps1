@@ -309,9 +309,9 @@ try {
                 "--set", "OCHIN_SHADOW_CASCADES=2",
                 "--set", "OCHIN_LOW_SHADOWS=1024",
                 "--set", "OCHIN_TREE_TESS=0",
-                "--set", "OCHIN_WORLD_DIST_SCALE=0.60",
-                "--set", "OCHIN_SMALL_CULL=1.8",
-                "--set", "OCHIN_LOD_SCALE=0.70",
+                "--set", "OCHIN_WORLD_DIST_SCALE=0.45",
+                "--set", "OCHIN_SMALL_CULL=2.5",
+                "--set", "OCHIN_LOD_SCALE=0.55",
                 "--set", "OCHIN_DSP_CONVOLVE=0"
             )
         }

@@ -940,6 +940,15 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     at
 }
 
+/// Trusted registry of live `XMemAllocDefault` heap blocks keyed by user
+/// pointer (`larp #4929`): stores `(layout, reservation as usize)` so corrupted
+/// headers, interior/foreign pointers, or double frees cannot corrupt the heap.
+fn alloc_registry() -> &'static Mutex<std::collections::HashMap<usize, (Layout, usize)>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<std::collections::HashMap<usize, (Layout, usize)>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if virtual_block(attributes) {
@@ -971,13 +980,18 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     ochin_gpu::procmem::heap_block(layout.size(), true);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<AllocHeader>()
             .write(AllocHeader { layout, reservation });
-        user.cast()
-    }
+        user
+    };
+    alloc_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(user as usize, (layout, reservation as usize));
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned: a reservation it made is
@@ -992,17 +1006,26 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         title_virtual_free(address, 0, MEM_RELEASE);
         return;
     }
-    // SAFETY: the address came from `XMemAllocDefault`'s heap path: a
-    // header-prefixed block.
+    let Some((layout, reservation_addr)) = alloc_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(address as usize))
+    else {
+        tracing::warn!(
+            "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
+            address as usize
+        );
+        return;
+    };
+    // SAFETY: `(layout, reservation_addr)` was recorded for this exact live allocation.
     unsafe {
         let user = address.cast::<u8>();
-        let header = user.sub(HEADER).cast::<AllocHeader>().read();
-        ochin_gpu::procmem::heap_block(header.layout.size(), false);
-        if header.reservation.is_null() {
-            dealloc(user.sub(header.layout.align()), header.layout);
+        ochin_gpu::procmem::heap_block(layout.size(), false);
+        if reservation_addr == 0 {
+            dealloc(user.sub(layout.align()), layout);
         } else {
-            ochin_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
-            VirtualFree(header.reservation, 0, MEM_RELEASE);
+            ochin_gpu::title_memory_freed(reservation_addr, layout.size());
+            VirtualFree(reservation_addr as *mut c_void, 0, MEM_RELEASE);
         }
     }
 }

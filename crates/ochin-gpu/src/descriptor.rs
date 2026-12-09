@@ -130,6 +130,59 @@ struct Placement {
     size: u64,
 }
 
+/// The host heap cell: `OnceLock<Option<HostHeap>>` with retry, because a
+/// failed make must not be cached for the session (`larp #4942`).
+/// `ready` publishes a made heap; a failed make leaves the cell not ready
+/// so the next slow-path call tries again. Written only under the heap's
+/// `pending` lock; read lock-free once `ready`.
+#[cfg(windows)]
+#[derive(Default)]
+struct HostCell {
+    ready: std::sync::atomic::AtomicBool,
+    value: std::cell::UnsafeCell<Option<host::HostHeap>>,
+}
+
+// SAFETY: `value` is written only by `set`, whose caller holds the heap's
+// `pending` lock and has just observed the cell not ready; it is read only
+// after an Acquire load of `ready` saw `true`, which happens-after the
+// Release store that published the written value. A published value is
+// never written again.
+#[cfg(windows)]
+unsafe impl Sync for HostCell {}
+
+#[cfg(windows)]
+impl HostCell {
+    const fn new() -> Self {
+        Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            value: std::cell::UnsafeCell::new(None),
+        }
+    }
+
+    fn get(&self) -> Option<&Option<host::HostHeap>> {
+        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            // SAFETY: published by `set`'s Release store, never rewritten.
+            Some(unsafe { &*self.value.get() })
+        } else {
+            None
+        }
+    }
+
+    fn set(&self, made: Option<host::HostHeap>) -> Result<(), Option<host::HostHeap>> {
+        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(made);
+        }
+        let ready = made.is_some();
+        // SAFETY: the caller holds the pending lock and observed the cell
+        // not ready; readers touch `value` only when `ready` is true.
+        unsafe { *self.value.get() = made };
+        if ready {
+            self.ready.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
@@ -141,7 +194,7 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: HostCell,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
@@ -174,21 +227,26 @@ impl Heap {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                {
-                    let mut batch = host::QueueFlusher::new(&h);
-                    for i in pending.drain(..) {
-                        batch.mirror(i, self.start + u64::from(i) * step, false);
-                    }
+        // A recorder can take the fast path as soon as the cell is ready.
+        // Publish only after replaying the queued writes. A failed make
+        // (transient CreateDescriptorHeap OOM) leaves the cell not ready so
+        // the next call retries instead of caching the failure (`larp #4942`).
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
+        let made = (|| {
+            let step = u64::from(increment(self.desc.kind)?);
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            {
+                let mut batch = host::QueueFlusher::new(&h);
+                for i in pending.drain(..) {
+                    batch.mirror(i, self.start + u64::from(i) * step, false);
                 }
-                Some(h)
-            })
-            .as_ref()
+            }
+            Some(h)
+        })();
+        let _ = self.host.set(made);
+        self.host.get().and_then(|h| h.as_ref())
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -3610,7 +3668,7 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
         #[cfg(windows)]
-        host: std::sync::OnceLock::new(),
+        host: HostCell::new(),
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]

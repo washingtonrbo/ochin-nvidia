@@ -970,6 +970,44 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
 
+/// Intercepts the title's `SetProcessPriorityBoost` (`larp #4630`): the console
+/// title calls `SetProcessPriorityBoost(hProc, TRUE)` to disable Windows wake
+/// priority boost process-wide, which hurts scheduling latency on PC for both
+/// title and host layer threads. Kept enabled by default (`OCHIN_PRIORITY_BOOST=0`
+/// or `off` passes the title's disable request through).
+#[cfg(windows)]
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetProcessId, SetProcessPriorityBoost as HostSetProcessPriorityBoost,
+    };
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        !matches!(
+            std::env::var("OCHIN_PRIORITY_BOOST")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0") | Some("off")
+        )
+    });
+    let own = unsafe {
+        let id = GetProcessId(process);
+        id != 0 && id == GetCurrentProcessId()
+    };
+    if disable != 0 && keep && own {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "priority boost (OCHIN_PRIORITY_BOOST=keep): title SetProcessPriorityBoost(disable=1) kept enabled for PC scheduling"
+            );
+        }
+        return 1;
+    }
+    // SAFETY: forwards the title's process handle and flag to kernel32.
+    unsafe { HostSetProcessPriorityBoost(process, disable) }
+}
+
 /// How the title's thread affinities are applied (`OCHIN_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
 /// fastest processors first, `free` leaves the title's threads to the host's
@@ -1450,6 +1488,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetProcessPriorityBoost),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
             #[cfg(windows)]

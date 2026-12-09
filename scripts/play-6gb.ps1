@@ -275,6 +275,7 @@ try {
             "--set", "OCHIN_GPU_DETILE=1",
             "--set", "OCHIN_BCPACK_FAST=1",
             "--set", "OCHIN_SEND_ONEPASS=1",
+            "--set", "OCHIN_UPLOAD_QUEUE=4",
             "--set", "OCHIN_ASK_FAST=1",
             "--set", "OCHIN_LAZY_BACK=1",
             "--set", "OCHIN_FG_PACE=20",

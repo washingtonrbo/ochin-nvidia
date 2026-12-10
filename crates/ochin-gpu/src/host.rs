@@ -2561,6 +2561,9 @@ pub(crate) struct HostList {
     /// made: the narrow barriers and the placed copies use it on every
     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
     list7: Option<ID3D12GraphicsCommandList7>,
+    /// The same list as `ID3D12GraphicsCommandList5`, asked once when it was
+    /// made, for opt-in `OCHIN_VRS` (`RSSetShadingRate`).
+    list5: Option<ID3D12GraphicsCommandList5>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Lock-free recently-kept COM object pointers (`larp #1731`), cleared on reset.
@@ -8771,6 +8774,7 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
+                list5: list.cast::<ID3D12GraphicsCommandList5>().ok(),
                 list,
                 deferred: Mutex::default(),
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; KEPT_LATELY],
@@ -12502,6 +12506,12 @@ impl HostList {
     /// would otherwise ask the host for the interface on every call.
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
         self.list7.as_ref()
+    }
+
+    /// The list as `ID3D12GraphicsCommandList5`, for opt-in `OCHIN_VRS`
+    /// (`RSSetShadingRate`).
+    pub(crate) fn list5(&self) -> Option<&ID3D12GraphicsCommandList5> {
+        self.list5.as_ref()
     }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).

@@ -40,6 +40,8 @@ pub mod screenshot;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+pub(crate) mod vrs;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 

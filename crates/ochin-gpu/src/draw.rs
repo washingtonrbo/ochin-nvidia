@@ -730,6 +730,12 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// True if any bound RTV has `3840x2160` dimensions (UI plane VRS exclusion).
+    target_is_ui_4k: bool,
+    /// True if any bound RTV has `sample_count > 1` (MSAA VRS exclusion).
+    target_msaa: bool,
+    /// Separate title-requested and host-emitted VRS state (reset on command-list reset).
+    vrs: crate::vrs::VrsTracker,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -2278,6 +2284,9 @@ impl State {
         self.vertex = Default::default();
         self.index = IndexView::default();
         self.targets.clear();
+        self.target_is_ui_4k = false;
+        self.target_msaa = false;
+        self.vrs = Default::default();
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
@@ -2303,6 +2312,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_input.clear();
+        self.vrs.on_host_list_cut();
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2329,6 +2339,9 @@ impl State {
         self.vertex = Default::default();
         self.index = IndexView::default();
         self.targets.clear();
+        self.target_is_ui_4k = false;
+        self.target_msaa = false;
+        self.vrs = Default::default();
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
@@ -2354,6 +2367,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_input.clear();
+        self.vrs.on_host_list_cut();
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2380,6 +2394,42 @@ impl State {
     /// ([`State::pixel_mask`]).
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
         self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// Slot 124 (newer 0x3f0): title `RSSetShadingRate`.
+    pub(crate) fn set_shading_rate(&mut self, base: u32, combiners: [u32; 2]) {
+        self.vrs.set_title(base, combiners);
+    }
+
+    fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2])) {
+        if let Some(l5) = list.list5() {
+            let comb = [
+                D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
+                D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
+            ];
+            // SAFETY: an open list; comb points to 2 valid D3D12 combiners.
+            unsafe {
+                l5.RSSetShadingRate(D3D12_SHADING_RATE(rate.0 as i32), Some(comb.as_ptr()));
+            }
+        }
+    }
+
+    fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
+        let mode = crate::vrs::mode();
+        if mode == crate::vrs::VrsMode::Off {
+            return;
+        }
+        let draw_unsafe = p.vrs_pso_unsafe
+            || self.pixel_mask().is_some()
+            || self.target_is_ui_4k
+            || self.target_msaa
+            || self.targets.is_empty();
+        if let Some(rate) =
+            self.vrs
+                .resolve_for_draw(mode, draw_unsafe, p.vrs_blended, p.vrs_opaque)
+        {
+            Self::emit_shading_rate(list, rate);
+        }
     }
 
     /// The pixels of each 2x2 quad the sample mask keeps, as the masked
@@ -2518,6 +2568,8 @@ impl State {
         self.last_depth_state = 0;
         self.prepared_depth_epoch = 0;
         self.targets.clear();
+        self.target_is_ui_4k = false;
+        self.target_msaa = false;
         let mut views = Few::<_, 8>::default();
         let mut keys = Few::<_, 8>::default();
         for &h in handles {
@@ -2545,6 +2597,14 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            if let Some((w, h, samples)) = crate::resource::target_info(record.resource) {
+                if w == 3840 && h == 2160 {
+                    self.target_is_ui_4k = true;
+                }
+                if samples > 1 {
+                    self.target_msaa = true;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
@@ -2679,6 +2739,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_input.clear();
+        self.vrs.on_host_list_cut();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2971,6 +3032,7 @@ impl State {
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
             self.host_input.clear();
+            self.vrs.on_host_list_cut();
         }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
@@ -3098,6 +3160,7 @@ impl State {
                 }
             }
         }
+        self.apply_shading_rate(list, p);
         true
     }
 
@@ -8945,6 +9008,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{SharedTables, staging_budget_per_frame};
+
+    #[test]
+    fn state_reset_clears_vrs_tracking() {
+        let mut s = super::State::default();
+        s.set_shading_rate(crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.vrs.emitted_shading_rate = (crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.target_is_ui_4k = true;
+        s.target_msaa = true;
+        s.reset(std::ptr::null_mut());
+        assert_eq!(s.vrs.title_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert_eq!(s.vrs.emitted_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert!(!s.target_is_ui_4k);
+        assert!(!s.target_msaa);
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {

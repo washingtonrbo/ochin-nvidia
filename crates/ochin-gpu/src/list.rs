@@ -3077,24 +3077,6 @@ extern "system" fn depth_force_z_order_x(_: This, force: i32) {
 /// `D3D12_SHADING_RATE_COMBINER`s. Not applied; each distinct setting
 /// other than 1x1 with pass-through combiners (`D3D12_SHADING_RATE_1X1`,
 /// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
-/// state, is logged once (the first eight), to show whether the title
-/// shades coarsely at all.
-// shortcut: not applied; every pixel is shaded at full rate.
-extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
-    static NOTED: Noted = Noted::new();
-    // SAFETY: the title passes null or two combiners.
-    let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
-    let setting =
-        u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
-    if setting != 0 && NOTED.first(setting) {
-        tracing::warn!(
-            rate = format_args!("{rate:#x}"),
-            combiners = ?[first, second],
-            "RSSetShadingRate: a shading rate the host does not apply"
-        );
-    }
-}
-
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -3139,6 +3121,24 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_set_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    /// Slot 124 (newer 0x3f0): `RSSetShadingRate`. Complete no-op when `OCHIN_VRS=off`.
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base: u32,
+        combiners: *const [u32; 2],
+    ) {
+        if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+            return;
+        }
+        let comb = if combiners.is_null() {
+            [crate::vrs::COMBINER_PASSTHROUGH; 2]
+        } else {
+            // SAFETY: title passes null or a pointer to 2 u32 combiners (or thin.rs
+            // replays a value-copied stack pair).
+            unsafe { *combiners }
+        };
+        with_binding(this, |s| s.set_shading_rate(base, comb));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
@@ -3313,6 +3313,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as shading_rate;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -4569,7 +4570,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (73, depth_force_z_order_x as *const ()),     // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, shading_rate as *const ()),             // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -4744,7 +4745,7 @@ mod tests {
             (0x2b0, copy_resource_x as *const (), "CopyResourceX"),
             (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
             (0x328, driver_hint as *const (), "DriverHintX"),
-            (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
+            (0x3f0, state::shading_rate as *const (), "RSSetShadingRate"),
             (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
             (0x418, sync as *const (), "SyncTopOfPipeX"),
             (0x420, sync as *const (), "SyncBottomOfPipeX"),
@@ -4777,9 +4778,9 @@ mod tests {
         let list = std::ptr::null();
         depth_force_z_order_x(list, 1);
         depth_force_z_order_x(list, 0);
-        shading_rate(list, 0, std::ptr::null());
-        shading_rate(list, 0x5, &[1, 0]);
-        shading_rate(list, 0x5, std::ptr::null());
+        state::shading_rate(std::ptr::null_mut(), 0, std::ptr::null());
+        state::shading_rate(std::ptr::null_mut(), 0x5, &[1, 0]);
+        state::shading_rate(std::ptr::null_mut(), 0x5, std::ptr::null());
     }
 
     /// Only the oldest idle lists, those past the age, are stale (memory

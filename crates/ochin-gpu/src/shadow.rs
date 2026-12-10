@@ -11848,12 +11848,18 @@ impl Buffers {
         self.insert_with_flags(resource, start, len, true);
     }
 
-    fn insert_with_flags(&mut self, resource: usize, start: u64, len: u64, allow_uav: bool) {
+    fn insert_with_flags(
+        &mut self,
+        resource: usize,
+        start: u64,
+        len: u64,
+        allow_uav: bool,
+    ) -> Option<Arc<Shadow>> {
         for tier_map in &mut self.tiers {
             tier_map.remove(&(start, resource));
         }
         self.tiers[tier(len)].insert((start, resource), start + len);
-        if let Some(prev) = self.map.insert(
+        let replaced = if let Some(prev) = self.map.insert(
             (start, resource),
             Entry {
                 end: start + len,
@@ -11863,11 +11869,15 @@ impl Buffers {
         ) {
             let old_len = prev.end - start;
             if old_len == len {
-                return;
+                return prev.shadow;
             }
             self.decrement_size(old_len);
-        }
+            prev.shadow
+        } else {
+            None
+        };
         *self.sizes.entry(len).or_insert(0) += 1;
+        replaced
     }
 
     fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
@@ -11984,17 +11994,27 @@ fn buffers_read() -> crate::listcpu::ReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert_with_flags(resource, start, len, true);
+    let replaced = buffers().insert_with_flags(resource, start, len, true);
+    if let Some(shadow) = replaced {
+        crate::host::retire(shadow);
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes) with `ALLOW_UNORDERED_ACCESS` flag metadata (``).
 pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_uav: bool) {
-    buffers().insert_with_flags(resource, start, len, allow_uav);
+    let replaced = buffers().insert_with_flags(resource, start, len, allow_uav);
+    if let Some(shadow) = replaced {
+        crate::host::retire(shadow);
+    }
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; lists that still hold its copy keep it alive, and
+/// any copy still stored in the table is retired outside `BUFFERS.write()` (`larp #5470`).
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(resource, start);
+    let removed = buffers().remove(resource, start);
+    if let Some(shadow) = removed.and_then(|entry| entry.shadow) {
+        crate::host::retire(shadow);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making

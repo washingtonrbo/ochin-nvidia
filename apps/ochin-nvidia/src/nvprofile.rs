@@ -312,7 +312,19 @@ impl Drop for Drs {
 
 fn describe(value: Option<u32>) -> String {
     match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) if bytes % (1 << 20) == 0 => {
+            format!("{} MiB (0x{bytes:08X})", bytes >> 20)
+        }
+        Some(bytes) => {
+            // 2 decimals, trailing zeros trimmed: a driver value one byte off
+            // a round MiB shows "1.75", not 17 digits of f64 noise.
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
+        }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
 }
@@ -406,5 +418,18 @@ mod tests {
             exe_names(Some(r"C:\tools\ochin-nvidia.exe"), &["custom".into(), "OCHIN-NVIDIA.EXE".into()]),
             vec!["ochin-nvidia.exe".to_owned(), "custom.exe".to_owned()]
         );
+    }
+
+    #[test]
+    fn describe_keeps_whole_mib_reports_byte_identical() {
+        assert_eq!(describe(Some(1024 << 20)), "1024 MiB (0x40000000)");
+        assert_eq!(describe(Some(2048 << 20)), "2048 MiB (0x80000000)");
+        assert_eq!(describe(None), "not set (the driver's 512 MiB)");
+    }
+
+    #[test]
+    fn describe_shows_a_fractional_heap_exactly() {
+        assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        assert_eq!(describe(Some(1_835_009)), "1.75 MiB (0x001C0001)");
     }
 }

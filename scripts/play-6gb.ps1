@@ -17,7 +17,7 @@ param(
     [double]$FrameIntervalMs = 0.0,
     [ValidateSet("1080", "720", "540", "480")][string]$Resolution = "480",
     [string]$DisplayMode = "960x540",
-    [switch]$CityBoost,
+    [bool]$CityBoost = $true,
     [switch]$NoSmoothMotion,
     [int]$WindowsBarMB = 3072,
     [int]$CardBuffersMb = 1024,
@@ -160,6 +160,9 @@ $env:OCHIN_DYNAMIC_SLOTS = "524288"
 # Ray tracing completely disabled (BVH builder off, BVH ray walks abort at root, resolve passes dropped)
 $env:OCHIN_BVH_BUILDER = "0"
 $env:OCHIN_BVH_MISS = "1"
+if (-not $env:OCHIN_VRS) {
+    $env:OCHIN_VRS = "opaque_1x2_blended_2x2"
+}
 
 # Frame pacing and internal engine limiter bypass (0 = uncap engine, or explicit ms interval e.g. 16.667 for 60fps)
 if ($PSBoundParameters.ContainsKey('FrameIntervalMs')) {
@@ -324,7 +327,7 @@ try {
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }
-        $playArgs += "`"$Game`""
+        $playArgs += $Game
         & "$targetExe" @playArgs
     } else {
         cmd.exe /c "`"$targetExe`" run `"$Game`" --console $Console --execute > `"$Log`" 2>&1"

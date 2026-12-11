@@ -324,6 +324,9 @@ try {
                 "--set", "OCHIN_DSP_CONVOLVE=0"
             )
         }
+        if ($env:OCHIN_VRS) {
+            $playArgs += @("--set", "OCHIN_VRS=$($env:OCHIN_VRS)")
+        }
         if ($Console -eq "series-s") {
             $playArgs += "--series-s"
         }

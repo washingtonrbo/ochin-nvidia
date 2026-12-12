@@ -926,6 +926,7 @@ fn sweep() {
             crate::resource::let_go_idle();
             reclaimed_request = true;
         }
+        crate::shadow::trim_staging_pool();
     }
     // Slot eviction chosen off this thread since the last sweep: carried out
     // here, at every submission's sweep (`OCHIN_SLOT_EVICT_ASIDE`).

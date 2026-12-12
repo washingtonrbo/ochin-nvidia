@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod staging_pool;
+
 /// Number of page-stripes for [`Shadow::merging`]. Must be a power of two <= 64.
 const MERGE_STRIPES: usize = 64;
 
@@ -528,10 +530,12 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &Ato
             let mirror = if CardCpu::private_enabled() {
                 CardCpu::allocate(size)
             } else {
-                host.shared_buffer(size).map(|(buffer, data)| {
-                    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
-                    (CardCpu::Shared(buffer), data)
-                })
+                staging_pool::take(size)
+                    .or_else(|| host.shared_buffer(size))
+                    .map(|(buffer, data)| {
+                        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
+                        (CardCpu::Shared(buffer), data)
+                    })
             };
             if let Some((cpu, data)) = mirror {
                 return Some((gpu, data, Some((cpu, on_card))));
@@ -546,7 +550,7 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &Ato
             }
             crate::pagebuf::unmade(&gpu);
         }
-        let (buffer, data) = host.shared_buffer(size)?;
+        let (buffer, data) = staging_pool::take(size).or_else(|| host.shared_buffer(size))?;
         crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
         return Some((buffer, data, None));
     }
@@ -559,11 +563,11 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &Ato
             crate::pagebuf::unmade(&gpu);
             return None;
         }
-        let (buffer, data) = host.shared_buffer(size)?;
+        let (buffer, data) = staging_pool::take(size).or_else(|| host.shared_buffer(size))?;
         crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
         return Some((buffer, data, None));
     }
-    let (buffer, data) = host.shared_buffer(size)?;
+    let (buffer, data) = staging_pool::take(size).or_else(|| host.shared_buffer(size))?;
     crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
     Some(match make_card(size) {
         Some((gpu, on_card)) => (gpu, data, Some((CardCpu::Shared(buffer), on_card))),
@@ -7050,7 +7054,7 @@ impl Drop for Shadow {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
-        if let Some(card) = &mut self.card {
+        if let Some(mut card) = self.card.take() {
             // Only a device-local side is charged to the windows' budget: a window whose
             // second side is system memory is in the placement ledger, and [`CARD_SYSTEM_BYTES`].
             // (One held page by page is in none of these counts: `Card::paged`.)
@@ -7067,8 +7071,22 @@ impl Drop for Shadow {
             if *card.nomirror.off.get_mut() {
                 NO_MIRROR_NOW.fetch_sub(card.staging.droppable().unwrap_or(0), Ordering::Relaxed);
             }
+            let card_size = card.size;
+            let taken = if !window && let CardCpu::Shared(ref buffer) = card.staging {
+                Some(buffer.clone())
+            } else {
+                None
+            };
+            drop(card);
+            if let Some(buffer) = taken {
+                staging_pool::give(buffer, self.data, card_size);
+            }
         }
     }
+}
+
+pub(crate) fn trim_staging_pool() {
+    staging_pool::trim();
 }
 
 /// Whether a copy's snapshot is kept from one submission to the next and

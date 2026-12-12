@@ -161,7 +161,7 @@ $env:OCHIN_DYNAMIC_SLOTS = "524288"
 $env:OCHIN_BVH_BUILDER = "0"
 $env:OCHIN_BVH_MISS = "1"
 if (-not $env:OCHIN_VRS) {
-    $env:OCHIN_VRS = "opaque_1x2_blended_2x2"
+    $env:OCHIN_VRS = "off"
 }
 
 # Frame pacing and internal engine limiter bypass (0 = uncap engine, or explicit ms interval e.g. 16.667 for 60fps)
@@ -299,8 +299,9 @@ try {
             "--set", "OCHIN_TITLE_SLOW_SPREAD=1",
             "--set", "OCHIN_WINDOWS_BAR_MB=512",
             "--set", "OCHIN_WINDOWS_BAR_PERCENT=85",
-            "--set", "OCHIN_TEXTURE_SOFT_MB=2200",
-            "--set", "OCHIN_TEX_PARK_LESS_MB=1800",
+            "--set", "OCHIN_TEXTURE_SOFT_MB=3200",
+            "--set", "OCHIN_TEX_PARK_LESS_MB=2600",
+            "--set", "OCHIN_TEXTURE_ROOM_PERCENT=90",
             "--set", "OCHIN_FAST_MATH=1",
             # Fixed DirectStorage decoded cache: no dynamic growth to 4 GiB on 6 GB cards
             # (city run lost ~30 GB of commit and the driver failed a list close with E_OUTOFMEMORY).

@@ -10859,11 +10859,13 @@ impl<'a> Lower<'a> {
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // The upper half's lane only when the lower half has none; with
+                        // neither half in EXEC the console reads lane 0 (`lo`). One select
+                        // on one condition avoids an NVIDIA driver miscompile of nested selects.
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
                     mine

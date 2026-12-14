@@ -648,10 +648,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
+    ) else {
+        return false;
+    };
     let first = list.first_use(placed as usize);
+    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
-    // shows as a change of state.
+    // shows as a change of state, and `alias_dirty` catches source writes
+    // even when an intervening read already moved `source` out of a write state.
     let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
@@ -663,7 +671,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if !first && before.is_none() && !alias_dirty {
         return true;
     }
     card_writes(list, placed, to, None);
@@ -694,6 +702,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // its tiles, `crate::alias_rt::restoring`.)
             crate::alias_rt::restoring(|| crate::list::ensure_state(list, source, before));
         }
+        list.alias_refreshed(&to_copy, &from_copy, write_epoch);
         return true;
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -735,6 +744,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         // tiles, `crate::alias_rt::restoring`.)
         crate::alias_rt::restoring(|| crate::list::ensure_state(list, source, before));
     }
+    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     true
 }
 

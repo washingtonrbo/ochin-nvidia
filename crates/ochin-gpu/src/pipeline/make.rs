@@ -274,7 +274,10 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !leave_out().is_empty()
+        && !super::requires_cull_wait(shaders)
+        && shaders.iter().any(|s| leave_out().contains(&s.hash))
+    {
         return Some("named in OCHIN_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -701,7 +704,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if big_aside(p) {
+            if super::requires_cull_wait(&p.shaders) {
+                // The title's indirect draws consume this chain's counters; stale
+                // results from a prior frame make visibility flicker.
+                if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+                    boost(p, true);
+                }
+                p.make();
+                if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+                    boost(p, false);
+                }
+            } else if big_aside(p) {
                 dropped(p, frame);
             } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it: that
@@ -2805,6 +2818,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
+                cull: false,
                 container: Vec::new(),
                 #[cfg(windows)]
                 ambient: None,
@@ -3195,6 +3209,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
+                cull: false,
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
@@ -3318,6 +3333,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: hash.to_owned(),
+                cull: false,
                 container: Vec::new(),
                 ambient: None,
                 mirror: None,

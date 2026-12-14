@@ -28,6 +28,27 @@ pub use native::{
     loose_compute, loose_metadata, native_programs,
 };
 
+/// Pipeline workers catch translation panics and reuse the thread. Restore
+/// each temporary mode on unwind too, before another shader can inherit it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]

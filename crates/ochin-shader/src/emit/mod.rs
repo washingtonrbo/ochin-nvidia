@@ -901,6 +901,20 @@ pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
 }
 
+thread_local! {
+    /// `(loop_barriers, split_lds_atomics)` of the last [`emit_program_plain`] attempt.
+    static LAST_FORM_HAZARD: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+fn take_form_hazard() -> (bool, bool) {
+    LAST_FORM_HAZARD.replace((false, false))
+}
+
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
 /// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program
 /// that does not translate with the branches that close or leave its loops taken by each host
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
@@ -914,8 +928,9 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    LAST_FORM_HAZARD.set((false, false));
     let first = emit_with_loop_retry(c, native, p, st, io, res);
-    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+    let result = if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
         && native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
@@ -927,9 +942,37 @@ pub fn emit(
         if std::env::var_os("OCHIN_WAVE_WHY").is_some() {
             eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
         }
-        return Ok(shader);
+        Ok(shader)
+    } else {
+        first
+    };
+    let (loop_barriers, split_lds_atomics) = take_form_hazard();
+    let Ok(shader) = result else {
+        return result;
+    };
+    if (loop_barriers || split_lds_atomics) && lower::host_max_wave() == 32 {
+        let why = std::env::var_os("OCHIN_WAVE_WHY").is_some();
+        match folded(c, native, why) {
+            Ok(folded_shader) => {
+                if why {
+                    eprintln!(
+                        "WAVE64-RETRY folded (single-wave {}): wave Some(32)",
+                        if loop_barriers { "divergent loop barrier" } else { "multiple LDS atomics" }
+                    );
+                }
+                return Ok(folded_shader);
+            }
+            Err(_) => {
+                let what = if loop_barriers {
+                    "a group barrier in a loop each lane leaves on its own"
+                } else {
+                    "multiple returning LDS counter atomics in a split wave"
+                };
+                return Err(ShaderError::Unsupported { offset: 0, what });
+            }
+        }
     }
-    first
+    Ok(shader)
 }
 
 const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
@@ -2124,6 +2167,7 @@ fn emit_program(
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let first = emit_program_plain(c, native, p, st, io, res);
+    let first_hazard = LAST_FORM_HAZARD.get();
     let Ok((_, Some(wave))) = &first else {
         return first;
     };
@@ -2157,6 +2201,7 @@ fn emit_program(
                 eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
             }
             lower::set_needs(needs);
+            LAST_FORM_HAZARD.set(first_hazard);
             first
         }
     }
@@ -2170,6 +2215,7 @@ fn emit_program_plain(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    LAST_FORM_HAZARD.set((false, false));
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -2256,6 +2302,7 @@ fn emit_program_plain(
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;
+    LAST_FORM_HAZARD.set((l.loop_barriers, l.split_lds_atomics));
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -5894,3 +5941,6 @@ mod barycentric_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod partial_wave_tests;

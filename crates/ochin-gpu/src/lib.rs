@@ -251,6 +251,7 @@ mod land;
 pub mod list;
 mod listcpu;
 pub mod object;
+mod cullfirst;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
@@ -359,7 +360,7 @@ mod root_args;
 #[cfg(windows)]
 pub use cores::{submit_free_core, title_affinities_again, title_affinity, title_affinity_thread};
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{forget_title_window, is_noted_title_window, note_title_window, on_failure};
 pub use host::log_defrag_counters;
 
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.

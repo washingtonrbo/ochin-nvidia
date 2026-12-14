@@ -85,6 +85,44 @@ pub(in crate::emit) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<b
     control_regions(st, true)
 }
 
+/// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
+/// blocks only some lanes run ([`lane_regions`]), and the lanes it lets go come together again
+/// with those that stay (the branch has a post-dominator) – the test of a loop each lane
+/// leaves on its own.
+pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut tests = vec![false; n];
+    for (d, region) in lane_regions(st)? {
+        let next: Vec<usize> = (0..n).filter(|&b| b == d || region[b]).flat_map(succ).collect();
+        let again = region[d] || next.contains(&d);
+        let rejoin = next.iter().any(|&b| b != d && !region[b]);
+        tests[d] = again && rejoin;
+    }
+    Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.

@@ -72,6 +72,14 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A split console wave synchronizes its two halves in a loop with per-lane exits.
+    /// This belongs to this attempt only. A later form can eliminate the loop.
+    pub loop_barriers: bool,
+    /// A split console wave executes multiple returning LDS counter atomics
+    /// (`ds_add_rtn_u32`, `ds_sub_rtn_u32`), where the two 32-lane host waves
+    /// can interleave in different orders across counters instead of preserving
+    /// single-wave lane order.
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
@@ -699,6 +707,8 @@ struct Lower<'a> {
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
+    /// IR blocks where a group barrier or half-meet was emitted.
+    meet_blocks: Vec<usize>,
     /// The lifted ray queries (`OCHIN_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
@@ -2027,6 +2037,7 @@ impl<'a> Lower<'a> {
             rq_merge_phis: HashMap::new(),
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
+            meet_blocks: Vec::new(),
             partial_active: None,
             keep_free: keep_old::free_writes(p, x.st),
             one_half: match x.native.io {
@@ -2879,7 +2890,28 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         super::mesh_link::apply(&mut self.s);
+        let split_wave = self.exchange.as_ref().is_some_and(|e| !e.1);
+        let one_wave = super::one_console_wave(self.x.native);
+        let loop_barriers = split_wave
+            && !self.meet_blocks.is_empty()
+            && one_wave
+            && analysis::own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meet_blocks.iter().any(|&b| blocks.get(b) == Some(&true)));
+        let split_lds_atomics = split_wave
+            && self.split_lds
+            && one_wave
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5158,6 +5190,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.meet_blocks.push(self.cur_ir);
         #[cfg(test)]
         {
             self.group_barriers += 1;
@@ -5217,6 +5250,7 @@ impl<'a> Lower<'a> {
         }
         let site = self.meets;
         self.meets += 1;
+        self.meet_blocks.push(self.cur_ir);
         #[cfg(test)]
         {
             self.half_meet_count += 1;

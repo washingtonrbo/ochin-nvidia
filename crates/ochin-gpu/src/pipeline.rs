@@ -23,6 +23,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+/// The title's entry-point name from a shader container, including `_Wrapped`.
+pub(crate) fn entry_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -60,6 +71,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// A program in the title's dependent depth/culling chain.
+    pub(crate) cull: bool,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -112,32 +125,38 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(windows)]
-            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+    let shader = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| {
+                KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-                #[cfg(windows)]
-                masked: false,
-                #[cfg(windows)]
-                masked_twin: OnceLock::new(),
+                crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
+                Arc::new(Shader {
+                    stage,
+                    hash: full.to_hex()[..16].to_owned(),
+                    cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                    container: bytes.to_vec(),
+                    #[cfg(windows)]
+                    ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                    #[cfg(windows)]
+                    mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+                    #[cfg(windows)]
+                    translated: OnceLock::new(),
+                    #[cfg(windows)]
+                    masked: false,
+                    #[cfg(windows)]
+                    masked_twin: OnceLock::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    warn_ignored_culling_skip_hash(&shader);
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -237,6 +256,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
+                    cull: false,
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
@@ -753,20 +773,107 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a pipeline contains any shader in the dependent culling chain.
+#[cfg(windows)]
+pub(crate) fn requires_cull_wait(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| shader.cull)
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn ignored_culling_skip_hash<'a>(shader: &'a Shader, hashes: &[String]) -> Option<&'a str> {
+    (shader.cull && hashes.contains(&shader.hash)).then_some(shader.hash.as_str())
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("OCHIN_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
+    })
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn warn_ignored_culling_skip_hash(shader: &Shader) {
+    static WARNED_CULL_SKIP: OnceLock<()> = OnceLock::new();
+    if let Some(hash) = ignored_culling_skip_hash(shader, skip_hashes()) {
+        WARNED_CULL_SKIP.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: OCHIN_SKIP_PIPELINES entry is ignored for a dependent culling pipeline while OCHIN_CULL_FIRST is enabled; set OCHIN_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
+    if hashes.is_empty() || requires_cull_wait(shaders) {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    skipped_shader_from(&p.shaders, skip_hashes())
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod cullfirst_tests {
+    use super::*;
+
+    fn shader(hash: &str, cull: bool) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            cull,
+            container: Vec::new(),
+            ambient: None,
+            mirror: None,
+            translated: OnceLock::new(),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn culling_chain_pipelines_cannot_be_skipped_by_hash() {
+        let shader = shader("0123456789abcdef", true);
+        let hashes = vec![shader.hash.clone()];
+        assert!(requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(skipped_shader_from(&[shader], &hashes), None);
+    }
+
+    #[test]
+    fn unrelated_pipelines_keep_the_existing_hash_skip_behavior() {
+        let shader = shader("0123456789abcdef", false);
+        let hashes = vec![shader.hash.clone()];
+        assert!(!requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(
+            skipped_shader_from(&[shader], &hashes),
+            Some("0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_matching_hashes_it_ignores() {
+        let culling = shader("0123456789abcdef", true);
+        let matching = vec![culling.hash.clone()];
+        assert_eq!(
+            ignored_culling_skip_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = shader("0123456789abcdef", false);
+        assert_eq!(ignored_culling_skip_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_skip_hash(&culling, &other_hash), None);
+    }
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

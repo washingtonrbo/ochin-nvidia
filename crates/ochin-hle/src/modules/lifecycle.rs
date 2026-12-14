@@ -725,8 +725,14 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     // stored before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if title == 0 {
+            return;
+        }
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize) == 0 {
+            wm::RemovePropW(hwnd, TITLE_PROC);
+            return;
+        }
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
@@ -735,6 +741,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
+    ochin_gpu::note_title_window(hwnd);
     super::gameinput::register_raw_mouse(hwnd);
 }
 
@@ -1058,6 +1065,7 @@ extern "system" fn window_proc(
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
+            ochin_gpu::forget_title_window(hwnd);
             let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
             if !backdrop.is_null() {
                 wm::DestroyWindow(backdrop);
@@ -1816,5 +1824,86 @@ mod tests {
         assert_eq!(client_xy(((540_i32 << 16) | 960_i32) as isize), (960, 540));
         let neg = ((-12_i16 as u16 as usize) << 16) | (-5_i16 as u16 as usize);
         assert_eq!(client_xy(neg as isize), (-5, -12));
+    }
+}
+
+#[cfg(test)]
+mod title_window_hook_tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    struct TestHwnd(HWND);
+
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: destroys a test window owned by this thread if still alive.
+                unsafe {
+                    if wm::IsWindow(self.0) != 0 {
+                        let _ = wm::DestroyWindow(self.0);
+                    }
+                }
+                ochin_gpu::forget_title_window(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hooked_window_is_registered_with_gpu_and_forgotten_on_destroy() {
+        // SAFETY: self-contained Win32 STATIC popup windows created and destroyed
+        // on this test thread, exercising `hook` -> `note_title_window` and
+        // `WM_NCDESTROY` -> `forget_title_window` across create/destroy/recreate.
+        unsafe {
+            let hwnd1 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("ochin-title-test-1"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd1.is_null());
+            let _guard1 = TestHwnd(hwnd1);
+            assert!(!ochin_gpu::is_noted_title_window(hwnd1));
+            hook(hwnd1, 320, 240);
+            assert!(ochin_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd1), 0);
+            assert!(!ochin_gpu::is_noted_title_window(hwnd1));
+
+            // Calling `hook` after the HWND is destroyed (`GetWindowLongPtrW == 0`)
+            // must return early without leaking into the title-window registry.
+            hook(hwnd1, 320, 240);
+            assert!(!ochin_gpu::is_noted_title_window(hwnd1));
+
+            let hwnd2 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("ochin-title-test-2"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd2.is_null());
+            let _guard2 = TestHwnd(hwnd2);
+            hook(hwnd2, 320, 240);
+            assert!(ochin_gpu::is_noted_title_window(hwnd2));
+            assert!(!ochin_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd2), 0);
+            assert!(!ochin_gpu::is_noted_title_window(hwnd2));
+        }
     }
 }

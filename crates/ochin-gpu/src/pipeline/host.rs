@@ -2030,6 +2030,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            cull: false,
             container: hash.as_bytes().to_vec(),
             ambient: None,
             translated,

@@ -160,13 +160,88 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// The switch [`secondary_bias_enabled`] reads.
+const SECONDARY_MIP_BIAS: &str = "OCHIN_SECONDARY_MIP_BIAS";
+
+/// Whether an opt-in switch's value turns it on: `1`, `on`, `true` or `yes`,
+/// trimmed and case-insensitive. Unset, empty, `0`, `off` and anything else
+/// leave it off.
+fn flag_opted_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
+}
+
+/// `OCHIN_SECONDARY_MIP_BIAS`: include the console's secondary sampler LOD bias
+/// (word 12) when building host samplers. Off unless set to `1`, `on`, `true`
+/// or `yes`: stacking word 12 onto the title's primary (often already negative)
+/// bias caused fine repeating fabric and surface textures to alias into moire
+/// in motion.
+fn secondary_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_opted_in(std::env::var_os(SECONDARY_MIP_BIAS).as_deref());
+        tracing::info!(
+            on,
+            "perf: secondary sampler mip bias ({SECONDARY_MIP_BIAS}, off unless 1)"
+        );
+        on
+    })
+}
+
+/// Distinct secondary biases the title has asked for, each logged once with
+/// the primary bias it came with, up to [`SEEN_MOST`] distinct values.
+const SEEN_MOST: usize = 32;
+
+fn note_secondary(primary: f32, secondary: f32, applied: bool) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    if secondary == 0.0 {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bits = secondary.to_bits();
+    if seen.len() >= SEEN_MOST || seen.contains(&bits) {
+        return;
+    }
+    seen.push(bits);
+    tracing::info!(
+        primary,
+        secondary,
+        applied,
+        result = level_bias(primary, secondary, applied),
+        "sampler: the title gave a secondary LOD bias (word 12)"
+    );
+}
+
+/// Combines primary (word 11) and optional secondary (word 12) LOD bias before
+/// host clamping.
+fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
+    if !use_secondary || secondary == 0.0 {
+        return primary;
+    }
+    if primary.is_nan() || secondary.is_nan() {
+        return f32::NAN;
+    }
+    primary + secondary
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 /// `aniso_point_mip`: as [`aniso_point_mip`] says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    console_with(words, aniso_point_mip, secondary_bias_enabled())
+}
+
+/// [`console`] with the secondary bias switch given, so tests don't depend
+/// on the environment they run in.
+fn console_with(words: &[u32; 27], aniso_point_mip: bool, use_secondary: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let primary = f(11);
+    let secondary = f(12);
+    note_secondary(primary, secondary, use_secondary);
     Fields {
         mag: words[1],
         min: words[2],
@@ -175,7 +250,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(primary, secondary, use_secondary),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -362,5 +437,42 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn secondary_mip_bias_is_opt_in_and_combines_before_clamp() {
+        use std::ffi::OsStr;
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("2"), false),
+            (Some("1"), true),
+            (Some(" 1 "), true),
+            (Some("ON"), true),
+            (Some("true"), true),
+            (Some("Yes\r\n"), true),
+        ] {
+            assert_eq!(flag_opted_in(value.map(OsStr::new)), on, "{value:?}");
+        }
+        assert_eq!(SECONDARY_MIP_BIAS, "OCHIN_SECONDARY_MIP_BIAS");
+
+        let mut words = [0u32; 27];
+        for (primary, secondary, combined) in [
+            (0.0f32, -1.5f32, -1.5f32),
+            (-0.5f32, -0.25f32, -0.75f32),
+            (15.0f32, 4.0f32, D3D12_MIP_LOD_BIAS_MAX),
+            (-15.0f32, -4.0f32, D3D12_MIP_LOD_BIAS_MIN),
+            (-0.0f32, 0.0f32, -0.0f32),
+        ] {
+            words[11] = primary.to_bits();
+            words[12] = secondary.to_bits();
+            assert_eq!(console_with(&words, true, true).MipLODBias.to_bits(), combined.to_bits());
+            assert_eq!(
+                console_with(&words, true, false).MipLODBias.to_bits(),
+                primary.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX).to_bits()
+            );
+        }
     }
 }

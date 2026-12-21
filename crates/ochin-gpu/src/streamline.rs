@@ -316,9 +316,11 @@ struct Calls {
     /// Last render frame that evaluated DLSS SR (used to detect skipped-frame
     /// discontinuities such as pause menu / loading transitions).
     last_eval_frame: Option<u64>,
-    /// Frame generation: on, and the frames for each rendered one last asked of it (0 off).
+    /// Frame generation: on, the frames for each rendered one last asked of it (0 off),
+    /// and whether Streamline is retaining DLSS-G resources while paused off.
     framegen_on: bool,
     framegen_times: u32,
+    framegen_retained: bool,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
 }
@@ -329,6 +331,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
+    framegen_retained: false,
     reflex_on: false,
 });
 
@@ -2940,15 +2943,24 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    let retain = dlssg_retain_when_off(wanted);
+    if dlssg_options_need_update(
+        calls.framegen_on,
+        calls.framegen_times,
+        calls.framegen_retained,
+        on,
+        times,
+        retain,
+    ) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        let flags = if on || retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         // `OCHIN_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         // The state is asked with the options the switch sets: the back buffers and the
         // picture's size, which the driver takes into what it says it generates.
         options.num_back_buffers = crate::host::swap_buffers_now();
         options.num_frames_to_generate = wanted.max(2) - 1;
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = flags;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
@@ -2964,7 +2976,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = flags;
         options.num_back_buffers = crate::host::swap_buffers_now();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
@@ -2974,6 +2986,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         tracing::info!(
             frame,
             on,
+            retain,
             times = if on { generated + 1 } else { 0 },
             code,
             result = abi::result_name(code),
@@ -2989,6 +3002,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
+            calls.framegen_retained = !on && retain;
             FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
         }
     }
@@ -3055,6 +3069,26 @@ unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
+}
+
+/// Keep DLSS-G resources while paused on a menu/load/video frame (`wanted != 0`),
+/// and release them when leaving frame generation (`wanted == 0`).
+fn dlssg_retain_when_off(wanted: u32) -> bool {
+    wanted != 0
+}
+
+/// Whether `slDLSSGSetOptions` must be sent for the new `(on, times, retain)` state.
+/// A temporary pause (`!on && retain`) must not suppress a subsequent release when
+/// frame generation is turned off (`!on && !retain`) while resources are retained.
+fn dlssg_options_need_update(
+    calls_on: bool,
+    calls_times: u32,
+    calls_retained: bool,
+    on: bool,
+    times: u32,
+    retain: bool,
+) -> bool {
+    on != calls_on || times != calls_times || (!on && calls_retained && !retain)
 }
 
 /// `numFramesToGenerate` for `slDLSSGSetOptions`: `1` when turning frame
@@ -3223,11 +3257,14 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
             if rearm && let Some(set_options) = functions.dlssg_set_options {
                 // Off now; the next present with an upscaling asks it on again, as after a resize.
-                let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                // Retain resources across this single-frame re-arm; leaving FG releases them.
+                let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
                 // SAFETY: filled options for viewport 0, on the presenting thread.
                 let code = unsafe { set_options(&viewport, &options) };
                 calls.framegen_on = false;
                 calls.framegen_times = 0;
+                calls.framegen_retained = true;
                 FG_PER.store(1, Relaxed);
                 let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
                 tracing::warn!(
@@ -3301,13 +3338,16 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut calls = calls();
-    if calls.framegen_on {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    if calls.framegen_on || calls.framegen_retained {
+        let retain = dlssg_retain_when_off(framegen_wanted());
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
         calls.framegen_on = false;
         calls.framegen_times = 0;
+        calls.framegen_retained = retain;
         FG_PER.store(FG_DISABLED, Relaxed);
     }
 }
@@ -4248,5 +4288,32 @@ mod framegen_tests {
         assert!(!should_reset_dlss(false, false, Some(10), 13));
         assert!(should_reset_dlss(true, false, Some(10), 11));
         assert!(should_reset_dlss(false, true, Some(10), 11));
+    }
+
+    #[test]
+    fn dlssg_pause_retains_and_disabling_releases_even_after_pause() {
+        assert!(dlssg_retain_when_off(2));
+        assert!(dlssg_retain_when_off(4));
+        assert!(!dlssg_retain_when_off(0));
+
+        // Initial off state (never turned on): neither disabled nor paused triggers a redundant off call.
+        assert!(!dlssg_options_need_update(false, 0, false, false, 0, false));
+        assert!(!dlssg_options_need_update(false, 0, false, false, 0, true));
+
+        // Turning on from off updates.
+        assert!(dlssg_options_need_update(false, 0, false, true, 2, true));
+
+        // Pausing while still wanted updates (sets DLSSG_OFF with RETAIN_RESOURCES_WHEN_OFF).
+        assert!(dlssg_options_need_update(true, 2, false, false, 0, true));
+        // Staying paused does not resend.
+        assert!(!dlssg_options_need_update(false, 0, true, false, 0, true));
+
+        // Leaving FG after a pause MUST send DLSSG_OFF without RETAIN_RESOURCES_WHEN_OFF.
+        assert!(dlssg_options_need_update(false, 0, true, false, 0, false));
+        // Once released, staying off does not resend.
+        assert!(!dlssg_options_need_update(false, 0, false, false, 0, false));
+
+        // Leaving FG directly from active updates (and passes retain=false).
+        assert!(dlssg_options_need_update(true, 2, false, false, 0, false));
     }
 }

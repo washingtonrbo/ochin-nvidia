@@ -106,11 +106,7 @@ impl Module {
                 && !short.starts_with("sampleLevel")
                 && !short.starts_with("sampleGrad")
                 && !short.starts_with("sampleCmpLevelZero"))
-            || (short == "unary.f32"
-                && args
-                    .first()
-                    .and_then(|&v| self.int_k(v))
-                    .is_some_and(|(_, code)| (83..=86).contains(&code)))
+            || self.is_derivative_call(*f, args)
     }
 
     /// Whether `i1` values `a` and `b` are exact logical negations (`b == !a`):

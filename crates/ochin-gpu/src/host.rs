@@ -1145,6 +1145,23 @@ fn bury_pool() -> Option<&'static BuryPool> {
     })
 }
 
+fn release_later_resources(uploads: Vec<ID3D12Resource>) {
+    const MAX_PENDING_BATCHES: usize = 64;
+    if uploads.is_empty() {
+        return;
+    }
+    if let Some(pool) = bury_pool() {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < MAX_PENDING_BATCHES {
+            q.push_back(uploads.into_iter().map(|r| (0, Retired::Resource(r))).collect());
+            drop(q);
+            pool.ready.notify_one();
+            return;
+        }
+    }
+    drop(uploads);
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
@@ -5228,8 +5245,21 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
-    /// Clears all recorded entries while preserving heap allocations for reuse.
-    fn clear(&mut self) {
+    /// Detaches dedicated per-list upload buffers already past their GPU fence
+    /// so they can be dropped off the list lock (and via the bounded bury worker).
+    fn take_uploads(&mut self) -> Vec<ID3D12Resource> {
+        if self.uploads.is_empty() && self.upload_bytes == 0 {
+            return Vec::new();
+        }
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(std::mem::take(&mut self.upload_bytes), Ordering::Relaxed);
+        std::mem::take(&mut self.uploads)
+    }
+
+    /// Detach dedicated uploads first, then clear remaining holds in order
+    /// while preserving bounded heap capacities and `card_ring` for reuse.
+    fn clear(&mut self) -> Vec<ID3D12Resource> {
+        let released = self.take_uploads();
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         // As on drop: the list's device-local scratch buffers go back to
@@ -5237,15 +5267,12 @@ impl Deferred {
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         // Trimmed, not just cleared: 1,100 lists each kept their largest
         // recording's tables, an estimated 300-500 MB of heap on 16 GB.
         self.copies.trim();
         self.uploads.trim();
         self.prelude_uploads.clear();
         self.hoisted_uploads.clear();
-        self.upload_bytes = 0;
         self.kept.trim();
         self.kept_ids.trim();
         self.bound.trim();
@@ -5288,6 +5315,146 @@ impl Deferred {
         // common go as before.
         self.placed_uavs.clear();
         place::placed_back(std::mem::take(&mut self.placed_done));
+        released
+    }
+}
+
+/// Reset has exclusive use of the closed list. Clear the lock-free kept cache
+/// with the recording, then drop even arbitrary boxed destructors on this
+/// thread with `deferred` unlocked. Only fence-complete dedicated uploads are
+/// offered to the bounded release worker after other holds have gone.
+fn clear_deferred(
+    deferred_lock: &Mutex<Deferred>,
+    kept_lately: &[std::sync::atomic::AtomicUsize; KEPT_LATELY],
+) {
+    let mut retired = {
+        let mut deferred = deferred_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for kept in kept_lately {
+            kept.store(0, Ordering::Relaxed);
+        }
+        std::mem::take(&mut *deferred)
+    };
+    let uploads = retired.clear();
+    // Return the cleared/trimmed containers and `card_ring` before the next recording.
+    std::mem::swap(&mut *deferred_lock.lock().unwrap_or_else(|e| e.into_inner()), &mut retired);
+    drop(retired);
+    release_later_resources(uploads);
+}
+
+/// Clear and trim a completed list's map holds without running resource drops
+/// under their mutex. Empty maps stay put without a second lock acquisition.
+fn clear_mutex_trimmed<K: Eq + std::hash::Hash, V, S: Default + std::hash::BuildHasher>(
+    field: &Mutex<std::collections::HashMap<K, V, S>>,
+) {
+    let mut holds = {
+        let mut slot = field.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *slot)
+    };
+    holds.trim();
+    let mut slot = field.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.capacity() == 0 {
+        *slot = holds;
+    }
+}
+
+/// Clear a completed list's vector holds without releasing resources under
+/// their field mutex. Empty vectors stay put.
+fn clear_mutex_vec<T>(field: &Mutex<Vec<T>>) {
+    let mut holds = {
+        let mut slot = field.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *slot)
+    };
+    holds.clear();
+    let mut slot = field.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.capacity() == 0 {
+        *slot = holds;
+    }
+}
+
+/// Clear a completed list's set holds outside their mutex.
+fn clear_mutex_btree<T: Ord>(field: &Mutex<std::collections::BTreeSet<T>>) {
+    let holds = {
+        let mut slot = field.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *slot)
+    };
+    drop(holds);
+}
+
+/// Take and drop an optional hold outside its mutex.
+fn clear_mutex_opt<T>(field: &Mutex<Option<T>>) {
+    let held = field.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(held);
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use std::sync::{Arc, Weak};
+
+    #[test]
+    fn deferred_drops_in_order_on_the_caller_with_recording_unlocked() {
+        thread_local! {
+            static DEFERRED: std::cell::RefCell<Option<Mutex<Deferred>>> = const { std::cell::RefCell::new(None) };
+            static ORDER: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Probe(usize);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                DEFERRED.with_borrow(|slot| {
+                    let guard = slot.as_ref().unwrap().try_lock().expect("deferred mutex unlocked during drop");
+                    assert!(guard.held.is_empty());
+                });
+                ORDER.with_borrow_mut(|order| order.push(self.0));
+            }
+        }
+        DEFERRED.set(Some(Mutex::new(Deferred::default())));
+        DEFERRED.with_borrow(|slot| {
+            let lock = slot.as_ref().unwrap();
+            let capacities = {
+                let mut d = lock.lock().unwrap();
+                let step = Probe(1);
+                d.copies.push(Step::Host(Box::new(move || { let _ = &step; }), (0, 0)));
+                d.held.push(Box::new(Probe(2)));
+                d.held.push(Box::new(Probe(3)));
+                d.budget_zeroed = true;
+                d.indirect_readable = 24;
+                (d.copies.capacity(), d.held.capacity())
+            };
+            let kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY] =
+                std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(7));
+            clear_deferred(lock, &kept_lately);
+            assert_eq!(ORDER.take(), [1, 2, 3]);
+            assert!(kept_lately.iter().all(|k| k.load(Ordering::Relaxed) == 0));
+            let d = lock.lock().unwrap();
+            assert!(d.copies.is_empty() && d.held.is_empty());
+            assert_eq!((d.copies.capacity(), d.held.capacity()), capacities);
+            assert!(!d.budget_zeroed && d.indirect_readable == 0);
+        });
+    }
+
+    #[test]
+    fn card_holds_return_storage_after_unlock() {
+        struct Probe(Weak<Mutex<Vec<Probe>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.upgrade().unwrap().try_lock().unwrap().is_empty());
+            }
+        }
+        let holds = Arc::new(Mutex::new(Vec::with_capacity(8)));
+        holds.lock().unwrap().push(Probe(Arc::downgrade(&holds)));
+        clear_mutex_vec(&holds);
+        let empty = holds.lock().unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 8);
     }
 }
 
@@ -10934,6 +11101,12 @@ impl Host {
         }
     }
 
+    /// The device removal sentinel (`u64::MAX`) is not a completed flight.
+    pub(crate) fn completed_fence(&self) -> u64 {
+        // SAFETY: the host owns `fence` for its lifetime.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -13101,7 +13274,7 @@ impl HostList {
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
-        *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_mutex_opt(&self.indirect_run);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -13114,21 +13287,19 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
-        self.deferred().clear();
-        for kept in &self.kept_lately {
-            kept.store(0, Ordering::Relaxed);
-        }
+        clear_deferred(&self.deferred, &self.kept_lately);
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
-            *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
+            let old = std::mem::take(&mut *self.queries.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(old);
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
+        clear_mutex_trimmed(&self.states);
+        clear_mutex_trimmed(&self.twins);
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.activations.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        clear_mutex_vec(&self.activations);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        clear_mutex_btree(&self.pipelines);
         for p in &self.pipelines_lately {
             p.store(0, Ordering::Relaxed);
         }
@@ -18698,11 +18869,30 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Native cap wait microseconds accumulated since the last frame-times line.
+static FRAME_WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Adaptive blocking-flip hold microseconds accumulated since the last frame-times line.
+static ADAPTIVE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_frame_wait_us(us: u64) {
+    if us != 0 {
+        FRAME_WAIT_US.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_adaptive_wait_us(us: u64) {
+    if us != 0 {
+        ADAPTIVE_WAIT_US.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
 /// Logs how even the frames since the last line were: the median, the 95th
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
 fn frame_times_line(intervals: &mut Vec<f32>) {
+    let adaptive_wait_us = ADAPTIVE_WAIT_US.swap(0, Ordering::Relaxed);
+    let _native_wait_us = FRAME_WAIT_US.swap(0, Ordering::Relaxed);
     if intervals.is_empty() {
         return;
     }
@@ -18711,6 +18901,7 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
     tracing::info!(
         target: "ochin_gpu::frame_times",
+        adaptive_wait_us = (adaptive_wait_us != 0).then_some(adaptive_wait_us),
         "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
         intervals.len(),
         at(0.5),
@@ -20135,6 +20326,7 @@ impl Host {
             // pacer (`crate::frame::fg_pace`) so rendered frames arrive evenly.
             let now = Instant::now();
             let fg_active = presenting.is_some() || crate::streamline::fsr::is_on();
+            crate::frame::set_fg_active(fg_active);
             crate::frame::fg_pace::on_present(now, fg_active);
             let due = p.pace.ready(now).filter(|_| {
                 pace::on()

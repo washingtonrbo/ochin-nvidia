@@ -554,34 +554,43 @@ impl PageEpochs {
         true
     }
 
-    fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        self.collect_after(first, last, 0)
+    fn collect_range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        self.collect_after_into(first, last, 0, out);
     }
 
     /// Collects only newer writes so a clean range needs no result allocation.
     fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        self.collect_after_into(first, last, since, &mut out);
+        out
+    }
+
+    /// Appends pages in `[first, last)` written after `since` into `out`.
+    fn collect_after_into(&self, first: usize, last: usize, since: u64, out: &mut Vec<(usize, u64)>) {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
-            return Vec::new();
+            return;
         }
         if last == first + 1 {
             let l0 = first >> Self::L0_SHIFT;
             let mid_ptr = self.0[l0].load(Acquire);
             if mid_ptr.is_null() {
-                return Vec::new();
+                return;
             }
             // SAFETY: non-null and permanently allocated.
             let mid = unsafe { &*mid_ptr };
             let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
             if leaf_ptr.is_null() {
-                return Vec::new();
+                return;
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
             let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w > since { vec![(first, w)] } else { Vec::new() };
+            if w > since {
+                out.push((first, w));
+            }
+            return;
         }
-        let mut out = Vec::new();
         let mut page = first;
         while page < last {
             let l0 = page >> Self::L0_SHIFT;
@@ -612,7 +621,6 @@ impl PageEpochs {
                 }
             }
         }
-        out
     }
 
     fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
@@ -2347,20 +2355,34 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    asked_into(start, end, &mut out).map(|now| (now, out))
+}
+
+/// [`asked`] filling the caller's reusable `out` list (cleared first).
+pub(crate) fn asked_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| {
+    let mut fill = |j: &Journal| {
+        if first >= last {
+            return;
+        }
         if j.sync_epochs {
-            WRITTEN_EPOCHS.collect_range(first, last)
+            WRITTEN_EPOCHS.collect_range_into(first, last, out);
         } else {
-            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
         }
     };
     if ahead_contains(&j.ahead, first, last) {
-        return Some((j.ahead_asked, of(&j)));
+        fill(&j);
+        return Some(j.ahead_asked);
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    owned(first, last).then(|| {
+        fill(&j);
+        next_asking()
+    })
 }
 
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
@@ -2380,13 +2402,30 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    writes_into(start, end, guarded, &mut out).map(|now| (now, out))
+}
+
+/// [`writes`] filling the caller's reusable `out` list (cleared first) so
+/// refreshes avoid allocating and freeing a fresh `Vec` on every range check.
+pub(crate) fn writes_into(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    out.clear();
     writes_with(start, end, guarded, |j, first, last| {
+        if first >= last {
+            return;
+        }
         if j.sync_epochs {
-            WRITTEN_EPOCHS.collect_range(first, last)
+            WRITTEN_EPOCHS.collect_range_into(first, last, out);
         } else {
-            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
         }
     })
+    .map(|(now, ())| now)
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
@@ -2423,7 +2462,7 @@ fn writes_with<T>(
     start: usize,
     end: usize,
     guarded: bool,
-    project: impl Fn(&Journal, usize, usize) -> T,
+    mut project: impl FnMut(&Journal, usize, usize) -> T,
 ) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
@@ -2432,16 +2471,17 @@ fn writes_with<T>(
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| project(j, first, last);
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_contains(&j.ahead, first, last) {
+            return Some((j.ahead_asked, project(&j, first, last)));
+        }
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), project(&j, first, last)));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -2451,7 +2491,7 @@ fn writes_with<T>(
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), project(&j, first, last)));
     }
     // Asked unguarded, view memory read-only by our hand keeps no written
     // pages: the kernel refuses the asking, and the answer is `None` without
@@ -2463,8 +2503,11 @@ fn writes_with<T>(
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_contains(&j.ahead, first, last) {
+            return Some((j.ahead_asked, project(&j, first, last)));
+        }
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand, or known view/placeholder memory:
@@ -2502,7 +2545,7 @@ fn writes_with<T>(
             publish_range(first, last);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), project(&j, first, last)));
     }
     map_title_writes(&pages);
     let answer = {
@@ -2511,7 +2554,7 @@ fn writes_with<T>(
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j))
+        (now, project(&j, first, last))
     };
     // Noted: what the guards made clean (or know to be placeholder holes) of
     // `[first, last)` is known by its bits from now on. (The range is still
@@ -9771,5 +9814,44 @@ mod fast_tests {
         g.opened_at(block, expired, None);
         assert!(!g.rests(block, rest));
         assert!(!super::RESTING.has(block));
+    }
+
+    #[test]
+    fn writes_into_and_asked_into_reuse_buffer_and_clear_stale_entries() {
+        const STALE: (usize, u64) = (usize::MAX, u64::MAX);
+        let heap = vec![0u8; 4 * super::PAGE];
+        let base = (heap.as_ptr() as usize).next_multiple_of(super::PAGE);
+        assert!(super::own(base, 2 * super::PAGE));
+
+        let mut out = vec![STALE; 32];
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+
+        super::owner_wrote(base, super::PAGE);
+        let now = super::writes_into(base, base + 2 * super::PAGE, false, &mut out).expect("owned");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, base / super::PAGE);
+        assert!(out[0].1 <= now);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+
+        let expected = out.clone();
+        out.fill(STALE);
+        assert!(super::asked_into(base, base + 2 * super::PAGE, &mut out).is_some());
+        assert_eq!(out, expected);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+
+        // Unwritten second page clears stale entries.
+        out.push(STALE);
+        assert!(super::writes_into(base + super::PAGE, base + 2 * super::PAGE, false, &mut out).is_some());
+        assert!(out.is_empty());
+
+        super::disown(base);
+        // Unwatched range returns None and leaves `out` cleared without reallocating.
+        out.push(STALE);
+        assert_eq!(super::writes_into(base, base + super::PAGE, false, &mut out), None);
+        assert!(out.is_empty());
+        out.push(STALE);
+        assert_eq!(super::asked_into(base, base + super::PAGE, &mut out), None);
+        assert!(out.is_empty());
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
     }
 }

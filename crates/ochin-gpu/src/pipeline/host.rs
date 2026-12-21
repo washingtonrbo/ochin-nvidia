@@ -455,6 +455,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed record-time decisions for the final selection of stages.
+    pub(crate) indirect: crate::indirect::PipelineFlags,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -763,12 +765,14 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let indirect = crate::indirect::PipelineFlags::new(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
+                indirect,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -865,12 +869,14 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let (vrs_pso_unsafe, vrs_blended, vrs_opaque) = Self::vrs_flags(g, &bound);
+            let indirect = crate::indirect::PipelineFlags::new(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
+                indirect,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -996,12 +1002,14 @@ impl HostPipeline {
             "host graphics state"
         );
         let (vrs_pso_unsafe, vrs_blended, vrs_opaque) = Self::vrs_flags(g, &bound);
+        let indirect = crate::indirect::PipelineFlags::new(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
             stages: bound,
+            indirect,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),

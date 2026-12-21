@@ -341,8 +341,10 @@ pub(crate) struct Shader {
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     user_handle: Option<V>,
-    /// Entry-block loads and their lazily extracted dwords (`lobomfz/VIctory-xmem` #231).
-    user_rows: std::collections::HashMap<u32, (V, [Option<V>; 4])>,
+    /// Entry-block loads and their lazily extracted dwords (`lobomfz/VIctory-xmem` #231),
+    /// keyed by `(row, row_offset)` so a dynamic `row + zero` load never reuses a
+    /// constant-row load made for `USER_ZERO` in the same 4-dword row.
+    user_rows: std::collections::HashMap<(u32, Option<V>), (V, [Option<V>; 4])>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -475,7 +477,8 @@ impl Shader {
     pub(crate) fn user_word_at(&mut self, index: u32, row_offset: Option<V>) -> V {
         self.user_data = self.user_data.max(index + 1);
         let (row, column) = (index / 4, (index % 4) as usize);
-        if let Some((value, words)) = self.user_rows.get_mut(&row) {
+        let key = (row, row_offset);
+        if let Some((value, words)) = self.user_rows.get_mut(&key) {
             return *words[column]
                 .get_or_insert_with(|| self.m.extract(self.entry, *value, column as u32));
         }
@@ -503,7 +506,7 @@ impl Shader {
         let word = self.m.extract(self.entry, value, column as u32);
         let mut words = [None; 4];
         words[column] = Some(word);
-        self.user_rows.insert(row, (value, words));
+        self.user_rows.insert(key, (value, words));
         word
     }
 
@@ -1470,8 +1473,8 @@ mod tests {
         assert_ne!(b, c);
         assert_eq!(s.user_data, 64);
         assert_eq!(s.user_rows.len(), 2);
-        assert_eq!(s.user_rows[&0].1, [None, Some(a), None, Some(b)]);
-        assert_eq!(s.user_rows[&15].1, [None, None, None, Some(c)]);
+        assert_eq!(s.user_rows[&(0, None)].1, [None, Some(a), None, Some(b)]);
+        assert_eq!(s.user_rows[&(15, None)].1, [None, None, None, Some(c)]);
         let zero = s.m.i32(0);
         let col = s.m.i8(0);
         for (index, word) in [a, b, c, a, b, c].into_iter().enumerate() {
@@ -1484,5 +1487,30 @@ mod tests {
             .position(|&name| name == "cbuffer_load")
             .unwrap();
         assert_eq!(s.m.census().counts[kind], 2);
+    }
+
+    #[test]
+    fn user_data_dynamic_row_offset_does_not_reuse_constant_row_load() {
+        let mut s = Shader::new(true);
+        // Simulate loading USER_ZERO at index 1 (row 0, constant row), then reading
+        // USER_PIXEL_MASK at index 0 and another dword at index 2 in the same row
+        // with the dynamic row offset `zero`.
+        let zero = s.user_word_at(1, None);
+        let mask = s.user_word_at(0, Some(zero));
+        let sibling = s.user_word_at(2, Some(zero));
+        assert_eq!(s.user_word_at(0, Some(zero)), mask);
+        assert_eq!(s.user_rows.len(), 2);
+        assert!(s.user_rows.contains_key(&(0, None)));
+        assert!(s.user_rows.contains_key(&(0, Some(zero))));
+        assert_eq!(
+            s.user_rows[&(0, Some(zero))].1,
+            [Some(mask), None, Some(sibling), None]
+        );
+        let rows: Vec<Option<i64>> = s
+            .m
+            .call_args("dx.op.cbufferLoadLegacy.i32")
+            .map(|args| s.m.int_value(args[2]))
+            .collect();
+        assert_eq!(rows, [Some(0), None]);
     }
 }

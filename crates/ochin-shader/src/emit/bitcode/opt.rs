@@ -105,6 +105,10 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | DOM_LOADS | INST_COMBINE | SIMPLIFY_CFG;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
+
+/// The asphalt road's material pixel program, by its own BLAKE3 hash
+/// ([`Module::road_normal_gradients`]).
+const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
 /// The passes that run when nothing says which (`511`): keeps [`DOM_LOADS`]
 /// (opt-in due to RTX 3050 TDR), [`INST_COMBINE`], and [`SIMPLIFY_CFG`]
 /// (opt-in after Wave 10 triggered 324 `nvgpucomp64.dll` first-chance SEH
@@ -549,6 +553,153 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        // After every pass that moves or merges a value, so that the
+        // gradients stay at the join they are made in.
+        if crate::emit::current_hash() == ROAD_MATERIAL {
+            self.road_normal_gradients();
+        }
+    }
+
+    /// True for DXIL screen-space derivative intrinsics (`dx.op.unary.*`
+    /// opcodes 83..=86: `DerivCoarseX/Y`, `DerivFineX/Y`), which read
+    /// neighbouring quad lanes and must not cross control flow.
+    pub(super) fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs
+            .get(f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.unary."))
+            && args
+                .first()
+                .and_then(|&v| self.int_value(v))
+                .is_some_and(|code| matches!(code, 83..=86))
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        }
+    }
+
+    fn emit_dx_op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let i32t = self.int(32);
+        let mut params = vec![i32t];
+        params.extend(args.iter().map(|&a| self.type_of(a)));
+        let fty = self.func_ty(ret, params);
+        self.ptr(fty);
+        let f = self.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![self.i32(opcode)];
+        all.extend(args);
+        self.call(block, f, all)
+    }
+
+    /// The road material ([`ROAD_MATERIAL`]) reads the normals of its four
+    /// layers each in a branch of its own, all at one of the same two
+    /// parallax-corrected coordinate pairs. Neighbouring pixels can leave
+    /// out different layers, so the implicit gradient of such a read can
+    /// take a pixel that never made the coordinates: a steep normal on a
+    /// single pixel, which flashes dark under headlights.
+    ///
+    /// The gradients of both pairs are made where the pairs join, above
+    /// every branch, and each read takes those of the pair it selects. The
+    /// reads stay in their branches: no more of them, the same views, and
+    /// the same level clamp and sampler bias.
+    ///
+    /// Nothing changes unless all four reads have this shape. Adapted from
+    /// @rison1337's vodka #1566.
+    fn road_normal_gradients(&mut self) -> bool {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
+            return false;
+        };
+        let reached = self.reached();
+        let blocks = || self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]);
+        let mut joins = HashMap::new();
+        let mut channels = HashMap::<u32, u32>::new();
+        for (block, b) in blocks() {
+            joins.extend(b.phis.iter().map(|&id| (V::Inst(id), block)));
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(read), channel) = self.insts[id as usize].op {
+                    *channels.entry(read).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        // The normals are the only reads of two channels (dmask 3) at a
+        // selected pair. Register and block numbers differ between hosts.
+        let mut sites = Vec::new();
+        for (block, b) in blocks() {
+            for (at, &id) in b.body.iter().enumerate() {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if *f != sample || args.len() != 11 || channels.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                    (self.op_of(args[3]), self.op_of(args[4]))
+                else {
+                    continue;
+                };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else {
+                    continue;
+                };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, at, id, cond, join, uv));
+                }
+            }
+        }
+        let &[(.., join, uv), _, _, _] = sites.as_slice() else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, .., j, pairs)| {
+            j == join && pairs == uv && block != join && dominates(&tree.idom, join, block)
+        }) {
+            return false;
+        }
+
+        // At the end of the join's body: below its phis, above its branch.
+        let float = self.float();
+        let gradients = [85, 86].map(|fine| {
+            uv.map(|x| self.emit_dx_op(join, "unary.f32", Attr::ReadNone, float, fine, &[x]))
+        });
+        let undef = self.undef(float);
+        // From the last read of a block to its first: `at` stays right.
+        for &(block, at, id, cond, ..) in sites.iter().rev() {
+            let rest = self.blocks[block].body.split_off(at);
+            let axes = gradients.map(|[u, v, s, t]| {
+                let x = self.select(block, cond, u, s);
+                [x, self.select(block, cond, v, t), undef]
+            });
+            let Op::Call(_, args) = &self.insts[id as usize].op else {
+                unreachable!()
+            };
+            // The same arguments, with the gradients before the level clamp.
+            let mut args = args[1..].to_vec();
+            args.splice(9..9, axes.into_iter().flatten());
+            let ret = self.insts[id as usize].ty;
+            let V::Inst(read) =
+                self.emit_dx_op(block, "sampleGrad.f32", Attr::ReadOnly, ret, 63, &args)
+            else {
+                unreachable!()
+            };
+            // The read keeps its number: what extracts from it stands.
+            self.blocks[block].body.pop();
+            self.insts[id as usize].op = self.insts[read as usize].op.clone();
+            self.blocks[block].body.extend(rest);
+        }
+        // The validator refuses a declaration nothing calls, should these
+        // have been the program's only implicit reads.
+        self.drop_unused_functions();
+        true
     }
 
     /// Per function: what a call of it does.
@@ -2906,8 +3057,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.pure_loads.contains(&i) {
+            Op::Call(f, args) => {
+                if self.is_derivative_call(*f, args) {
+                    Effect::Lanes
+                } else if self.pure_loads.contains(&i) {
                     Effect::Pure
                 } else {
                     effects[*f as usize]
@@ -10962,16 +11115,16 @@ impl Uniform<'_> {
                     // Of a raw buffer read-only through this view; the
                     // second offset is unused.
                     self.m.read_only_raw(args.get(1).copied()) && arg(1) && arg(2)
-                } else if [
-                    "unary.",
-                    "unaryBits.",
-                    "binary.",
-                    "tertiary.",
-                    "isSpecialFloat.",
-                    "dot",
-                ]
-                .iter()
-                .any(|p| name.starts_with(p))
+                } else if (name.starts_with("unary.") && !self.m.is_derivative_call(*f, args))
+                    || [
+                        "unaryBits.",
+                        "binary.",
+                        "tertiary.",
+                        "isSpecialFloat.",
+                        "dot",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p))
                 {
                     args.iter().all(|&a| u(a))
                 } else {
@@ -11459,5 +11612,457 @@ mod wave_tests {
         k.m.terminate(next, Term::Ret);
         k.m.optimise(ALL);
         assert_eq!(calls(&k.m, "dx.op.waveGetLaneIndex"), 1);
+    }
+
+    #[test]
+    fn licm_keeps_dxil_derivatives_inside_loop() {
+        for opcode in 83..=86 {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let pre = s.entry;
+            let hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(pre, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let inv_x = s.m.extract(pre, cb, 0);
+            s.m.terminate(pre, Term::Br(hdr));
+
+            let i = s.m.phi(hdr, s.t.i32);
+            let deriv = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, opcode, &[inv_x]);
+            let abs_v = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[inv_x]);
+            // Boundary non-derivative opcodes directly adjacent to 83..=86.
+            let adj_lo = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 82, &[inv_x]);
+            let adj_hi = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 87, &[inv_x]);
+            let sum0 = s.m.bin(hdr, Bin::Add, deriv, abs_v);
+            let sum1 = s.m.bin(hdr, Bin::Add, adj_lo, adj_hi);
+            let sum = s.m.bin(hdr, Bin::Add, sum0, sum1);
+            let next_i = s.m.bin(hdr, Bin::Add, i, k1);
+            s.m.set_phi(i, vec![(k0, pre), (next_i, hdr)]);
+            let done = s.m.cmp(hdr, pred::EQ, next_i, k4);
+            s.m.terminate(hdr, Term::CondBr(done, exit, hdr));
+
+            let ptr = s.m.global("out", s.t.f32, 3);
+            s.m.store(exit, ptr, sum);
+            s.m.terminate(exit, Term::Ret);
+
+            let V::Inst(deriv_id) = deriv else { unreachable!() };
+            let V::Inst(abs_id) = abs_v else { unreachable!() };
+            let V::Inst(adj_lo_id) = adj_lo else { unreachable!() };
+            let V::Inst(adj_hi_id) = adj_hi else { unreachable!() };
+            s.m.optimise(LICM);
+
+            assert!(
+                s.m.blocks[hdr].body.contains(&deriv_id),
+                "DXIL derivative opcode {opcode} must stay in loop"
+            );
+            assert!(
+                !s.m.blocks[pre].body.contains(&deriv_id),
+                "DXIL derivative opcode {opcode} must not hoist to preheader"
+            );
+            assert!(
+                s.m.blocks[pre].body.contains(&abs_id),
+                "non-derivative unary FAbs (6) should still hoist"
+            );
+            assert!(
+                s.m.blocks[pre].body.contains(&adj_lo_id),
+                "adjacent non-derivative opcode 82 should still hoist"
+            );
+            assert!(
+                s.m.blocks[pre].body.contains(&adj_hi_id),
+                "adjacent non-derivative opcode 87 should still hoist"
+            );
+        }
+    }
+
+    #[test]
+    fn dxil_derivatives_are_lane_dependent_in_cse_and_wave_uniform() {
+        // 1. CSE (`merge`) must not deduplicate derivatives across `dx.op.discard`,
+        // while non-derivative unary `FAbs` (opcode 6) still merges.
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k8_0 = s.m.i8(0);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k8_0, undef]);
+        let d1 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        let a1 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let cond = s.m.cmp(b, pred::OGT, x, f0);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[cond]);
+        let d2 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        let a2 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let s1 = s.m.bin(b, Bin::Add, d1, d2);
+        let s2 = s.m.bin(b, Bin::Add, a1, a2);
+        let total = s.m.bin(b, Bin::Add, s1, s2);
+        let ptr = s.m.global("out", s.t.f32, 3);
+        s.m.store(b, ptr, total);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD | REUSE | LOADS);
+        let count_op = |code: i64| {
+            s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &s.m.insts[id as usize].op,
+                        Op::Call(f, args)
+                            if s.m.funcs[*f as usize].name == "dx.op.unary.f32"
+                                && args.first().and_then(|&v| s.m.int_value(v)) == Some(code)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_op(83), 2, "DerivCoarseX must not CSE across discard");
+        assert_eq!(count_op(6), 1, "FAbs should still CSE across discard");
+
+        // 2. `wave_uniform` must not treat derivatives as wave-uniform, even on uniform input.
+        let mut su = crate::emit::shader::Shader::new(false);
+        let bu = su.entry;
+        let k0 = su.m.i32(0);
+        let h = su.root_cbv_handle(0);
+        let cb = su.op(bu, "cbufferLoadLegacy.f32", Attr::ReadOnly, su.t.cbuf_ret, 59, &[h, k0]);
+        let uni_x = su.m.extract(bu, cb, 0);
+        let deriv_u = su.op(bu, "unary.f32", Attr::ReadNone, su.t.f32, 85, &[uni_x]);
+        let abs_u = su.op(bu, "unary.f32", Attr::ReadNone, su.t.f32, 6, &[uni_x]);
+        let sum_u = su.m.bin(bu, Bin::Add, deriv_u, abs_u);
+        let ptr_u = su.m.global("out", su.t.f32, 3);
+        su.m.store(bu, ptr_u, sum_u);
+        su.m.terminate(bu, Term::Ret);
+
+        let facts = su.m.wave_uniform();
+        let V::Inst(deriv_uid) = deriv_u else { unreachable!() };
+        let V::Inst(abs_uid) = abs_u else { unreachable!() };
+        assert!(!facts.uni[deriv_uid as usize], "DerivFineX must not be marked wave-uniform");
+        assert!(facts.uni[abs_uid as usize], "FAbs of uniform value must stay wave-uniform");
+    }
+}
+
+#[cfg(test)]
+mod road_tests {
+    use super::*;
+    use crate::emit::{self, container::SigElement, shader::Shader};
+
+    const SAMPLE: &str = "dx.op.sample.f32";
+    const GRAD: &str = "dx.op.sampleGrad.f32";
+
+    /// How a program differs from the road material.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shape {
+        Road,
+        /// One layer reads three channels, so it is no normal.
+        ThreeChannels,
+        /// One layer selects its two coordinates by different conditions.
+        MixedSelect,
+        /// One layer swaps the two coordinates.
+        SwappedPair,
+        /// One layer reads at a pair that does not join with the others.
+        OtherJoin,
+        /// One layer is read in the join itself, not below it.
+        InJoin,
+        Layers(usize),
+    }
+
+    struct Road {
+        s: Shader,
+        join: usize,
+        uv: [V; 4],
+        /// Block, read and the condition of its coordinates.
+        sites: Vec<(usize, V, V)>,
+    }
+
+    fn element(name: &str, kind: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }
+    }
+
+    fn call_args_of<'a>(m: &'a Module, v: V, name: &str) -> Option<&'a [V]> {
+        let V::Inst(i) = v else { return None };
+        match &m.insts[i as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == name => Some(args.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn undef_value(m: &Module, v: V) -> bool {
+        matches!(v, V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef))
+    }
+
+    /// Two coordinate pairs that join below a branch, then layers that are
+    /// each read in a branch of their own, as the road material does.
+    fn road(shape: Shape) -> Road {
+        let mut s = Shader::new(true);
+        let f32t = s.t.f32;
+        s.inputs.push(element("TEXCOORD", 0, 2));
+        s.outputs.push(element("SV_Target", 16, 0));
+        s.samplers = 1;
+        let entry = s.entry;
+        let (zero, undef_i, undef) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.undef(f32t));
+        let input = [0, 1, 2, 3].map(|c| {
+            let col = s.m.i8(c);
+            let id = s.m.i32(0);
+            s.op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &[id, zero, col, undef_i])
+        });
+        let image = s.heap_handle(entry, zero, false, false, (2, 0x409));
+        let sampler = s.sampler_handle(entry, 0);
+        let level = s.m.f32(0);
+        let k = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+
+        // The parallax: a read in each arm keeps it a branch.
+        let (left, right, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let half = k(&mut s, 0.5);
+        let steep = s.m.cmp(entry, pred::OGT, input[2], half);
+        s.m.terminate(entry, Term::CondBr(steep, left, right));
+        let arms = [left, right].map(|b| {
+            let r = s.op(b, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62,
+                &[image, sampler, input[0], input[1], undef, undef, zero, zero, undef_i, level]);
+            let height = s.m.extract(b, r, u32::from(b == right));
+            let uv = [0, 1, 2, 3].map(|n| {
+                let by = k(&mut s, 0.25 * (n + 1) as f32);
+                let by = s.m.bin(b, Bin::Mul, height, by);
+                s.m.bin(b, Bin::Add, input[n % 2], by)
+            });
+            s.m.terminate(b, Term::Br(join));
+            uv
+        });
+        let uv = [0, 1, 2, 3].map(|n| {
+            let phi = s.m.phi(join, f32t);
+            s.m.set_phi(phi, vec![(arms[0][n], left), (arms[1][n], right)]);
+            phi
+        });
+        // A value after the phis, so that the gradients are seen to follow.
+        let mut sum = [s.m.bin(join, Bin::Mul, uv[0], uv[3]); 2];
+
+        let layers = if let Shape::Layers(n) = shape { n } else { 4 };
+        let (mut at, mut pair, mut sites) = (join, uv, Vec::new());
+        for n in 0..layers {
+            let odd = n + 1 == layers;
+            if odd && shape == Shape::OtherJoin {
+                let (arm, next) = (s.m.new_block(), s.m.new_block());
+                let one = k(&mut s, 0.125);
+                let c = s.m.cmp(at, pred::OGT, sum[0], one);
+                s.m.terminate(at, Term::CondBr(c, arm, next));
+                let r = s.op(arm, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62,
+                    &[image, sampler, uv[0], uv[1], undef, undef, zero, zero, undef_i, level]);
+                let moved = s.m.extract(arm, r, 2);
+                s.m.terminate(arm, Term::Br(next));
+                pair = uv.map(|x| {
+                    let phi = s.m.phi(next, f32t);
+                    s.m.set_phi(phi, vec![(x, at), (moved, arm)]);
+                    phi
+                });
+                at = next;
+            }
+            let in_join = n == 0 && shape == Shape::InJoin;
+            let (layer, next) = if in_join { (at, at) } else { (s.m.new_block(), s.m.new_block()) };
+            let edge = k(&mut s, 0.1 * (n + 1) as f32);
+            if !in_join {
+                let weight = s.m.cmp(at, pred::OGT, input[3], edge);
+                s.m.terminate(at, Term::CondBr(weight, layer, next));
+            }
+            let cond = s.m.cmp(layer, pred::OLT, input[2], edge);
+            let other = if odd && shape == Shape::MixedSelect {
+                s.m.cmp(layer, pred::OLT, input[3], edge)
+            } else {
+                cond
+            };
+            let [u, v, s1, t] = pair;
+            let mut xy = [s.m.select(layer, cond, u, s1), s.m.select(layer, other, v, t)];
+            if odd && shape == Shape::SwappedPair {
+                xy.swap(0, 1);
+            }
+            let clamp = k(&mut s, n as f32);
+            let shift = s.m.i32(n as u32);
+            let read = s.op(layer, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60,
+                &[image, sampler, xy[0], xy[1], undef, undef, shift, zero, undef_i, clamp]);
+            let mut xy = [0, 1].map(|c| s.m.extract(layer, read, c));
+            if odd && shape == Shape::ThreeChannels {
+                let z = s.m.extract(layer, read, 2);
+                xy[1] = s.m.bin(layer, Bin::Mul, xy[1], z);
+            }
+            sites.push((layer, read, cond));
+            let added = [0, 1].map(|c| s.m.bin(layer, Bin::Add, sum[c], xy[c]));
+            if in_join {
+                sum = added;
+                continue;
+            }
+            s.m.terminate(layer, Term::Br(next));
+            sum = [0, 1].map(|c| {
+                let phi = s.m.phi(next, f32t);
+                s.m.set_phi(phi, vec![(sum[c], at), (added[c], layer)]);
+                phi
+            });
+            at = next;
+        }
+        for c in 0..4u8 {
+            let (id, col) = (s.m.i32(0), s.m.i8(c));
+            let x = sum[usize::from(c % 2)];
+            s.op(at, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, zero, col, x]);
+        }
+        s.m.terminate(at, Term::Ret);
+        Road { s, join, uv, sites }
+    }
+
+    fn count(m: &Module, name: &str) -> usize {
+        let calls = |b: &super::super::Block| {
+            b.body.iter().filter(|&&i| call_args_of(m, V::Inst(i), name).is_some()).count()
+        };
+        m.blocks.iter().map(calls).sum()
+    }
+
+    fn validate(#[allow(unused_mut)] mut dxil: Vec<u8>, #[allow(unused_variables)] what: &str) {
+        #[cfg(windows)]
+        if let Some(path) = emit::validator::Validator::default_path() {
+            let mut v = emit::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    }
+
+    /// The gradient values of `x`: x and y, made at the end of `join`.
+    fn gradients_of(m: &Module, join: usize, x: V) -> [V; 2] {
+        [85, 86].map(|fine| {
+            let of_x = |&v: &V| {
+                call_args_of(m, v, "dx.op.unary.f32")
+                    .is_some_and(|a| a.len() == 2 && m.int_value(a[0]) == Some(fine) && a[1] == x)
+            };
+            let made: Vec<V> = m.blocks[join].body.iter().map(|&i| V::Inst(i)).filter(of_x).collect();
+            assert_eq!(made.len(), 1, "opcode {fine}");
+            made[0]
+        })
+    }
+
+    #[test]
+    fn road_reads_take_the_gradients_of_the_pair_they_select() {
+        let Road { mut s, join, uv, sites } = road(Shape::Road);
+        let before: Vec<Vec<V>> = sites
+            .iter()
+            .map(|&(_, read, _)| call_args_of(&s.m, read, SAMPLE).unwrap().to_vec())
+            .collect();
+        let phis = s.m.blocks[join].phis.clone();
+        let body = s.m.blocks[join].body.clone();
+        let reads_below = count(&s.m, "dx.op.sampleLevel.f32");
+        assert!(s.m.road_normal_gradients());
+
+        let m = &s.m;
+        // Eight derivatives at the end of the join, and nothing else moved.
+        assert_eq!(m.blocks[join].phis, phis);
+        assert_eq!(m.blocks[join].body[..body.len()], body);
+        assert_eq!(m.blocks[join].body.len(), body.len() + 8);
+        assert!(matches!(m.blocks[join].term, Some(Term::CondBr(..))));
+        assert_eq!(count(m, "dx.op.unary.f32"), 8);
+        let [du, dv, ds, dt] = uv.map(|x| gradients_of(m, join, x));
+
+        assert_eq!((count(m, SAMPLE), count(m, GRAD)), (0, 4));
+        assert_eq!(count(m, "dx.op.sampleLevel.f32"), reads_below);
+        for (&(block, read, cond), old) in sites.iter().zip(&before) {
+            let V::Inst(id) = read else { unreachable!() };
+            let at = m.blocks[block].body.iter().position(|&i| i == id).expect("read in its branch");
+            let args = call_args_of(m, read, GRAD).unwrap();
+            assert_eq!((old.len(), args.len()), (11, 17));
+            assert_eq!(m.int_value(args[0]), Some(63));
+            // Views, coordinates, offsets and the level clamp are as they were.
+            assert_eq!(args[1..10], old[1..10]);
+            assert_eq!(args[16], old[10]);
+            for axis in 0..2 {
+                let g = &args[10 + 3 * axis..13 + 3 * axis];
+                for (x, yes, no) in [(g[0], du, ds), (g[1], dv, dt)] {
+                    let V::Inst(i) = x else { panic!("a select") };
+                    assert!(m.blocks[block].body[..at].contains(&i));
+                    let Op::Select(c, a, b) = m.insts[i as usize].op else { panic!("a select") };
+                    assert_eq!((c, a, b), (cond, yes[axis], no[axis]));
+                }
+                assert!(undef_value(m, g[2]));
+            }
+        }
+        for (name, attr, params) in [("dx.op.unary.f32", Attr::ReadNone, 2), (GRAD, Attr::ReadOnly, 17)] {
+            let f = &m.funcs[m.func_ids[name] as usize];
+            assert_eq!(f.attr, Some(attr));
+            let TypeDef::Func(_, p) = &m.types[f.ty.0 as usize] else { panic!() };
+            assert_eq!(p.len(), params);
+        }
+        // Nothing calls it any more, and the validator refuses that.
+        assert!(!m.func_ids.contains_key(SAMPLE));
+        // A second look finds nothing left to do.
+        assert!(!s.m.road_normal_gradients());
+        validate(s.finish(), "rewritten");
+    }
+
+    #[test]
+    fn other_shapes_keep_every_read_and_byte() {
+        for shape in [
+            Shape::ThreeChannels,
+            Shape::MixedSelect,
+            Shape::SwappedPair,
+            Shape::OtherJoin,
+            Shape::InJoin,
+            Shape::Layers(3),
+            Shape::Layers(5),
+        ] {
+            let Road { mut s, sites, .. } = road(shape);
+            let before = s.m.write();
+            assert!(!s.m.road_normal_gradients(), "{shape:?}");
+            assert_eq!(s.m.write(), before, "{shape:?}");
+            assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), (sites.len(), 0));
+            // The fixture itself is a valid program.
+            validate(s.finish(), &format!("{shape:?}"));
+        }
+    }
+
+    #[test]
+    fn a_read_the_join_does_not_dominate_is_refused() {
+        let Road { mut s, join, sites, .. } = road(Shape::Road);
+        let Some(Term::CondBr(weight, ..)) = s.m.blocks[join].term else { panic!() };
+        // A way into the first layer around the join.
+        let (entry, bypass) = (s.entry, s.m.new_block());
+        let Some(Term::CondBr(steep, left, right)) = s.m.blocks[entry].term else { panic!() };
+        let around = s.m.new_block();
+        s.m.terminate(entry, Term::CondBr(steep, left, bypass));
+        s.m.terminate(bypass, Term::CondBr(steep, right, around));
+        s.m.terminate(around, Term::Br(sites[0].0));
+        assert!(matches!(s.m.blocks[join].term, Some(Term::CondBr(c, to, _)) if c == weight && to == sites[0].0));
+        let insts = s.m.insts.len();
+        assert!(!s.m.road_normal_gradients());
+        assert_eq!(s.m.insts.len(), insts);
+        assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), (4, 0));
+    }
+
+    #[test]
+    fn only_the_road_program_is_rewritten() {
+        let finish = |hash| {
+            let _hash = emit::enter_hash(hash);
+            road(Shape::Road).s.finish()
+        };
+        let plain = finish(0);
+        validate(plain.clone(), "plain");
+        let rewritten = finish(ROAD_MATERIAL);
+        assert_ne!(rewritten, plain);
+        assert_eq!(rewritten, finish(ROAD_MATERIAL));
+        validate(rewritten, "road");
+        let near = (0..64).map(|bit| ROAD_MATERIAL ^ 1 << bit);
+        for hash in near.chain([ROAD_MATERIAL.swap_bytes(), u64::MAX, 0x922e_1d0e_e1e1_9a85]) {
+            assert_eq!(finish(hash), plain, "{hash:016x}");
+        }
+
+        // The gate stands after the passes, whichever of them run.
+        for passes in [DEAD, DEAD | FOLD | REUSE, MODULE] {
+            for (hash, reads) in [(ROAD_MATERIAL, (0, 4)), (ROAD_MATERIAL ^ 1, (4, 0))] {
+                let _hash = emit::enter_hash(hash);
+                let mut s = road(Shape::Road).s;
+                s.m.optimise(passes);
+                assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), reads, "{passes} {hash:016x}");
+            }
+        }
     }
 }

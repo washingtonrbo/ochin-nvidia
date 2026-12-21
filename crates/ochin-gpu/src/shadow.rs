@@ -97,7 +97,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: Mutex<Pending>,
     /// Lock-free fast-path mirror of `!pending.is_empty()`, updated under `pending`'s lock.
     has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
@@ -2870,6 +2870,105 @@ pub(crate) fn relay_fetched(number: u64) {
     RELAY_FETCHED.fetch_max(number, Ordering::AcqRel);
 }
 
+/// Hash map/set over integer/range keys using [`crate::host::AddressHash`]
+/// instead of SipHash. Nothing walks these maps in hash order.
+type FastMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+type FastSet<K> =
+    std::collections::HashSet<K, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// Pages of an asking with their last writes.
+type Noted = Vec<(usize, u64)>;
+
+/// Maximum retained backing capacity per thread-local refresh scratch list (256 KiB).
+const SCRATCH_KEEP_BYTES: usize = 256 * 1024;
+
+thread_local! {
+    /// Reusable list ([`Scratch`]) for writes returned by `crate::watch::writes_into`
+    /// and `crate::watch::asked_into` so refreshes do not allocate/free a fresh `Vec`
+    /// on every range check.
+    static WATCH_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// One of this thread's reusable lists, empty when taken. Taken out of its
+/// slot rather than borrowed in-place so nested/re-entrant uses get a fresh
+/// list and cannot panic. Returns empty (including on unwind) and releases
+/// memory past [`SCRATCH_KEEP_BYTES`] so one large range is not held forever.
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let mut list = std::mem::take(&mut self.list);
+        list.clear();
+        if list.capacity() * std::mem::size_of::<(usize, u64)>() > SCRATCH_KEEP_BYTES {
+            list = Vec::new();
+        }
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
+/// Ranges shaders of an in-flight submission may be writing, kept in insertion
+/// order for refreshes with O(1) duplicate checks via [`FastSet`].
+#[derive(Default)]
+struct Pending {
+    list: Vec<(usize, usize)>,
+    set: FastSet<(usize, usize)>,
+}
+
+impl Pending {
+    fn contains(&self, range: &(usize, usize)) -> bool {
+        self.set.contains(range)
+    }
+
+    fn push(&mut self, range: (usize, usize)) {
+        if self.set.insert(range) {
+            self.list.push(range);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
+        self.list.retain(|range| {
+            if keep(range) {
+                true
+            } else {
+                self.set.remove(range);
+                false
+            }
+        });
+    }
+}
+
+impl std::ops::Deref for Pending {
+    type Target = [(usize, usize)];
+    fn deref(&self) -> &[(usize, usize)] {
+        &self.list
+    }
+}
+
 /// With [`relay`]: how many submissions that are not copied back yet
 /// declared each range shaders may be writing (range, count, the last
 /// submission that declared it).
@@ -2879,7 +2978,7 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -7022,6 +7121,43 @@ mod merge_tests {
             }
         }
     }
+
+    #[test]
+    fn changed_runs_preserve_boundaries_unequal_lengths_and_dense_transitions() {
+        for len in [0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 130] {
+            let old = vec![42; len + 1];
+            for offset in [0, 23, 29, 31, 32, 59, 63, 65, 95] {
+                for bits in 0u32..256 {
+                    let mut now = old[..len].to_vec();
+                    let mut expected = Vec::new();
+                    for bit in 0..8 {
+                        let pos = offset + bit;
+                        if pos < len && bits & (1 << bit) != 0 {
+                            now[pos] ^= 17;
+                            if let Some((begin, count)) = expected.last_mut()
+                                && *begin + *count == pos
+                            {
+                                *count += 1;
+                            } else {
+                                expected.push((pos, 1));
+                            }
+                        }
+                    }
+                    assert_eq!(changed_runs(&now, &old), expected);
+                    assert_eq!(changed_runs(&old, &now), expected);
+                }
+            }
+        }
+        let old = vec![0; 65_536];
+        let mut now = vec![1; old.len()];
+        assert_eq!(changed_runs(&now, &old), [(0, old.len())]);
+        for byte in now.iter_mut().skip(1).step_by(2) {
+            *byte = 0;
+        }
+        let expected: Vec<_> = (0..old.len()).step_by(2).map(|offset| (offset, 1)).collect();
+        assert_eq!(changed_runs(&now, &old), expected);
+        assert!(changed_runs(&old, &old).is_empty());
+    }
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -9068,9 +9204,17 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
-        } else {
+            if free.len() <= 4 {
+                pending.retain(|r| !free.contains(r));
+            } else {
+                let free: FastSet<(usize, usize)> = free.into_iter().collect();
+                pending.retain(|r| !free.contains(r));
+            }
+        } else if ranges.len() <= 4 {
             pending.retain(|r| !ranges.contains(r));
+        } else {
+            let free: FastSet<(usize, usize)> = ranges.iter().copied().collect();
+            pending.retain(|r| !free.contains(r));
         }
         self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
@@ -9192,8 +9336,9 @@ impl Shadow {
         }
         let base = start / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in_atomic(base, &self.copied, a, e, &written).is_empty(),
+        let mut written = Scratch::take(&WATCH_SCRATCH);
+        busy.into_iter().any(|(a, e)| match crate::watch::asked_into(a, e, &mut written) {
+            Some(_) => !stale_pages_in_atomic(base, &self.copied, a, e, &written).is_empty(),
             None => true,
         })
     }
@@ -9248,7 +9393,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
                 note_stale(1);
                 return true;
             };
@@ -9256,6 +9402,7 @@ impl Shadow {
                 let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in_atomic(base, &self.copied, a, e, &written)
             };
+            drop(written);
             if stale.is_empty() {
                 continue;
             }
@@ -9728,7 +9875,9 @@ impl Shadow {
         }
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
-        let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
+        let mut written = Scratch::take(&WATCH_SCRATCH);
+        let Some(now) = crate::watch::writes_into(span_from, span_to, true, &mut written) else {
+            drop(written);
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         };
         let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
@@ -9756,13 +9905,15 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            if let Some(now) = crate::watch::writes_into(from, to, true, &mut written) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
                 let copied = self.copy_stale(from, to, now, &written);
+                drop(written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -9772,6 +9923,7 @@ impl Shadow {
                 }
                 return copied;
             }
+            drop(written);
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             say_not_watched(from, to);
@@ -15152,5 +15304,150 @@ mod hot_window_tests {
         assert_eq!(top.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0x4000, 0x2000]);
         let (_, one) = hot_table(&rows, 1);
         assert_eq!(one.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod range_bookkeeping_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn steps(mut x: u64) -> impl FnMut(u64) -> u64 {
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        }
+    }
+
+    fn range(next: &mut impl FnMut(u64) -> u64) -> (usize, usize) {
+        let step = if next(2) == 0 { PAGE } else { 256 };
+        let a = 0x7_0000_0000usize + next(24) as usize * step;
+        (a, a + (1 + next(3) as usize) * step)
+    }
+
+    #[test]
+    fn pending_matches_a_list_searched_from_the_start() {
+        let mut next = steps(0x5EED_1234_ABCD_0001);
+        let mut pending = Pending::default();
+        let mut list = Vec::new();
+        for _ in 0..20_000 {
+            let r = range(&mut next);
+            match next(3) {
+                0 | 1 => {
+                    pending.push(r);
+                    if !list.contains(&r) {
+                        list.push(r);
+                    }
+                }
+                _ => {
+                    pending.retain(|kept| *kept != r);
+                    list.retain(|kept| *kept != r);
+                }
+            }
+            assert_eq!(pending.contains(&r), list.contains(&r));
+            assert_eq!(&pending[..], &list[..]);
+            assert_eq!(pending.set.len(), list.len());
+        }
+    }
+
+    #[test]
+    fn flights_free_the_same_ranges_in_the_same_order_as_a_plain_map() {
+        let mut next = steps(0x5EED_1234_ABCD_0002);
+        let mut flights = Flights::default();
+        let mut model: HashMap<(usize, usize), (u32, u64)> = HashMap::new();
+        for number in 0..4_000u64 {
+            let mut declared = Vec::new();
+            for _ in 0..next(8) {
+                let r = range(&mut next);
+                flights.declare(r, number);
+                let f = model.entry(r).or_insert((0, 0));
+                if f.0 == 0 || f.1 != number {
+                    *f = (f.0 + 1, number);
+                }
+                if !declared.contains(&r) {
+                    declared.push(r);
+                }
+            }
+            if next(3) != 0 {
+                declared.push((number as usize, number as usize + 1));
+                let mut expected: Vec<_> = declared
+                    .iter()
+                    .filter(|&r| match model.get_mut(r) {
+                        Some(f) if f.0 > 1 => {
+                            f.0 -= 1;
+                            false
+                        }
+                        found => {
+                            if found.is_some() {
+                                model.remove(r);
+                            }
+                            true
+                        }
+                    })
+                    .copied()
+                    .collect();
+                expected.sort_unstable();
+                assert_eq!(flights.done(&declared), expected);
+            }
+            assert_eq!(flights.0.len(), model.len());
+            assert!(model.iter().all(|(r, f)| flights.0.get(r) == Some(f)));
+        }
+    }
+
+    #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            assert!(list.is_empty());
+            assert_eq!((list.as_ptr(), list.capacity()), (at, capacity));
+            list.push((7, 7));
+        }
+    }
+
+    #[test]
+    fn a_scratch_list_used_inside_its_own_use_is_another_list() {
+        let mut outer = Scratch::take(&WATCH_SCRATCH);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&WATCH_SCRATCH);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+            assert_eq!(outer[..], [(1, 10)]);
+        }
+        outer.push((3, 30));
+        assert_eq!(outer[..], [(1, 10), (3, 30)]);
+        drop(outer);
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_is_usable_after_an_unwind() {
+        let unwound = std::panic::catch_unwind(|| {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            list.push((1, 1));
+            panic!("inside a use");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_grown_by_one_large_range_gives_its_memory_back() {
+        let most = SCRATCH_KEEP_BYTES / std::mem::size_of::<(usize, u64)>();
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.reserve_exact(most);
+        assert_eq!(list.capacity(), most);
+        drop(list);
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        assert_eq!(list.capacity(), most);
+        list.reserve_exact(most + 1);
+        drop(list);
+        assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
     }
 }

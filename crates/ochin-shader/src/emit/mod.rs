@@ -646,6 +646,35 @@ thread_local! {
     /// The loop limit of its own [`translate`] found for the program it translates on this
     /// thread ([`program_loop_limit`]).
     static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The first 8 bytes of the BLAKE3 digest (big-endian `u64`) of the container
+    /// being translated on this thread, or 0 outside a container translation.
+    static CURRENT_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// First 8 bytes of a container's BLAKE3 digest as big-endian `u64`
+/// (the 16-hex-digit program identifier).
+pub(crate) fn program_id(container: &[u8]) -> u64 {
+    let hash = blake3::hash(container);
+    u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap())
+}
+
+/// Restores [`CURRENT_HASH`] on drop.
+pub(crate) struct HashGuard(u64);
+
+impl Drop for HashGuard {
+    fn drop(&mut self) {
+        CURRENT_HASH.with(|h| h.set(self.0));
+    }
+}
+
+/// Sets [`CURRENT_HASH`] for the scope of the returned guard.
+pub(crate) fn enter_hash(hash: u64) -> HashGuard {
+    HashGuard(CURRENT_HASH.with(|h| h.replace(hash)))
+}
+
+/// The container hash entered for the current translation thread, or 0.
+pub(crate) fn current_hash() -> u64 {
+    CURRENT_HASH.with(std::cell::Cell::get)
 }
 
 /// The loop limit of its own of the program being translated on this thread, if it has one.
@@ -846,10 +875,11 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
-/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
-/// translate` does, or with [`translate`]), with the loop limit of its own
-/// `OCHIN_SHADER_LOOP_LIMIT_OF` names for it.
+/// Runs `f`, which translates the program in `container` (stage by stage, as `translate`
+/// does, or with [`translate`]), with the loop limit of its own
+/// `OCHIN_SHADER_LOOP_LIMIT_OF` names for it and the container's BLAKE3 hash active.
 pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+    let _hash = enter_hash(program_id(container));
     let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
     let r = f();
     PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
@@ -5938,6 +5968,69 @@ mod barycentric_tests {
                 .windows(b"SV_Barycentrics".len())
                 .any(|w| w == b"SV_Barycentrics"),
             "fallback Weighted interpolation should emit SV_Barycentrics"
+        );
+    }
+
+    #[test]
+    fn pixel_mask_row_is_dynamic_when_user_zero_is_wanted() {
+        struct UserZeroGuard(Option<bool>);
+        impl Drop for UserZeroGuard {
+            fn drop(&mut self) {
+                super::lower::TEST_USER_ZERO.set(self.0);
+            }
+        }
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+
+        let _guard = UserZeroGuard(super::lower::TEST_USER_ZERO.replace(Some(false)));
+        let plain = with_pixel_mask(|| emit(&c, &native, &p, &st, &io, &res)).unwrap();
+        validate(&plain);
+
+        super::lower::TEST_USER_ZERO.set(Some(true));
+        let zeroed = with_pixel_mask(|| emit(&c, &native, &p, &st, &io, &res)).unwrap();
+        validate(&zeroed);
+
+        let dwords = |h: &HostShader| {
+            h.user_data
+                .iter()
+                .map(|u| (u.index, u.root))
+                .collect::<Vec<_>>()
+        };
+        let mask = RootType::Other(USER_PIXEL_MASK);
+        let zero = RootType::Other(USER_ZERO);
+        assert_eq!(dwords(&plain), [(0, mask)]);
+        assert_eq!(dwords(&zeroed), [(0, mask), (1, zero)]);
+        assert_ne!(
+            plain.dxil, zeroed.dxil,
+            "zeroed pixel_mask must emit an additional dynamic-row cbufferLoadLegacy"
         );
     }
 }

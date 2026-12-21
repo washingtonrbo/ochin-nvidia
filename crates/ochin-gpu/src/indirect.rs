@@ -47,6 +47,88 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 
+/// First 16 hex digits of the title's ray-traced shadow and trace dispatch
+/// shaders whose triple-buffered indirect records can be written after a batch
+/// clamp opens.
+pub(crate) const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances written by the distant window culling compute dispatch.
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether `hash` is one of [`RT_TRACE_SHADERS`].
+pub(crate) fn is_rt_trace_shader(hash: &str) -> bool {
+    RT_TRACE_SHADERS.contains(&hash)
+}
+
+/// Precomputed immutable stage decisions on a finished host pipeline.
+/// Runtime switches, bound state, and per-dispatch shapes still gate each use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PipelineFlags {
+    /// Any stage can store to buffers (`translated().stores`).
+    pub(crate) stores_buffers: bool,
+    /// Any stage can write buffers or textures (`translated().writes`).
+    pub(crate) writes_any: bool,
+    /// First stage is one of [`RT_TRACE_SHADERS`].
+    pub(crate) rt_trace: bool,
+    /// Pipeline contains the distant window emissive pixel shader (`WINDOW_MASK_PIXEL`).
+    window_mask: bool,
+    /// First stage's ambient replacement role, if any.
+    pub(crate) ambient_role: Option<crate::ambient::Role>,
+}
+
+impl PipelineFlags {
+    pub(crate) fn new(stages: &[crate::pipeline::host::Stage]) -> Self {
+        Self::from_stage_info(stages.iter().map(|s| {
+            let t = s.translated();
+            (s.shader.stage, s.shader.hash.as_str(), t.stores, t.writes, s.shader.ambient)
+        }))
+    }
+
+    pub(crate) fn from_stage_info<'a>(
+        stages: impl IntoIterator<Item = (&'a str, &'a str, bool, bool, Option<crate::ambient::Role>)>,
+    ) -> Self {
+        let mut flags = Self::default();
+        for (i, (stage, hash, stores, writes, ambient)) in stages.into_iter().enumerate() {
+            if i == 0 {
+                flags.rt_trace = is_rt_trace_shader(hash);
+                flags.ambient_role = ambient;
+            }
+            flags.stores_buffers |= stores;
+            flags.writes_any |= writes;
+            if stage == "pixel" && hash == WINDOW_MASK_PIXEL {
+                flags.window_mask = true;
+            }
+        }
+        flags
+    }
+
+    /// Whether an indirect draw using this pipeline needs a global UAV barrier
+    /// before argument refresh/clamping/fetch. The switch is only consulted for
+    /// the distant window pixel shader; all other pipelines short-circuit.
+    #[inline]
+    pub(crate) fn needs_window_mask_wait(&self, enabled: impl FnOnce() -> bool) -> bool {
+        self.window_mask && enabled()
+    }
+}
+
+/// Records a global UAV barrier ordering compute culling writes before the
+/// distant window indirect draw's argument fetch and shader reads, and
+/// advances `list`'s epoch so prior cached state is not reused.
+pub(crate) fn window_mask_barrier(list: &HostList) {
+    // SAFETY: open command list; a global UAV barrier (`pResource == None`)
+    // orders prior compute UAV writes before subsequent ExecuteIndirect and
+    // shader SRV reads.
+    unsafe { crate::barstat::rb(&list.list, &[uav_barrier()]) };
+    list.changed_something();
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -4710,5 +4792,50 @@ void work() {
             least.push(runs[0].0);
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
+    }
+
+    #[test]
+    fn pipeline_flags_precompute_stage_properties_and_window_mask() {
+        use super::{PipelineFlags, RT_TRACE_SHADERS};
+
+        let empty = PipelineFlags::from_stage_info([]);
+        assert!(!empty.stores_buffers);
+        assert!(!empty.writes_any);
+        assert!(!empty.rt_trace);
+        assert!(empty.ambient_role.is_none());
+        assert!(!empty.needs_window_mask_wait(|| panic!("switch must not be asked")));
+
+        for hash in RT_TRACE_SHADERS {
+            let flags = PipelineFlags::from_stage_info([("compute", hash, true, true, None)]);
+            assert!(flags.rt_trace, "{hash}");
+            assert!(flags.stores_buffers);
+            assert!(flags.writes_any);
+            assert!(!flags.needs_window_mask_wait(|| panic!("switch must not be asked")));
+        }
+
+        // Later stage stores/writes propagate into PipelineFlags.
+        let multi = PipelineFlags::from_stage_info([
+            ("vertex", "1111111111111111", false, false, None),
+            ("pixel", "2222222222222222", false, true, None),
+        ]);
+        assert!(!multi.stores_buffers);
+        assert!(multi.writes_any);
+
+        let multi_stores = PipelineFlags::from_stage_info([
+            ("vertex", "1111111111111111", false, false, None),
+            ("pixel", "2222222222222222", true, false, None),
+        ]);
+        assert!(multi_stores.stores_buffers);
+        assert!(!multi_stores.writes_any);
+
+        // Ambient role comes from the first stage.
+        let miss = PipelineFlags::from_stage_info([(
+            "compute",
+            "3333333333333333",
+            false,
+            false,
+            Some(crate::ambient::Role::Miss),
+        )]);
+        assert_eq!(miss.ambient_role, Some(crate::ambient::Role::Miss));
     }
 }

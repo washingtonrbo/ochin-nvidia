@@ -1115,11 +1115,21 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's override for [`user_zero_wanted`], for its thread only.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows:
 /// opt-in (`OCHIN_NVIDIA_USER_ZERO=1`) on NVIDIA graphics stages so existing
 /// shader caches stay consistent and complex mesh/pixel shaders never exceed
 /// root-signature user-data limits.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ON.get_or_init(|| {
         std::env::var("OCHIN_NVIDIA_USER_ZERO")

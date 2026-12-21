@@ -625,21 +625,31 @@ fn alone_mode(value: Option<&str>) -> u8 {
     }
 }
 
-/// First 16 hex digits of the title's ray-traced shadow and trace dispatch
-/// shaders whose triple-buffered indirect records can be written after a batch
-/// clamp opens (`VIctory-xmem #445`).
-const RT_TRACE_SHADERS: [&str; 5] = [
-    "0873f80dd84a3c5c",
-    "e8c962358d862e3f",
-    "afeea48bbb9913ad",
-    "a1b20bc47e3c9597",
-    "17829ac71aab4e8d",
-];
+fn alone_for_flag(mode: u8, kind: u32, rt_trace: bool) -> bool {
+    mode == 2 || (mode == 1 && kind == 2) || (mode == 3 && kind == 2 && rt_trace)
+}
 
+#[cfg(test)]
 fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
-    mode == 2
-        || (mode == 1 && kind == 2)
-        || (mode == 3 && kind == 2 && hash.is_some_and(|h| RT_TRACE_SHADERS.contains(&h)))
+    alone_for_flag(mode, kind, hash.is_some_and(crate::indirect::is_rt_trace_shader))
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `OCHIN_WINDOW_FENCE=0` leaves distant windows to the title's own barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("OCHIN_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(
+            on,
+            "distant windows: barrier before their indirect draws (OCHIN_WINDOW_FENCE)"
+        );
+        on
+    })
 }
 
 /// The title's milliseconds a frame, smoothed over the last few frames, as the
@@ -5714,7 +5724,7 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        if let Some(role) = p.indirect.ambient_role
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
@@ -5750,7 +5760,7 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("OCHIN_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && p.indirect.ambient_role == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
     }
 
@@ -7451,10 +7461,10 @@ impl State {
         if crate::barstat::on() {
             self.bar.other_work();
         }
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none_or(|p| p.indirect.stores_buffers) {
             self.batch = None;
         }
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+        if p.is_none_or(|p| p.indirect.writes_any) {
             self.quiet = false;
         }
     }
@@ -7684,11 +7694,18 @@ impl State {
             why("mesh draws are switched off (OCHIN_MESH_TEST=skip)");
             return false;
         }
+        // Order the distant window culling dispatch's writes before argument
+        // refresh, clamping, and shader reads for its indirect draws.
+        if p.indirect.needs_window_mask_wait(window_fence_enabled) {
+            unsettle_indirect(list);
+            self.batch = None;
+            self.window = None;
+            crate::indirect::window_mask_barrier(list);
+        }
         // One record without a count: clamped in a batch (`batches`), except
         // in-place executions configured to clamp alone (`OCHIN_IN_PLACE_ALONE`,
         // default `shadow` to prevent 3–4 frame tree-shadow flicker).
-        let hash = p.stages.first().map(|s| s.shader.hash.as_str());
-        let alone = args.in_place() && alone_for(in_place_mode(), kind, hash);
+        let alone = args.in_place() && alone_for_flag(in_place_mode(), kind, p.indirect.rt_trace);
         if alone {
             self.batch = None;
         }
@@ -7710,7 +7727,7 @@ impl State {
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
+            && !p.indirect.stores_buffers;
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         let uid = list.use_id();
@@ -7927,7 +7944,7 @@ impl State {
         // noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role) = p.indirect.ambient_role
             && matches!(role, crate::ambient::Role::Miss | crate::ambient::Role::Alpha)
             && (role != crate::ambient::Role::Alpha || crate::ambient::alpha_on())
             && crate::ambient::on(role)
@@ -10683,6 +10700,43 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         // SAFETY: `base` came from `VirtualAlloc` and all GPU work has completed.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn window_fence_defaults_on_and_zero_disables_it() {
+        for on in [None, Some(""), Some("1"), Some("unknown")] {
+            assert!(super::window_fence_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n"] {
+            assert!(!super::window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        let flags = |stages: &[(&str, &str)]| {
+            crate::indirect::PipelineFlags::from_stage_info(
+                stages.iter().map(|&(kind, hash)| (kind, hash, false, false, None)),
+            )
+        };
+        for geometry in ["vertex", "mesh"] {
+            let target = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
+            assert!(flags(&target).needs_window_mask_wait(|| true));
+            assert!(!flags(&target).needs_window_mask_wait(|| false));
+        }
+        // Nothing else gets a barrier, or as much as asks the switch.
+        let others: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", "2dc364df5d3278b8")],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[("vertex", "1111111111111111"), ("pixel", "a09dcf112c9345a6")],
+            &[("vertex", "a09dcf112c9345a7")],
+        ];
+        for stages in others {
+            let wait = flags(stages).needs_window_mask_wait(|| panic!("switch asked for {stages:?}"));
+            assert!(!wait, "{stages:?}");
         }
     }
 }

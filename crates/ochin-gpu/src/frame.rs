@@ -25,8 +25,9 @@
 //! gaps, and suspends holds while DLSS/FSR/Streamline Frame Generation is
 //! active.
 //!
-//! `OCHIN_FRAME_WAITABLE_TIMER=1`: opt-in per-thread reusable Windows
-//! high-resolution waitable deadline timer with a 600 us final spin tail.
+//! `OCHIN_FRAME_WAITABLE_TIMER` (on by default; `0`/`off`/`false`/`no` disables):
+//! per-thread reusable Windows high-resolution waitable deadline timer with a
+//! 600 us final spin tail.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -96,7 +97,7 @@ mod waitable {
     pub(super) fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            let enabled = opt_in(std::env::var("OCHIN_FRAME_WAITABLE_TIMER").ok().as_deref());
+            let enabled = framepace::parse(std::env::var("OCHIN_FRAME_WAITABLE_TIMER").ok().as_deref());
             if enabled {
                 tracing::info!(
                     spin_us = TIMER_MARGIN.as_micros() as u64,
